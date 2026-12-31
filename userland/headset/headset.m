@@ -4,7 +4,8 @@
  * Loaded by iKernel (runtime/ikernel/src/proc.rs) into three processes, each with its own part:
  *   Preferences      the two switches on the headset's page; they write kSettingsPath
  *   SpringBoard      the model string behind the route's name and symbol, the listening modes, the volume limit
- *   audioaccessoryd  the connection banner in the Dynamic Island, with the AirPods Max clip iOS has on disk
+ *   audioaccessoryd  the connection banner in the Dynamic Island, with the AirPods Max clip iOS has on disk, and the
+ *                    GATT connection that sets noise control and keeps leak proof on
  * bluetoothd is not touched: to it, and to every Apple service, the headset stays what it is (README.md).
  * A class, method or symbol that is missing or has another signature leaves iOS as it was. No log line has the address.
  */
@@ -26,7 +27,12 @@
 #define HEADSET_SETTINGS_PATH "/private/var/mobile/Library/Preferences/com.oneios.headset.plist"
 #endif
 static NSString *const kSettingsPath = @HEADSET_SETTINGS_PATH;
+#ifndef HEADSET_NOTIFY_PREFIX
+#define HEADSET_NOTIFY_PREFIX "com.oneios.headset."
+#endif
 static const char kChanged[] = "com.oneios.headset.changed";
+/* Notifications with a state: what the control channel offers, and the mode SpringBoard asks for. */
+static const char kState[] = HEADSET_NOTIFY_PREFIX "state", kRequest[] = HEADSET_NOTIFY_PREFIX "request";
 static NSString *const kCategory = @"Audio/Video";
 
 #pragma mark Settings
@@ -35,7 +41,7 @@ typedef struct {
     bool enabled;
     headset_address address;
     const headset_protocol *protocol;
-    bool limit;
+    bool limit, leakProof;
     float cap;
 } headset_settings;
 
@@ -70,15 +76,17 @@ static void loadSettings(void)
     NSNumber *cap = typed(plist, @"MaximumVolume", NSNumber.class);
     headset_settings next = { 0 };
     next.enabled = headset_address_parse([typed(plist, @"Address", NSString.class) UTF8String], &next.address);
-    next.protocol = headset_protocol_find(headset_protocols,
-        [typed(plist, @"VendorID", NSNumber.class) unsignedIntValue],
+    next.protocol = headset_protocol_find([typed(plist, @"VendorID", NSNumber.class) unsignedIntValue],
         [typed(plist, @"ProductID", NSNumber.class) unsignedIntValue]);
+    NSNumber *leak = typed(plist, @"LeakProof", NSNumber.class);
+    next.leakProof = !leak || leak.boolValue;
     next.limit = next.enabled && (!limit || limit.boolValue);
     next.cap = headset_cap(cap ? cap.doubleValue : 0);
     os_unfair_lock_lock(&settingsLock);
     current = next;
     os_unfair_lock_unlock(&settingsLock);
-    LOG(@"settings: selected=%d limit=%d cap=%.3f", next.enabled, next.limit, next.cap);
+    LOG(@"settings: selected=%d limit=%d cap=%.3f protocol=%d leakproof=%d", next.enabled, next.limit, next.cap,
+        next.protocol != NULL, next.leakProof);
 }
 
 static void watchSettings(dispatch_queue_t queue, dispatch_block_t changed)
@@ -151,9 +159,11 @@ static BOOL hook(Class cls, const char *name, const char *shape, IMP replacement
 
 static id (*originalModel)(id, SEL);
 static id (*originalModes)(id, SEL);
+static id (*originalMode)(id, SEL);
 static BOOL (*originalSetMode)(id, SEL, id, NSError **);
 static dispatch_queue_t volumeQueue;
 static atomic_bool volumePending;
+static int stateToken = NOTIFY_TOKEN_INVALID;
 
 static BOOL isSelected(id device, const headset_settings *s)
 {
@@ -192,19 +202,33 @@ static NSString *modeName(unsigned mode)
 
 static const unsigned kModes[] = { HEADSET_MODE_OFF, HEADSET_MODE_TRANSPARENCY, HEADSET_MODE_ANC };
 
-static id availableModes(id self, SEL cmd)
+/* What audioaccessoryd last heard from the chosen headset. False: another device, or no control channel. */
+static BOOL controlled(id device, unsigned *mode)
 {
     headset_settings s = settings();
-    unsigned modes = headset_protocol_modes(s.protocol);
-    if (!modes || !isSelected(self, &s))
+    uint64_t state = 0;
+    return isSelected(device, &s) && notify_get_state(stateToken, &state) == NOTIFY_STATUS_OK
+        && headset_state_read(state, mode);
+}
+
+static id availableModes(id self, SEL cmd)
+{
+    unsigned mode;
+    if (!controlled(self, &mode))
         return originalModes(self, cmd);
     NSMutableArray *names = [NSMutableArray array];
     for (size_t i = 0; i < sizeof(kModes) / sizeof(*kModes); i++) {
-        NSString *name = modes & kModes[i] ? modeName(kModes[i]) : nil;
+        NSString *name = modeName(kModes[i]);
         if (name)
             [names addObject:name];
     }
     return names;
+}
+
+static id currentMode(id self, SEL cmd)
+{
+    unsigned mode;
+    return controlled(self, &mode) && mode ? modeName(mode) : originalMode(self, cmd);
 }
 
 static BOOL setMode(id self, SEL cmd, id wanted, NSError **error)
@@ -212,19 +236,36 @@ static BOOL setMode(id self, SEL cmd, id wanted, NSError **error)
     headset_settings s = settings();
     if (!isSelected(self, &s))
         return originalSetMode(self, cmd, wanted, error);
-    unsigned mode = 0;
+    unsigned mode = 0, reported;
     for (size_t i = 0; i < sizeof(kModes) / sizeof(*kModes); i++) {
         if ([wanted isEqual:modeName(kModes[i])])
             mode = kModes[i];
     }
-    const headset_command *command;
-    headset_result result = headset_protocol_encode(s.protocol, mode, &command);
-    /* There is no transport while headset_protocols is empty, so a command that encodes is not sent either. */
-    LOG(@"listening mode %u not sent (result %d)", mode, result);
-    if (error)
-        *error = [NSError errorWithDomain:@"com.oneios.headset" code:result ? result : -1
-            userInfo:@{ NSLocalizedDescriptionKey: @"This headset's noise control commands are not known." }];
-    return NO;
+    static int token = NOTIFY_TOKEN_INVALID;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ notify_register_check(kRequest, &token); });
+    static _Atomic uint32_t count;
+    BOOL sent = mode && controlled(self, &reported)
+        && notify_set_state(token, headset_request_pack(mode, atomic_fetch_add(&count, 1) + 1)) == NOTIFY_STATUS_OK
+        && notify_post(kRequest) == NOTIFY_STATUS_OK;
+    LOG(@"listening mode %u %@", mode, sent ? @"passed on" : @"not possible now");
+    if (!sent && error)
+        *error = [NSError errorWithDomain:@"com.oneios.headset" code:1
+            userInfo:@{ NSLocalizedDescriptionKey: @"The headset's control channel is not open." }];
+    return sent;
+}
+
+/* Control Center reads the mode when it opens; this makes an open one read it again. */
+static void watchState(void)
+{
+    notify_register_dispatch(kState, &stateToken, dispatch_get_main_queue(), ^(int unused) {
+        (void)unused;
+        Class cls = iosClass(@"AVOutputContext");
+        if ([cls respondsToSelector:@selector(sharedSystemAudioContext)])
+            [NSNotificationCenter.defaultCenter
+                postNotificationName:@"AVOutputContextOutputDeviceDidChangeNotification"
+                              object:[(Class<OneiOSOutputContext>)cls sharedSystemAudioContext]];
+    });
 }
 
 /* Runs on volumeQueue: AVSystemController answers over IPC. */
@@ -257,9 +298,11 @@ static void startSpringBoard(void)
 {
     Class device = iosClass(@"AVOutputDevice");
     BOOL model = hook(device, "modelID", "@@:", (IMP)modelID, (IMP *)&originalModel);
-    /* The list first: without a list of modes nothing calls the setter. */
-    BOOL modes = hook(device, "availableBluetoothListeningModes", "@@:", (IMP)availableModes, (IMP *)&originalModes)
-        && hook(device, "setCurrentBluetoothListeningMode:error:", "B@:@^", (IMP)setMode, (IMP *)&originalSetMode);
+    /* The list last: without it nothing shows the mode or calls the setter. */
+    watchState();
+    BOOL modes = hook(device, "setCurrentBluetoothListeningMode:error:", "B@:@^", (IMP)setMode, (IMP *)&originalSetMode)
+        && hook(device, "currentBluetoothListeningMode", "@@:", (IMP)currentMode, (IMP *)&originalMode)
+        && hook(device, "availableBluetoothListeningModes", "@@:", (IMP)availableModes, (IMP *)&originalModes);
 
     volumeQueue = dispatch_queue_create("com.oneios.headset.volume", DISPATCH_QUEUE_SERIAL);
     Class system = iosClass(@"AVSystemController");
@@ -324,9 +367,13 @@ static id<OneiOSBanner> banner;
 static headset_link link_;
 static int blankToken = NOTIFY_TOKEN_INVALID;
 
+/* The host test has shorter seconds. */
+#ifndef HEADSET_SECOND
+#define HEADSET_SECOND NSEC_PER_SEC
+#endif
 static double now(void)
 {
-    return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9;
+    return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) / (double)HEADSET_SECOND;
 }
 
 static NSString *bannerImage(void)
@@ -377,6 +424,455 @@ static void showBanner(NSString *name)
     LOG(@"connection banner shown");
 }
 
+#pragma mark audioaccessoryd: the control channel
+
+/* CoreBluetooth, by the selectors used here. The library also loads where that framework may be absent. */
+@protocol OneiOSBluetooth
++ (id)UUIDWithString:(NSString *)text;
+- (id)initWithDelegate:(id)delegate queue:(dispatch_queue_t)queue options:(NSDictionary *)options;
+- (void)setDelegate:(id)delegate;
+- (long long)state;
+- (void)scanForPeripheralsWithServices:(NSArray *)services options:(NSDictionary *)options;
+- (void)stopScan;
+- (NSArray *)retrievePeripheralsWithIdentifiers:(NSArray *)identifiers;
+- (void)connectPeripheral:(id)peripheral options:(NSDictionary *)options;
+- (void)cancelPeripheralConnection:(id)peripheral;
+- (NSUUID *)identifier;
+- (NSArray *)services;
+- (NSArray *)characteristics;
+- (id)UUID;
+- (unsigned long long)properties;
+- (BOOL)isNotifying;
+- (NSData *)value;
+- (void)discoverServices:(NSArray *)uuids;
+- (void)discoverCharacteristics:(NSArray *)uuids forService:(id)service;
+- (void)setNotifyValue:(BOOL)enabled forCharacteristic:(id)characteristic;
+- (void)writeValue:(NSData *)value forCharacteristic:(id)characteristic type:(long long)type;
+@end
+
+enum { POWERED_ON = 5, CAN_WRITE_WITHOUT_RESPONSE = 0x04, CAN_WRITE = 0x08 };
+/* bluetoothd wants a purpose from some of iOS's own processes; this is CoreBluetooth's "External", an accessory. */
+static NSString *const kUseCase = @"kCBOptionUseCase";
+static const int kExternal = 0x0e;
+
+static const double kStepSeconds = 10, kRetrySeconds = 15, kAnswerSeconds = 1;
+
+/*
+ * The GATT connection to the headset's control service, held while the headset is connected for audio. Everything runs
+ * on bannerQueue and follows an event: there is no poll. A failure is tried once more, then left until the headset
+ * connects again.
+ */
+@interface OneiOSHeadsetControl : NSObject
+@property(nonatomic, strong) id<OneiOSBluetooth> central, peripheral, writer;
+@property(nonatomic, strong) NSUUID *known; /* the LE peripheral found before: connects without a scan */
+@property(nonatomic) unsigned epoch, retries, number;
+@property(nonatomic) BOOL started, usable, answered, leakAnswered;
+@property(nonatomic) double since;
+@property(nonatomic) int leakValue;
+@property(nonatomic) headset_leak leak;
+@end
+
+static OneiOSHeadsetControl *control;
+
+static void publish(uint64_t state)
+{
+    static int token = NOTIFY_TOKEN_INVALID;
+    static uint64_t last = UINT64_MAX;
+    if (state == last)
+        return;
+    if (token == NOTIFY_TOKEN_INVALID && notify_register_check(kState, &token) != NOTIFY_STATUS_OK)
+        return;
+    last = state;
+    notify_set_state(token, state);
+    notify_post(kState);
+}
+
+@implementation OneiOSHeadsetControl
+
+/* Runs the block unless the connection has moved on by then. */
+- (void)after:(double)seconds run:(dispatch_block_t)block
+{
+    unsigned epoch = self.epoch;
+    __weak OneiOSHeadsetControl *weak = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * (double)HEADSET_SECOND)), bannerQueue, ^{
+        if (weak && weak.epoch == epoch)
+            block();
+    });
+}
+
+- (void)start
+{
+    if (self.started)
+        return;
+    self.started = YES;
+    const headset_protocol *protocol = settings().protocol;
+    Class cls = iosClass(@"CBCentralManager"), peripheral = iosClass(@"CBPeripheral");
+    if (!protocol) {
+        LOG(@"control: no protocol is known for this headset; left alone");
+        return;
+    }
+    for (NSString *name in @[
+             @"initWithDelegate:queue:options:", @"setDelegate:", @"state", @"scanForPeripheralsWithServices:options:",
+             @"stopScan", @"retrievePeripheralsWithIdentifiers:", @"connectPeripheral:options:",
+             @"cancelPeripheralConnection:"
+         ]) {
+        if (![cls instancesRespondToSelector:NSSelectorFromString(name)]) {
+            LOG(@"control: CBCentralManager %@ is missing", name);
+            return;
+        }
+    }
+    for (NSString *name in @[
+             @"setDelegate:", @"identifier", @"services", @"discoverServices:", @"discoverCharacteristics:forService:",
+             @"setNotifyValue:forCharacteristic:", @"writeValue:forCharacteristic:type:"
+         ]) {
+        if (![peripheral instancesRespondToSelector:NSSelectorFromString(name)]) {
+            LOG(@"control: CBPeripheral %@ is missing", name);
+            return;
+        }
+    }
+    self.retries = 0;
+    self.usable = YES;
+    self.central = [(id<OneiOSBluetooth>)[cls alloc] initWithDelegate:self queue:bannerQueue
+        options:@{ @"kCBInitOptionShowPowerAlert": @NO }];
+}
+
+- (void)drop
+{
+    self.epoch++;
+    id<OneiOSBluetooth> peripheral = self.peripheral;
+    self.peripheral = self.writer = nil;
+    publish(0);
+    [self.central stopScan];
+    if (peripheral) {
+        [peripheral setDelegate:nil];
+        [self.central cancelPeripheralConnection:peripheral];
+    }
+}
+
+- (void)stop
+{
+    self.started = NO;
+    if (!self.central)
+        return;
+    if ([self.central state] == POWERED_ON) {
+        [self drop];
+    } else {
+        self.epoch++;
+        self.peripheral = self.writer = nil;
+        publish(0);
+    }
+    [self.central setDelegate:nil];
+    self.central = nil;
+}
+
+- (void)failed:(NSString *)reason
+{
+    [self drop];
+    if (!self.usable)
+        return;
+    BOOL again = self.retries++ < 1;
+    LOG(@"control: %@; %@", reason, again ? @"one more try" : @"left alone until the headset connects again");
+    if (again)
+        [self after:kRetrySeconds run:^{ [self look]; }];
+}
+
+- (void)refuse:(NSString *)reason
+{
+    self.usable = NO;
+    LOG(@"control: %@; the headset is left alone", reason);
+    [self drop];
+}
+
+- (void)look
+{
+    id found = self.known ? [self.central retrievePeripheralsWithIdentifiers:@[ self.known ]].firstObject : nil;
+    if (found) {
+        [self connect:found];
+        return;
+    }
+    self.epoch++;
+    /* The second time every packet is reported, for an address that came in a later one. */
+    [self.central scanForPeripheralsWithServices:nil
+        options:@{ kUseCase: @(kExternal), @"kCBScanOptionActiveScan": @YES,
+            @"kCBScanOptionAllowDuplicates": @(self.retries > 0) }];
+    [self after:kStepSeconds run:^{ [self failed:@"the headset was not heard on LE"]; }];
+}
+
+- (void)connect:(id<OneiOSBluetooth>)peripheral
+{
+    self.epoch++;
+    self.peripheral = peripheral;
+    [peripheral setDelegate:self];
+    [self.central connectPeripheral:peripheral
+        options:@{ kUseCase: @(kExternal), @"kCBConnectOptionHideFromBTSettings": @YES }];
+    [self after:kStepSeconds run:^{
+        self.known = nil; /* its LE address may have changed */
+        [self failed:@"no LE connection in time"];
+    }];
+}
+
+- (void)send:(const uint8_t *)frame length:(size_t)length
+{
+    if (!length || !self.writer)
+        return;
+    /* As Android chooses for the maker's app. */
+    BOOL plain = ([self.writer properties] & CAN_WRITE_WITHOUT_RESPONSE) != 0;
+    [self.peripheral writeValue:[NSData dataWithBytes:frame length:length] forCharacteristic:self.writer
+        type:plain ? 1 : 0];
+}
+
+- (void)ask:(uint8_t)command
+{
+    uint8_t frame[HEADSET_FRAME_MAX];
+    if (command != HEADSET_COMMAND_LEAK || (settings().leakProof && headset_has_leak_proof(self.number)))
+        [self send:frame length:headset_frame_query(frame, command)];
+}
+
+/* The app too leaves a pause between two questions. */
+- (void)askBothAfter:(double)seconds
+{
+    [self after:seconds run:^{ [self ask:HEADSET_COMMAND_NOISE]; }];
+    [self after:seconds + 0.15 run:^{ [self ask:HEADSET_COMMAND_LEAK]; }];
+}
+
+- (void)setMode:(unsigned)mode
+{
+    uint8_t frame[HEADSET_FRAME_MAX];
+    size_t length = headset_frame_noise(frame, mode);
+    LOG(@"control: noise mode %u asked for: %@", mode, self.answered && length ? @"sent" : @"not sent");
+    if (!self.answered || !length)
+        return;
+    [self send:frame length:length];
+    publish(headset_state_pack(mode)); /* the answer to the question corrects it */
+    [self askBothAfter:kAnswerSeconds];
+}
+
+- (void)leakIs:(uint8_t)value
+{
+    self.leakAnswered = YES;
+    if (!settings().leakProof || !headset_has_leak_proof(self.number))
+        return;
+    double delay;
+    headset_leak leak = self.leak;
+    headset_leak_step step = headset_leak_report(&leak, value, now(), &delay);
+    self.leak = leak;
+    if (value != self.leakValue || step == HEADSET_LEAK_GIVE_UP)
+        LOG(@"control: leak proof is %@ (value %u)%@", value == HEADSET_LEAK_ON ? @"on" : @"off", value,
+            step == HEADSET_LEAK_SEND           ? @"; switching it on"
+                : step == HEADSET_LEAK_GIVE_UP ? @"; refused twice, spatial sound or head tracking may be on"
+                                               : @"");
+    self.leakValue = value;
+    if (step != HEADSET_LEAK_SEND)
+        return;
+    [self after:delay run:^{
+        uint8_t frame[HEADSET_FRAME_MAX];
+        [self send:frame length:headset_frame_leak_on(frame)];
+    }];
+    [self after:delay + kAnswerSeconds run:^{ [self ask:HEADSET_COMMAND_LEAK]; }];
+}
+
+/* The headset can be written to. The first frames only ask; nothing is set before it has answered. */
+- (void)ready
+{
+    self.epoch++;
+    self.since = now();
+    self.answered = self.leakAnswered = NO;
+    self.leakValue = -1;
+    self.leak = (headset_leak) { 0 };
+    LOG(@"control: channel open");
+    if (!headset_has_leak_proof(self.number))
+        LOG(@"control: model %04x has no leak-proof command", self.number);
+    [self askBothAfter:0];
+    [self after:3 run:^{
+        if (!self.answered)
+            [self ask:HEADSET_COMMAND_NOISE];
+        if (!self.leakAnswered)
+            [self ask:HEADSET_COMMAND_LEAK];
+    }];
+    [self after:6 run:^{
+        if (!self.answered)
+            LOG(@"control: no answer about noise control; it is not offered");
+        if (!self.leakAnswered && settings().leakProof && headset_has_leak_proof(self.number))
+            LOG(@"control: no answer about leak proof; it is not switched");
+    }];
+}
+
+#pragma mark CBCentralManagerDelegate
+
+- (void)centralManagerDidUpdateState:(id<OneiOSBluetooth>)central
+{
+    if (central != self.central)
+        return;
+    if ([central state] == POWERED_ON) {
+        if (self.usable)
+            [self look];
+        return;
+    }
+    self.epoch++; /* bluetoothd has already dropped the connection */
+    self.peripheral = self.writer = nil;
+    publish(0);
+}
+
+- (void)centralManager:(id)central didDiscoverPeripheral:(id<OneiOSBluetooth>)peripheral
+     advertisementData:(NSDictionary *)advertisement RSSI:(NSNumber *)strength
+{
+    (void)strength;
+    NSData *data = typed(advertisement, @"kCBAdvDataManufacturerData", NSData.class);
+    if (central != self.central || self.peripheral || !data)
+        return;
+    headset_settings s = settings();
+    unsigned number;
+    headset_advert advert = headset_advert_read(&s.address, data.bytes, data.length, &number);
+    if (advert == HEADSET_ADVERT_OTHER)
+        return;
+    if (advert == HEADSET_ADVERT_UNSUPPORTED) {
+        [self refuse:@"this Picun model has other commands and no leak-proof one"];
+        return;
+    }
+    [self.central stopScan];
+    LOG(@"control: headset heard on LE, Picun model %04x", number);
+    self.number = number;
+    self.known = [peripheral identifier];
+    [self connect:peripheral];
+}
+
+- (void)centralManager:(id)central didConnectPeripheral:(id)peripheral
+{
+    if (central != self.central || peripheral != self.peripheral)
+        return;
+    self.epoch++;
+    [self.peripheral discoverServices:@[ [self uuid:settings().protocol->service] ]];
+    [self after:kStepSeconds run:^{ [self failed:@"the control service did not answer"]; }];
+}
+
+- (void)centralManager:(id)central didFailToConnectPeripheral:(id)peripheral error:(NSError *)error
+{
+    if (central != self.central || peripheral != self.peripheral)
+        return;
+    self.known = nil;
+    [self failed:[NSString stringWithFormat:@"LE connection failed (error %ld)", (long)error.code]];
+}
+
+- (void)centralManager:(id)central didDisconnectPeripheral:(id)peripheral error:(NSError *)error
+{
+    if (central != self.central || peripheral != self.peripheral)
+        return;
+    if (self.writer && now() - self.since > 60)
+        self.retries = 0;
+    [self failed:[NSString stringWithFormat:@"LE connection lost (error %ld)", (long)error.code]];
+}
+
+#pragma mark CBPeripheralDelegate
+
+- (id)uuid:(const char *)text
+{
+    return [(Class<OneiOSBluetooth>)iosClass(@"CBUUID") UUIDWithString:@(text)];
+}
+
+- (id)in:(NSArray *)attributes with:(const char *)text
+{
+    id uuid = [self uuid:text];
+    for (id<OneiOSBluetooth> one in attributes) {
+        if ([[one UUID] isEqual:uuid])
+            return one;
+    }
+    return nil;
+}
+
+- (void)peripheral:(id)peripheral didDiscoverServices:(NSError *)error
+{
+    if (peripheral != self.peripheral)
+        return;
+    const headset_protocol *protocol = settings().protocol;
+    id service = [self in:[self.peripheral services] with:protocol->service];
+    if (service)
+        [self.peripheral discoverCharacteristics:@[ [self uuid:protocol->notify], [self uuid:protocol->write] ]
+            forService:service];
+    else if (error)
+        [self failed:[NSString stringWithFormat:@"service search failed (error %ld)", (long)error.code]];
+    else
+        [self refuse:@"the headset has no Picun control service"];
+}
+
+- (void)peripheral:(id)peripheral didDiscoverCharacteristicsForService:(id<OneiOSBluetooth>)service
+                 error:(NSError *)error
+{
+    if (peripheral != self.peripheral)
+        return;
+    const headset_protocol *protocol = settings().protocol;
+    id notify = [self in:[service characteristics] with:protocol->notify];
+    id<OneiOSBluetooth> writer = [self in:[service characteristics] with:protocol->write];
+    if (error) {
+        [self failed:[NSString stringWithFormat:@"characteristic search failed (error %ld)", (long)error.code]];
+    } else if (!notify || !([writer properties] & (CAN_WRITE | CAN_WRITE_WITHOUT_RESPONSE))) {
+        [self refuse:@"the control service differs"];
+    } else {
+        self.writer = writer;
+        [self.peripheral setNotifyValue:YES forCharacteristic:notify];
+    }
+}
+
+- (void)peripheral:(id)peripheral didUpdateNotificationStateForCharacteristic:(id<OneiOSBluetooth>)characteristic
+                 error:(NSError *)error
+{
+    if (peripheral != self.peripheral)
+        return;
+    if (error || ![characteristic isNotifying])
+        [self failed:[NSString stringWithFormat:@"no notifications (error %ld)", (long)error.code]];
+    else
+        [self ready];
+}
+
+- (void)peripheral:(id)peripheral didUpdateValueForCharacteristic:(id<OneiOSBluetooth>)characteristic
+                 error:(NSError *)error
+{
+    NSData *data = [characteristic value];
+    uint8_t command, value;
+    if (peripheral != self.peripheral || error || !headset_frame_read(data.bytes, data.length, &command, &value))
+        return;
+    if (command == HEADSET_COMMAND_LEAK) {
+        [self leakIs:value];
+    } else if (command == HEADSET_COMMAND_NOISE && headset_noise_mode(value)) {
+        if (!self.answered)
+            LOG(@"control: noise control is offered; the headset is in mode %u", headset_noise_mode(value));
+        self.answered = YES;
+        publish(headset_state_pack(headset_noise_mode(value)));
+    }
+}
+
+- (void)peripheral:(id)peripheral didWriteValueForCharacteristic:(id)characteristic error:(NSError *)error
+{
+    (void)peripheral;
+    (void)characteristic;
+    if (error)
+        LOG(@"control: a command was not accepted (error %ld)", (long)error.code);
+}
+
+@end
+
+/* On bannerQueue. The headset's audio connection came up or went away. */
+static void headsetIsUp(BOOL up)
+{
+    if (up) {
+        control = control ?: [OneiOSHeadsetControl new];
+        [control start];
+    } else {
+        [control stop];
+    }
+}
+
+static void watchRequests(void)
+{
+    static int token = NOTIFY_TOKEN_INVALID;
+    notify_register_dispatch(kRequest, &token, bannerQueue, ^(int from) {
+        uint64_t request = 0;
+        if (notify_get_state(from, &request) == NOTIFY_STATUS_OK)
+            [control setMode:headset_request_read(request)];
+    });
+}
+
+#pragma mark audioaccessoryd: the connection
+
 static BOOL isSelectedDevice(id device)
 {
     headset_settings s = settings();
@@ -390,6 +886,8 @@ static void restartDiscovery(void)
 {
     [discovery invalidate];
     discovery = nil;
+    [control stop];
+    control = nil;
     if (!settings().enabled)
         return;
     Class cls = iosClass(@"CBDiscovery");
@@ -417,14 +915,18 @@ static void restartDiscovery(void)
     [watch setDeviceFoundHandler:^(id found) {
         if (!isSelectedDevice(found))
             return;
-        if (![(id<OneiOSDevice>)found connectedServices])
+        BOOL up = [(id<OneiOSDevice>)found connectedServices] != 0;
+        headsetIsUp(up);
+        if (!up)
             headset_link_down(&link_);
         else if (headset_link_up(&link_, now()))
             showBanner([(id<OneiOSDevice>)found name]);
     }];
     [watch setDeviceLostHandler:^(id lost) {
-        if (isSelectedDevice(lost))
-            headset_link_down(&link_);
+        if (!isSelectedDevice(lost))
+            return;
+        headsetIsUp(NO);
+        headset_link_down(&link_);
     }];
     [watch setInterruptionHandler:^{ headset_link_restart(&link_, now()); }];
     [watch activateWithCompletion:^(NSError *error) {
@@ -437,8 +939,12 @@ static void startAccessoryDaemon(void)
 {
     bannerQueue = dispatch_queue_create("com.oneios.headset.banner", DISPATCH_QUEUE_SERIAL);
     notify_register_check("com.apple.springboard.hasBlankedScreen", &blankToken);
+    watchRequests();
     watchSettings(bannerQueue, ^{ restartDiscovery(); });
-    dispatch_async(bannerQueue, ^{ restartDiscovery(); });
+    dispatch_async(bannerQueue, ^{
+        publish(0); /* a state left by an earlier run of the daemon */
+        restartDiscovery();
+    });
 }
 
 #pragma mark Preferences

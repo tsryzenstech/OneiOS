@@ -7,6 +7,11 @@
 
 #define QUIET_SECONDS 4.0
 
+#define LEAK_ANSWER_SECONDS 0.9 /* less than headset.m waits before it asks */
+#define LEAK_QUIET_SECONDS 60.0
+#define LEAK_BACKOFF_FIRST 5.0
+#define LEAK_BACKOFF_MAX 300.0
+
 static int nibble(char c)
 {
     if (c >= '0' && c <= '9')
@@ -60,53 +65,172 @@ bool headset_is_apple_model(const char *model)
     return !*end && product >= 0x2000 && product <= 0x20ff;
 }
 
-const headset_protocol *const headset_protocols[] = { NULL };
+static const headset_protocol picun = {
+    .vendor = 0x05d6, /* Zhuhai Jieli, the chip maker */
+    .product = 0x000a,
+    .service = "0000ECD0-22ED-CCDB-79C7-71482B33C801",
+    .notify = "0000ECD1-22ED-CCDB-79C7-71482B33C801",
+    .write = "0000ECD2-22ED-CCDB-79C7-71482B33C801",
+};
+const headset_protocol *const headset_protocols[] = { &picun, NULL };
 
-const headset_protocol *headset_protocol_find(const headset_protocol *const *table, unsigned vendor,
-    unsigned product)
+const headset_protocol *headset_protocol_find(unsigned vendor, unsigned product)
 {
-    for (; *table; table++) {
-        if ((*table)->vendor == vendor && (*table)->product == product)
-            return *table;
+    for (const headset_protocol *const *one = headset_protocols; *one; one++) {
+        if ((*one)->vendor == vendor && (*one)->product == product)
+            return *one;
     }
     return NULL;
 }
 
-static bool one_mode(unsigned mode)
+static uint8_t crc8(const uint8_t *bytes, size_t length)
 {
-    return mode == HEADSET_MODE_OFF || mode == HEADSET_MODE_ANC || mode == HEADSET_MODE_TRANSPARENCY;
-}
-
-static bool usable(const headset_command *command)
-{
-    return one_mode(command->mode) && command->length && command->length <= HEADSET_COMMAND_MAX;
-}
-
-unsigned headset_protocol_modes(const headset_protocol *protocol)
-{
-    unsigned modes = 0;
-    for (size_t i = 0; protocol && i < protocol->count; i++) {
-        if (usable(&protocol->commands[i]))
-            modes |= protocol->commands[i].mode;
+    uint8_t crc = 0;
+    while (length--) {
+        crc ^= *bytes++;
+        for (int i = 0; i < 8; i++)
+            crc = (uint8_t)(crc & 1 ? crc >> 1 ^ 0x8c : crc >> 1);
     }
-    return modes & (modes - 1) ? modes : 0;
+    return crc;
 }
 
-headset_result headset_protocol_encode(const headset_protocol *protocol, unsigned mode,
-    const headset_command **command)
+static size_t frame(uint8_t out[HEADSET_FRAME_MAX], uint8_t command, const uint8_t *data, size_t count)
 {
-    *command = NULL;
-    if (!protocol)
-        return HEADSET_NO_PROTOCOL;
-    for (size_t i = 0; i < protocol->count; i++) {
-        if (protocol->commands[i].mode != mode)
+    if ((command != HEADSET_COMMAND_NOISE && command != HEADSET_COMMAND_LEAK) || count + 5 > HEADSET_FRAME_MAX)
+        return 0;
+    out[0] = 0xfc;
+    out[1] = 0xfa;
+    out[2] = (uint8_t)count;
+    out[3] = command;
+    if (count)
+        memcpy(out + 4, data, count);
+    out[4 + count] = crc8(out, 4 + count);
+    return count + 5;
+}
+
+size_t headset_frame_query(uint8_t out[HEADSET_FRAME_MAX], uint8_t command)
+{
+    return frame(out, command, NULL, 0);
+}
+
+size_t headset_frame_noise(uint8_t out[HEADSET_FRAME_MAX], unsigned mode)
+{
+    /* No scene and no level, as the buttons on the app's first page send it: the headset uses its own. */
+    uint8_t data[3] = { 0 };
+    if (mode == HEADSET_MODE_ANC)
+        data[0] = 1;
+    else if (mode == HEADSET_MODE_TRANSPARENCY)
+        data[0] = 2;
+    else if (mode != HEADSET_MODE_OFF)
+        return 0;
+    return frame(out, HEADSET_COMMAND_NOISE, data, sizeof(data));
+}
+
+size_t headset_frame_leak_on(uint8_t out[HEADSET_FRAME_MAX])
+{
+    static const uint8_t on = HEADSET_LEAK_ON;
+    return frame(out, HEADSET_COMMAND_LEAK, &on, 1);
+}
+
+/* The app reads the length and the command at these places and checks neither the first two bytes nor the CRC. */
+bool headset_frame_read(const void *bytes, size_t length, uint8_t *command, uint8_t *value)
+{
+    const uint8_t *b = bytes;
+    if (!b || length < 5 || !b[2] || length < 4u + b[2])
+        return false;
+    *command = b[3];
+    *value = b[4];
+    return true;
+}
+
+unsigned headset_noise_mode(uint8_t value)
+{
+    static const unsigned modes[] = { HEADSET_MODE_OFF, HEADSET_MODE_ANC, HEADSET_MODE_TRANSPARENCY };
+    return value < sizeof(modes) / sizeof(*modes) ? modes[value] : 0;
+}
+
+headset_advert headset_advert_read(const headset_address *address, const void *bytes, size_t length,
+    unsigned *number)
+{
+    static const uint8_t plain[] = { 0xff, 0xff, 0xff, 0xff }, other[] = { 'C', 'X', 'W' };
+    const uint8_t *b = bytes;
+    *number = 0;
+    if (!b || length < 10)
+        return HEADSET_ADVERT_OTHER;
+    bool known = !memcmp(b, plain, sizeof(plain));
+    if (!known && memcmp(b, other, sizeof(other)))
+        return HEADSET_ADVERT_OTHER;
+    for (size_t at = known ? sizeof(plain) : sizeof(other); at + 6 <= length; at++) {
+        bool forward = true, backward = true;
+        for (size_t i = 0; i < 6; i++) {
+            forward &= b[at + i] == address->bytes[i];
+            backward &= b[at + i] == address->bytes[5 - i];
+        }
+        if (!forward && !backward)
             continue;
-        if (!usable(&protocol->commands[i]))
-            return HEADSET_BAD_COMMAND;
-        *command = &protocol->commands[i];
-        return HEADSET_OK;
+        if (!known)
+            return HEADSET_ADVERT_UNSUPPORTED;
+        /* Two layouts: the number at 6 and the address at 16, or the address last and the number 16 from the end. */
+        if (forward && at == 16)
+            *number = (unsigned)(b[6] << 8 | b[7]);
+        else if (backward && at + 6 == length && length >= 20)
+            *number = (unsigned)(b[length - 16] << 8 | b[length - 15]);
+        return HEADSET_ADVERT_MINE;
     }
-    return HEADSET_NO_SUCH_MODE;
+    return HEADSET_ADVERT_OTHER;
+}
+
+bool headset_has_leak_proof(unsigned number)
+{
+    return number != 0x0053; /* the one model the app never asks */
+}
+
+headset_leak_step headset_leak_report(headset_leak *leak, uint8_t value, double now, double *delay)
+{
+    *delay = 0;
+    if (value == HEADSET_LEAK_ON) {
+        leak->failures = 0;
+        return HEADSET_LEAK_FINE;
+    }
+    if (leak->sent && now < leak->last_send + LEAK_ANSWER_SECONDS)
+        return HEADSET_LEAK_WAIT;
+    if (!leak->sent || now - leak->last_send >= LEAK_QUIET_SECONDS + leak->backoff) {
+        leak->failures = 0;
+        leak->backoff = 0;
+    } else {
+        if (leak->failures >= 2)
+            return HEADSET_LEAK_GIVE_UP;
+        leak->backoff = leak->backoff > 0 ? fmin(leak->backoff * 2, LEAK_BACKOFF_MAX) : LEAK_BACKOFF_FIRST;
+        *delay = leak->backoff;
+    }
+    leak->sent = true;
+    leak->failures++;
+    leak->last_send = now + *delay;
+    return HEADSET_LEAK_SEND;
+}
+
+/* "OH" above the mode, so that a state left by something else is not taken for ours. */
+#define STATE_MARK ((uint64_t)0x4f48 << 16)
+
+uint64_t headset_state_pack(unsigned mode)
+{
+    return STATE_MARK | mode;
+}
+
+bool headset_state_read(uint64_t state, unsigned *mode)
+{
+    *mode = (unsigned)(state & 7);
+    return (state & ~(uint64_t)7) == STATE_MARK;
+}
+
+uint64_t headset_request_pack(unsigned mode, uint32_t count)
+{
+    return (uint64_t)count << 32 | mode;
+}
+
+unsigned headset_request_read(uint64_t request)
+{
+    return (unsigned)(request & 7);
 }
 
 float headset_cap(double wanted)

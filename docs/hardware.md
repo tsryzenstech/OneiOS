@@ -1598,8 +1598,10 @@ negotiates is unverified.
 To see the real values, connect a headset, play music and look in iOS's log for `A2DP configured at`: it names the
 codec, the sample rate, the bitpool or bitrate, and the packet interval.
 
-[userland/headset](../userland/headset/README.md) can show one chosen headset as AirPods Max. It changes only
-presentation and the media volume limit, not the Bluetooth identity or the audio path. Not yet run on a phone.
+[userland/headset](../userland/headset/README.md) can show one chosen headset as AirPods Max. It changes
+presentation and the media volume limit, not the Bluetooth identity or the audio path. For a Picun headset it also
+opens a GATT connection from `audioaccessoryd`, sets the headset's noise control from Control Center and keeps its
+leak-proof mode on. Host-tested, not yet run on a phone.
 
 ### The phone [F]
 

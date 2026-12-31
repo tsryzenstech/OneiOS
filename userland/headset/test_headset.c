@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 int main(void)
 {
@@ -30,27 +31,95 @@ int main(void)
     assert(!headset_is_apple_model("Device1,8202x"));
     assert(!headset_is_apple_model(NULL));
 
-    /* As shipped: nothing is known, nothing is offered, and a set fails. */
-    const headset_command *command = &(headset_command) { 0 };
-    assert(!headset_protocols[0]);
-    assert(!headset_protocol_find(headset_protocols, 0x05d6, 0x000a));
-    assert(!headset_protocol_modes(NULL));
-    assert(headset_protocol_encode(NULL, HEADSET_MODE_ANC, &command) == HEADSET_NO_PROTOCOL && !command);
+    const headset_protocol *picun = headset_protocol_find(0x05d6, 0x000a);
+    assert(picun && picun == headset_protocols[0] && !headset_protocols[1]);
+    assert(!headset_protocol_find(0x05d6, 0x000b) && !headset_protocol_find(0, 0));
 
-    /* The mapping itself, with made-up bytes for a made-up headset. */
-    static const headset_command commands[] = {
-        { HEADSET_MODE_OFF, 1, { 0xaa } }, { HEADSET_MODE_ANC, 2, { 0xbb, 0xcc } }, { HEADSET_MODE_TRANSPARENCY, 0, { 0 } }
-    };
-    static const headset_protocol fake = { 0xffff, 1, HEADSET_TRANSPORT_RFCOMM, { 0 }, commands, 3 };
-    static const headset_protocol single = { 0xffff, 2, HEADSET_TRANSPORT_GATT, { 0 }, commands, 1 };
-    static const headset_protocol *const table[] = { &fake, &single, NULL };
-    assert(headset_protocol_find(table, 0xffff, 1) == &fake);
-    assert(!headset_protocol_find(table, 0xffff, 3));
-    assert(headset_protocol_modes(&fake) == (HEADSET_MODE_OFF | HEADSET_MODE_ANC));
-    assert(!headset_protocol_modes(&single));
-    assert(headset_protocol_encode(&fake, HEADSET_MODE_ANC, &command) == HEADSET_OK && command == &commands[1]);
-    assert(headset_protocol_encode(&fake, HEADSET_MODE_TRANSPARENCY, &command) == HEADSET_BAD_COMMAND && !command);
-    assert(headset_protocol_encode(&fake, 8, &command) == HEADSET_NO_SUCH_MODE);
+    /* Frames as the maker's app builds them; the last byte was made with the app's own CRC table. */
+    uint8_t frame[HEADSET_FRAME_MAX];
+#define SAME(length, ...) \
+    do { \
+        static const uint8_t wanted[] = { __VA_ARGS__ }; \
+        assert((length) == sizeof(wanted) && !memcmp(frame, wanted, sizeof(wanted))); \
+    } while (0)
+    SAME(headset_frame_query(frame, HEADSET_COMMAND_NOISE), 0xfc, 0xfa, 0x00, 0x76, 0xa1);
+    SAME(headset_frame_query(frame, HEADSET_COMMAND_LEAK), 0xfc, 0xfa, 0x00, 0x90, 0x95);
+    SAME(headset_frame_noise(frame, HEADSET_MODE_OFF), 0xfc, 0xfa, 0x03, 0x76, 0x00, 0x00, 0x00, 0x13);
+    SAME(headset_frame_noise(frame, HEADSET_MODE_ANC), 0xfc, 0xfa, 0x03, 0x76, 0x01, 0x00, 0x00, 0xb8);
+    SAME(headset_frame_noise(frame, HEADSET_MODE_TRANSPARENCY), 0xfc, 0xfa, 0x03, 0x76, 0x02, 0x00, 0x00, 0x5c);
+    SAME(headset_frame_leak_on(frame), 0xfc, 0xfa, 0x01, 0x90, 0x01, 0xdb);
+    /* No other command, among them the factory reset (0x70), can be built. */
+    for (unsigned command = 0; command < 256; command++) {
+        bool ours = command == HEADSET_COMMAND_NOISE || command == HEADSET_COMMAND_LEAK;
+        assert((headset_frame_query(frame, (uint8_t)command) != 0) == ours);
+    }
+    assert(!headset_frame_noise(frame, 0) && !headset_frame_noise(frame, 3) && !headset_frame_noise(frame, 8));
+
+    uint8_t command = 0, value = 0;
+    static const uint8_t reply[] = { 0xfc, 0xfa, 0x03, 0x76, 0x01, 0x04, 0x10, 0x1e };
+    assert(headset_frame_read(reply, sizeof(reply), &command, &value));
+    assert(command == HEADSET_COMMAND_NOISE && value == 1);
+    assert(headset_frame_read(reply, 7, &command, &value)); /* the app does not need the CRC */
+    assert(!headset_frame_read(reply, 6, &command, &value));
+    assert(!headset_frame_read(reply, 0, &command, &value) && !headset_frame_read(NULL, 8, &command, &value));
+    static const uint8_t empty[] = { 0xfc, 0xfa, 0x00, 0x90, 0x95 };
+    assert(!headset_frame_read(empty, sizeof(empty), &command, &value));
+    assert(headset_noise_mode(0) == HEADSET_MODE_OFF && headset_noise_mode(1) == HEADSET_MODE_ANC);
+    assert(headset_noise_mode(2) == HEADSET_MODE_TRANSPARENCY && !headset_noise_mode(3) && !headset_noise_mode(255));
+
+    /* Advertisements in the layouts the app reads. The address is 02:00:5E:10:AB:CD. */
+    unsigned number;
+    uint8_t forward[22] = { 0xff, 0xff, 0xff, 0xff, 0x00, 0x02, 0x00, 0x53 };
+    memcpy(forward + 16, bytes, 6);
+    assert(headset_advert_read(&address, forward, sizeof(forward), &number) == HEADSET_ADVERT_MINE && number == 0x53);
+    assert(!headset_has_leak_proof(number) && headset_has_leak_proof(0x0061) && headset_has_leak_proof(0));
+    uint8_t backward[24] = { 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x61 };
+    for (int i = 0; i < 6; i++)
+        backward[18 + i] = bytes[5 - i];
+    assert(headset_advert_read(&address, backward, sizeof(backward), &number) == HEADSET_ADVERT_MINE && number == 0x61);
+    uint8_t cxw[12] = { 'C', 'X', 'W', 0x01, 0x01, 0x05 };
+    memcpy(cxw + 6, bytes, 6);
+    assert(headset_advert_read(&address, cxw, sizeof(cxw), &number) == HEADSET_ADVERT_UNSUPPORTED);
+    backward[20] ^= 1; /* a neighbour's headset */
+    cxw[8] ^= 1;
+    forward[0] = 0x4c; /* another maker's packet that happens to have the address */
+    assert(headset_advert_read(&address, backward, sizeof(backward), &number) == HEADSET_ADVERT_OTHER && !number);
+    assert(headset_advert_read(&address, cxw, sizeof(cxw), &number) == HEADSET_ADVERT_OTHER);
+    assert(headset_advert_read(&address, forward, sizeof(forward), &number) == HEADSET_ADVERT_OTHER);
+    for (size_t length = 0; length < 22; length++)
+        assert(headset_advert_read(&address, backward, length, &number) == HEADSET_ADVERT_OTHER);
+    assert(headset_advert_read(&address, NULL, 22, &number) == HEADSET_ADVERT_OTHER);
+
+    /* Leak proof: off is answered at once, a refusal later and only twice, and a later report starts over. */
+    headset_leak leak = { 0 };
+    double delay;
+    assert(headset_leak_report(&leak, 1, 10, &delay) == HEADSET_LEAK_FINE);
+    assert(headset_leak_report(&leak, 0, 11, &delay) == HEADSET_LEAK_SEND && delay == 0);
+    assert(headset_leak_report(&leak, 0, 11.5, &delay) == HEADSET_LEAK_WAIT);
+    assert(headset_leak_report(&leak, 1, 12, &delay) == HEADSET_LEAK_FINE);
+    assert(headset_leak_report(&leak, 2, 200, &delay) == HEADSET_LEAK_SEND && delay == 0); /* the vocal mode */
+    assert(headset_leak_report(&leak, 2, 201, &delay) == HEADSET_LEAK_SEND && delay == 5);
+    assert(headset_leak_report(&leak, 0, 203, &delay) == HEADSET_LEAK_WAIT);
+    assert(headset_leak_report(&leak, 0, 207, &delay) == HEADSET_LEAK_GIVE_UP);
+    assert(headset_leak_report(&leak, 0, 230, &delay) == HEADSET_LEAK_GIVE_UP);
+    assert(headset_leak_report(&leak, 0, 280, &delay) == HEADSET_LEAK_SEND && delay == 0);
+    /* Something that keeps switching it off gets an answer less and less often. */
+    double time = 1000, last = 0;
+    leak = (headset_leak) { 0 };
+    for (int i = 0; i < 12; i++) {
+        assert(headset_leak_report(&leak, 0, time, &delay) == HEADSET_LEAK_SEND && delay >= last && delay <= 300);
+        last = delay;
+        time += delay + 1;
+        assert(headset_leak_report(&leak, 1, time, &delay) == HEADSET_LEAK_FINE);
+        time += 1;
+    }
+    assert(last == 300);
+
+    unsigned mode;
+    assert(headset_state_read(headset_state_pack(HEADSET_MODE_ANC), &mode) && mode == HEADSET_MODE_ANC);
+    assert(!headset_state_read(0, &mode) && !headset_state_read(2, &mode));
+    assert(headset_request_read(headset_request_pack(HEADSET_MODE_TRANSPARENCY, 7)) == HEADSET_MODE_TRANSPARENCY);
+    assert(headset_request_pack(1, 1) != headset_request_pack(1, 2));
 
     assert(headset_cap(NAN) == HEADSET_DEFAULT_CAP);
     assert(headset_cap(0) == HEADSET_DEFAULT_CAP);

@@ -29,43 +29,69 @@ enum {
     HEADSET_MODE_TRANSPARENCY = 4,
 };
 
-typedef enum {
-    HEADSET_TRANSPORT_RFCOMM = 1,
-    HEADSET_TRANSPORT_GATT,
-} headset_transport;
+/*
+ * The control protocol of Picun's headsets, read from the frames that Picun's own Android app builds (README.md).
+ * A frame is FC FA, the length of the data, a command, the data, and a CRC-8/MAXIM over all of that. Without data it
+ * asks for the value. Only the two commands below can be built here: the same channel also resets the headset.
+ */
+#define HEADSET_FRAME_MAX 8
+enum {
+    HEADSET_COMMAND_NOISE = 0x76, /* mode, scene, level; modes 0 off, 1 noise cancelling, 2 transparency */
+    HEADSET_COMMAND_LEAK = 0x90,  /* 0 off (bass), 1 leak proof, 2 vocal */
+};
+enum { HEADSET_LEAK_ON = 1 };
 
-#define HEADSET_COMMAND_MAX 32
 typedef struct {
-    unsigned mode;
-    uint8_t length;
-    uint8_t bytes[HEADSET_COMMAND_MAX];
-} headset_command;
-
-/* What one headset model answers to. An entry needs a capture of the maker's own app (README.md). */
-typedef struct {
-    uint16_t vendor, product;
-    headset_transport transport;
-    uint8_t service[16];
-    const headset_command *commands;
-    size_t count;
+    uint16_t vendor, product; /* of the chip maker, shared by many headsets: only a reason to look for the service */
+    const char *service, *notify, *write;
 } headset_protocol;
 
-typedef enum {
-    HEADSET_OK,
-    HEADSET_NO_PROTOCOL,
-    HEADSET_NO_SUCH_MODE,
-    HEADSET_BAD_COMMAND,
-} headset_result;
-
-/* NULL-terminated. Empty: no Picun or other headset's commands are known. */
+/* NULL-terminated. */
 extern const headset_protocol *const headset_protocols[];
+const headset_protocol *headset_protocol_find(unsigned vendor, unsigned product);
 
-const headset_protocol *headset_protocol_find(const headset_protocol *const *table, unsigned vendor,
-    unsigned product);
-/* The modes the headset really has; 0 (offer nothing) unless there are at least two to choose from. */
-unsigned headset_protocol_modes(const headset_protocol *protocol);
-headset_result headset_protocol_encode(const headset_protocol *protocol, unsigned mode,
-    const headset_command **command);
+/* Each returns the length of the frame, 0 when there is none to send. */
+size_t headset_frame_query(uint8_t out[HEADSET_FRAME_MAX], uint8_t command);
+size_t headset_frame_noise(uint8_t out[HEADSET_FRAME_MAX], unsigned mode);
+size_t headset_frame_leak_on(uint8_t out[HEADSET_FRAME_MAX]);
+
+/* The command and first value of a reply or notification. False for anything else, or for one without a value. */
+bool headset_frame_read(const void *bytes, size_t length, uint8_t *command, uint8_t *value);
+/* The HEADSET_MODE_ bit for the value of a 0x76 reply; 0 for a value that is not known. */
+unsigned headset_noise_mode(uint8_t value);
+
+/* The headset advertises over LE from another address; its manufacturer data has the Bluetooth address iOS shows. */
+typedef enum {
+    HEADSET_ADVERT_OTHER,
+    HEADSET_ADVERT_MINE,
+    HEADSET_ADVERT_UNSUPPORTED, /* the chosen headset, of Picun's other family: other frames, no leak-proof command */
+} headset_advert;
+/* number: Picun's model number as four hexadecimal digits, or 0 when it is not where the app looks for it. */
+headset_advert headset_advert_read(const headset_address *address, const void *bytes, size_t length,
+    unsigned *number);
+bool headset_has_leak_proof(unsigned number);
+
+/* Keeps leak proof on. Each report that it is not leads to at most one frame, later and later if it does not last. */
+typedef struct {
+    bool sent;
+    unsigned failures;
+    double last_send, backoff;
+} headset_leak;
+typedef enum {
+    HEADSET_LEAK_FINE,
+    HEADSET_LEAK_WAIT,    /* a frame is on its way: its answer decides */
+    HEADSET_LEAK_SEND,    /* switch it on after *delay seconds, then ask */
+    HEADSET_LEAK_GIVE_UP, /* refused twice: wait for the next report, at least a minute from now */
+} headset_leak_step;
+headset_leak_step headset_leak_report(headset_leak *leak, uint8_t value, double now, double *delay);
+
+/* What audioaccessoryd tells SpringBoard, as the state of a Darwin notification. 0: no control channel. */
+uint64_t headset_state_pack(unsigned mode);
+/* False when there is no control channel, and for a state that was not packed here. */
+bool headset_state_read(uint64_t state, unsigned *mode);
+/* What SpringBoard asks for. The count makes two equal requests differ. */
+uint64_t headset_request_pack(unsigned mode, uint32_t count);
+unsigned headset_request_read(uint64_t request);
 
 /* A cap from the settings: the default when it is not a number, else kept in 0.25-1. */
 float headset_cap(double wanted);
