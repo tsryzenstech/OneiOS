@@ -1644,6 +1644,7 @@ dependencies = [
  "oneios-fwprep",
  "oneios-gsi",
  "oneios-image",
+ "oneios-ios",
  "oneios-ioslog",
  "oneios-log",
  "oneios-package",

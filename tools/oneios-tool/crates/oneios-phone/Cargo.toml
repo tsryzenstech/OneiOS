@@ -31,6 +31,8 @@ oneios-log.workspace = true
 oneios-fwprep = { path = "../oneios-fwprep" }
 oneios-gsi.workspace = true
 oneios-image.workspace = true
+# `ikernel update --compat`: the boot add-on archive that carries the Apple ID and App Store shims
+oneios-ios.workspace = true
 oneios-package.workspace = true
 oneios-tweaks.workspace = true
 regex = "1"

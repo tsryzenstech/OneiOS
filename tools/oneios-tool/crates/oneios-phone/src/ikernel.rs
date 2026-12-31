@@ -26,6 +26,8 @@
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
 //! - `update --passcode`, `--face-id` and `--face-unlock` update the V54 kit and the stopped guest together.
+//! - `update --compat DIR`: the Apple ID and App Store shims (and DIR's FairPlay daemon) in every staged boot add-on, where
+//!   each session takes them from.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
@@ -51,6 +53,7 @@ mod backup;
 mod bench_input;
 mod clockcheck;
 mod companion;
+mod compat;
 mod home;
 mod mercury_cache;
 mod netbench;
@@ -458,6 +461,9 @@ pub enum Command {
         /// Install the signed Face ID daemon with the UI library and passcode helper.
         #[arg(long, value_name = "FILE")]
         face_unlock: Option<PathBuf>,
+        /// Replace the Apple ID and App Store shims in the staged boot add-ons with DIR's (`build guest compat`).
+        #[arg(long, value_name = "DIR")]
+        compat: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -2883,6 +2889,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         passcode,
         face_id,
         face_unlock,
+        compat,
     } = command
     else {
         return Ok(Vec::new());
@@ -2895,6 +2902,11 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
             let path = path.to_str().context("guest helper path is not UTF-8")?;
             files.push(format!("{}/{rel}={path}", pack::IKERNEL_GUEST));
         }
+    }
+    // --compat needs the phone's add-ons, so its files are added once adb is connected.
+    let others = [gpuhost, ikernel, xnuhost, registry, bundle, ultra_island, vpn_auth];
+    if compat.is_some() && files.is_empty() && others.iter().all(|p| p.is_none()) {
+        return Ok(Vec::new());
     }
     collect_update_items(
         gpuhost.as_deref(),
@@ -3092,7 +3104,18 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 .map(|_| 0)
         }
         Command::Island => island_status(&adb).map(|_| 0),
-        Command::Update { ultra_island, .. } => {
+        Command::Update { ultra_island, compat, .. } => {
+            let mut update_items = update_items;
+            let work = std::env::temp_dir().join(format!("oneios-compat-update-{}", std::process::id()));
+            let _cleanup = oneios_common::job::temp(&work);
+            if let Some(dir) = &compat {
+                adb.refuse_in_session()?;
+                fs::create_dir(&work).with_context(|| work.display().to_string())?;
+                update_items.extend(compat::items(&adb, dir, &work)?);
+                if update_items.is_empty() {
+                    return Ok(0);
+                }
+            }
             let mut originals = Vec::new();
             if ultra_island.is_some() {
                 island_model(&adb)?;

@@ -1552,7 +1552,9 @@ use the same option with the backup's
 `ikernel-root/usr/local/lib/liboneios-ultra-island.dylib`.
 Use `sync-v54` for a first installation.
 
-Use `phone ikernel update` for changed runtime binaries while iOS is stopped. For example,
+Use `phone ikernel update` for changed runtime binaries while iOS is stopped. `--compat DIR` replaces the
+Apple ID and App Store shims (`build guest compat --out DIR`) and, when DIR has it, the FairPlay daemon
+(`build guest fairplayd --out DIR/oneios-fairplayd`) in the staged boot add-ons, where each session start takes them from. For example,
 `$T phone ikernel update --ikernel out/ikernel/bin/ikernel` installs a rebuilt iKernel.
 For a Reims executable change with an unchanged bundle layout, update both the runtime
 executable and build record with `--runtime-file REL=PATH` and the guest executable with

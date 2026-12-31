@@ -237,6 +237,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   the staged V54 runtime, including its file hashes and IDs. Add `--ikernel FILE` when rebuilding iKernel.
   For the first Face ID install include `--passcode FILE --face-id FILE --face-unlock FILE` together.
   A later update can reuse the remaining helpers when their runtime hashes match.
+  `phone ikernel update --compat DIR` replaces the Apple ID and App Store shims (`build guest compat --out DIR`) in every
+  staged boot add-on, with `DIR/oneios-fairplayd` when present, and updates `runtime.json` to match.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
   from the default iKernel guest root. It refuses an active session.
   The optional OneInstaller app can be installed with `phone ikernel install-guest-app`, which also links `/var/jb/bin/oneinstaller`.
