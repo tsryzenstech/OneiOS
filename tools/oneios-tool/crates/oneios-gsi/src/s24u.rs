@@ -345,9 +345,6 @@ pub fn transform(root: &Path, opts: &S24uOptions) -> Result<(TransformReport, St
 }
 
 fn embed_runtime(root: &Path, runtime: &Path) -> Result<Vec<NodeMeta>> {
-    for bin in ["bin/xnuhost", "bin/ikernel", "bin/ikernel-gpuhost"] {
-        ensure!(runtime.join(bin).is_file(), "{} has no {bin}: not an iKernel runtime", runtime.display());
-    }
     let to = root.join(RUNTIME_DIR);
     copy_tree(runtime, &to)?;
     let mut tree = Tree { root, added: Vec::new() };
@@ -388,10 +385,17 @@ pub fn build_image(opts: &S24uOptions) -> Result<ImageBuildReport> {
     adb_keys(&opts.adb_keys)?;
     if let Some(dir) = &opts.stage_runtime {
         ensure!(dir.is_dir(), "runtime stage directory not found: {}", dir.display());
+        if let Some(lacks) = crate::kit::check(dir)? {
+            eprintln!("warning: {lacks}");
+        }
         if let Err(stop) = oneios_package::pack::check(dir) {
             bail!("refusing to embed runtime stage into the image: {stop:?}");
         }
     }
+    write_image(opts)
+}
+
+fn write_image(opts: &S24uOptions) -> Result<ImageBuildReport> {
     let parent = opts.out_image.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let stage = oneios_common::progress::stage_pipeline(
@@ -596,9 +600,8 @@ on nonencrypted
         let mut opts = options(&dir);
         fs::write(&opts.base_image, base(PROPS)).unwrap();
         let runtime = dir.join("runtime");
-        fs::create_dir_all(runtime.join("bin")).unwrap();
+        crate::kit::tests::stand_in(&runtime, "#!/system/bin/sh\n");
         for bin in ["xnuhost", "ikernel", "ikernel-gpuhost"] {
-            fs::write(runtime.join("bin").join(bin), "#!/system/bin/sh\n").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -606,7 +609,9 @@ on nonencrypted
             }
         }
         opts.stage_runtime = Some(runtime);
-        let report = build_image(&opts).unwrap();
+        // Not OneiOS's own iOS code: only the image is under test.
+        assert!(build_image(&opts).unwrap_err().to_string().contains("refusing to embed"));
+        let report = write_image(&opts).unwrap();
         assert_eq!(report.base_build.as_deref(), Some("S928BXXTEST"));
         assert!(report.sparse && report.embedded_runtime && !report.redistributable);
         assert_eq!(detect(&opts.out_image), crate::image::ImageFormat::AndroidSparse);

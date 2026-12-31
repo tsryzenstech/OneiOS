@@ -29,6 +29,8 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
 - `oneios-tool build gsi image --device s24u --base <system.img|super.img> --adb-key <KEY.pub> --out <OUT.img>
   [--stage-runtime DIR]` — builds the Galaxy S24 Ultra's standalone image from the phone's own `system`, with the
   owners, labels and capabilities of the base. Needs e2fsprogs only. The output holds Samsung's files: never share it.
+  Refuses a runtime that iOS cannot start from, warns about parts it lacks (camera, audio, headset, Personal Hotspot,
+  Face ID), and refuses a base whose SELinux policy does not know a word of the added rules.
   Host-tested, not booted: [docs/port-handoff/s24u-standalone-rom.md](../../docs/port-handoff/s24u-standalone-rom.md).
 - `oneios-tool build gsi super --base <super.img> --image <IMG> --out <OUT.img> [--partition system]` — replaces one
   logical partition in a copy of a stock `super` image and leaves the partition table as it is.
