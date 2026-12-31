@@ -423,10 +423,10 @@ fixed its Control Center and Liquid Glass open/close glitches with them (`0cc96d
 | `0001-turnip-a750-sysmem-prim-mode.patch` | `turnip-a750-sysmem-prim-mode.patch` | `FLUSH_PER_OVERLAP` for dynamic feedback and input-attachment draws on non-raster-order pipelines |
 | `0002-turnip-dynamic-feedback-gmem.patch` | `turnip-dynamic-feedback-gmem.patch` | a feedback loop re-dirtied at each pass begin (a split pass stays in sysmem), UCHE invalidate and blit-cache clean before feedback reads on dynamic rendering, GMEM off whenever `feedback_loops != 0`, the pass's pending flushes kept at `vkCmdEndRendering` |
 | `0003-turnip-a750-sysmem-clear-coherency.patch` | `turnip-a750-sysmem-clear-coherency.patch` | CCU flush before `BLIT_EVENT_CLEAR` in sysmem, `FD_CCU_CLEAN_BLIT_CACHE` at the end of a sysmem pass that cleared or blitted |
-| `0004-turnip-gmem-mutable-swap.patch` | `turnip-gmem-mutable-swap.patch` (KGSL hunks) | no double R/B swap of BGRA8 when a frame mixes GMEM and sysmem passes, no swapped clear colour, exact-texel loads and stores of unpadded linear surfaces, GMEM for memoryless attachments |
+| `0004-turnip-gmem-mutable-swap.patch` | `turnip-gmem-mutable-swap.patch` (KGSL hunks) | linear images are not mutable for GMEM transfers, a linear attachment loaded by draws keeps its own swap, exact-texel loads and stores of unpadded linear surfaces, GMEM for memoryless attachments. Revised 2026-12-31: it no longer stores GMEM with the identity swap, which exchanged red and blue of every linear BGRA8 surface ([turnip-swap.md](turnip-swap.md)) |
 
 Check: `cargo test -p oneios-tool turnip_overlays` (names, markers, `git apply --numstat`); the series applies with
-`git am` on `fe24cba` (2026-12-13).
+`git am` on `fe24cba` (2026-12-31).
 
 ## How iDroid applies and builds them
 

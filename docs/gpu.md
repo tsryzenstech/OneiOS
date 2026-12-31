@@ -218,6 +218,7 @@ coordinates cold graphics compiles across first draws and speculative finishes.
 Ordinary shaders, warm cache hits, compute and submission stay parallel.
 Turnip also reduces excess scratch space for large shaders and preserves
 valid buffer ownership when a memory allocation or cache lookup fails.
+Colours of linear BGRA8 surfaces are the same from [tile memory and system memory](port-handoff/turnip-swap.md).
 
 A deferred variant can take longer on first use. One large compile can still
 exhaust memory. Repeat the Flocon wallpaper launch and lock/wake test with

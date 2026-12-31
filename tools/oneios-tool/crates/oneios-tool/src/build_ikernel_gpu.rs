@@ -1814,7 +1814,7 @@ mod tests {
             "prim_order_override",
             "MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE",
             "sysmem_blit_dirty",
-            "tu_gmem_transfer_swap_fixup",
+            "bool override_swap = iview->is_mutable",
             "util_dynarray_num_elements(copies_array, struct copy_entry) >= 128",
             "(uint64_t)info->instr_cost * trips <= 2048",
             "S26_IMAPPER5: verified",
