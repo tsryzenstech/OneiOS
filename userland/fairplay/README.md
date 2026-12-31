@@ -42,7 +42,10 @@ upstream and iauth docs):
 - `POST /v1/fairplay/asset` (`application/json`
   `{url, item_id?, bundle_id?, headers?, sinfs?/sinf? base64}`) →
   `{ok, id, state:"running"}`; 409 when no authorization, 429 at 4 running jobs
-- `GET /v1/fairplay/asset/status?id=<id>`
+- `GET /v1/fairplay/asset/status?id=<id>`; while a job runs it carries `received`
+  and `expected` (bytes of the transfer, `expected` 0 when the server does not say)
+  and then `members_done` and `members_total` (the decryption's place in the
+  package). `appstored`'s hook shows them in the App Store and on the icon
 - `GET`/`HEAD` `/v1/fairplay/asset/<id>` with byte `Range` (200/206/416)
 - `POST /v1/fairplay/asset/remove` (`application/json` `{id}`)
 - `GET /v1/fairplay/verified?sha256=<hex>` → `{ok, verified}` (15-min TTL,

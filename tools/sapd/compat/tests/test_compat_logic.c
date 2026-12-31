@@ -297,6 +297,47 @@ static void test_store_session_ua_alignment(void)
     assert(!oneios_store_request_needs_session_ua_c(NULL, "/x", 1));
 }
 
+static void test_fairplay_progress(void)
+{
+    /* The transfer is 900 of 1000, the decryption the rest, and the two never go back. */
+    assert(oneios_fairplay_progress_milli_c(0, 0, 0, 0) == -1);
+    assert(oneios_fairplay_progress_milli_c(12345, 0, 0, 0) == -1);
+    assert(oneios_fairplay_progress_milli_c(0, 1024591760ULL, 0, 0) == 0);
+    assert(oneios_fairplay_progress_milli_c(512295880ULL, 1024591760ULL, 0, 0) == 450);
+    assert(oneios_fairplay_progress_milli_c(1024591760ULL, 1024591760ULL, 0, 0) == 900);
+    assert(oneios_fairplay_progress_milli_c(2048ULL, 1024ULL, 0, 0) == 900);
+    assert(oneios_fairplay_progress_milli_c(0, 0, 0, 8000) == 900);
+    assert(oneios_fairplay_progress_milli_c(0, 0, 4000, 8000) == 950);
+    assert(oneios_fairplay_progress_milli_c(0, 0, 8000, 8000) == 999);
+}
+
+static void test_find_function_by_string(void)
+{
+    /* A function at index 2 and one at index 10, laid out as clang does: pacibsp, the saved arguments, the string. */
+    uint32_t text[20];
+    const uint64_t at = 0x100328000ULL, first = 0x100629d4fULL, second = 0x100629d88ULL;
+    for (size_t i = 0; i < 20; ++i)
+        text[i] = 0xd503201fu; /* nop */
+    text[2] = 0xd503237fu;  /* pacibsp */
+    text[3] = 0xaa0303f5u;  /* mov x21, x3 */
+    text[4] = 0xaa0203f4u;  /* mov x20, x2 */
+    text[5] = 0xb0001803u;  /* adrp x3, +0x301 pages */
+    text[6] = 0x91353c63u;  /* add x3, x3, #0xd4f */
+    text[10] = 0xd503237fu;
+    text[11] = 0xaa0203f4u;
+    text[12] = 0xb0001803u;
+    text[13] = 0x91362063u; /* add x3, x3, #0xd88 */
+    assert(oneios_find_function_by_string_c(text, 20, at, first, 3) == 2);
+    assert(oneios_find_function_by_string_c(text, 20, at, second, 2) == 10);
+    /* Another shape than the one expected, a string nobody names, and two functions that name it. */
+    assert(oneios_find_function_by_string_c(text, 20, at, first, 2) == -1);
+    assert(oneios_find_function_by_string_c(text, 20, at, second, 3) == -1);
+    assert(oneios_find_function_by_string_c(text, 20, at, 0x100629000ULL, 3) == -1);
+    text[13] = 0x91353c63u;
+    assert(oneios_find_function_by_string_c(text, 20, at, first, 3) == -1);
+    assert(oneios_find_function_by_string_c(NULL, 0, at, first, 3) == -1);
+}
+
 static void test_fairplay_helpers(void)
 {
     /* Source URL policy: HTTPS Apple CDN hosts only, never the daemon's own loopback asset. */
@@ -1081,6 +1122,8 @@ int main(void)
     test_appleid_roles();
     test_store_session_ua_alignment();
     test_fairplay_helpers();
+    test_fairplay_progress();
+    test_find_function_by_string();
     test_fp_auto_enroll_gate();
     test_anisette_provider_procs();
     test_signin_compat_procs();

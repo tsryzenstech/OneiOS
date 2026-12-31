@@ -54,6 +54,7 @@
 #include "core/error.h"
 #include "core/fmt.h"
 #include "core/fs.h"
+#include "core/operation.h"
 #include "core/plist.h"
 #include "core/strings.h"
 #include "core/zip.h"
@@ -374,6 +375,9 @@ struct Job {
   std::string sha256;
   uint64_t item_id = 0;
   std::string bundle_id;
+  // The decryption's place in the package, for the store's progress; members_total is 0 until it starts.
+  uint64_t members_done = 0;
+  uint64_t members_total = 0;
   int64_t created_ms = 0;
   int64_t updated_ms = 0;
   int64_t last_access_ms = 0;
@@ -381,6 +385,8 @@ struct Job {
 
 std::map<std::string, Job> g_jobs;
 std::mutex g_jobs_mu;
+// The transfer of each running job, for its byte counts. Guarded by g_jobs_mu.
+std::map<std::string, NSURLSessionDownloadTask*> g_downloads;
 std::map<std::string, int64_t> g_verified_binaries;  // sha256_hex -> expire_ms
 std::mutex g_verified_mu;
 
@@ -474,6 +480,18 @@ NSDictionary* job_status_json(const Job& j) {
   else
     d[@"error"] = [NSNull null];
   d[@"bytes"] = @(j.size);
+  if (j.state == "running") {
+    // How far a running job is. The caller holds g_jobs_mu.
+    auto it = g_downloads.find(j.id);
+    if (it != g_downloads.end()) {
+      const int64_t received = it->second.countOfBytesReceived;
+      const int64_t expected = it->second.countOfBytesExpectedToReceive;  // -1 when the server does not say
+      d[@"received"] = @(received > 0 ? received : 0);
+      d[@"expected"] = @(expected > 0 ? expected : 0);
+    }
+    d[@"members_done"] = @(j.members_done);
+    d[@"members_total"] = @(j.members_total);
+  }
   d[@"encrypted_images"] = @(j.encrypted_images);
   d[@"decrypted_pages"] = @(j.decrypted_pages);
   d[@"plaintext_verified"] = @(j.plaintext_verified);
@@ -630,7 +648,7 @@ bool move_file_private(const char* src, const std::string& dst, std::string* err
   return true;
 }
 
-bool download_to_file(const std::string& url_text,
+bool download_to_file(const std::string& job_id, const std::string& url_text,
                       const std::vector<std::pair<std::string, std::string>>& headers,
                       const std::string& destination, std::string* error) {
   @autoreleasepool {
@@ -697,9 +715,18 @@ bool download_to_file(const std::string& url_text,
                   dispatch_semaphore_signal(sem);
                 }
               }];
+    {
+      std::lock_guard<std::mutex> lk(g_jobs_mu);
+      g_downloads[job_id] = task;
+    }
     [task resume];
     dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, int64_t(3600) * NSEC_PER_SEC);
-    if (dispatch_semaphore_wait(sem, deadline) != 0) {
+    const bool timed_out = dispatch_semaphore_wait(sem, deadline) != 0;
+    {
+      std::lock_guard<std::mutex> lk(g_jobs_mu);
+      g_downloads.erase(job_id);
+    }
+    if (timed_out) {
       [task cancel];
       [session invalidateAndCancel];
       if (error) *error = "download timed out";
@@ -927,7 +954,7 @@ void job_worker(std::string id, std::string url_text,
     int64_t started = now_ms();
 
     std::string err;
-    bool downloaded = download_to_file(url_text, headers, source, &err);
+    bool downloaded = download_to_file(id, url_text, headers, source, &err);
     if (!job_is_active(id)) {
       cleanup_temp();
       unlink(output.c_str());
@@ -993,7 +1020,18 @@ void job_worker(std::string id, std::string url_text,
       }
       const std::string& decrypt_input = used_patched ? patched : source;
       err.clear();
-      ok = decrypt_once(decrypt_input, output, std::nullopt, &result, &err, &passthrough);
+      const ipa::op::Operation operation([&id](const ipa::op::Progress& p) {
+        if (p.stage != ipa::op::Stage::Decrypting || !p.total) return;
+        std::lock_guard<std::mutex> lk(g_jobs_mu);
+        auto it = g_jobs.find(id);
+        if (it == g_jobs.end()) return;
+        it->second.members_done = p.completed;
+        it->second.members_total = *p.total;
+      });
+      {
+        ipa::op::Scope scope(std::make_shared<const ipa::op::Operation>(operation));
+        ok = decrypt_once(decrypt_input, output, std::nullopt, &result, &err, &passthrough);
+      }
       if (used_patched) unlink(patched.c_str());
     }
 
@@ -1571,15 +1609,17 @@ void* handle_http_client(void* arg) {
       }
     } else if (rq.method == "GET" && rq.path == "/v1/fairplay/asset/status") {
       std::string id = query_param(rq.query, "id");
-      Job j;
-      bool found = false;
+      NSDictionary* status = nil;
       {
         std::lock_guard<std::mutex> lk(g_jobs_mu);
         auto it = g_jobs.find(id);
-        if (it != g_jobs.end()) { j = it->second; j.last_access_ms = now_ms(); it->second.last_access_ms = j.last_access_ms; found = true; }
+        if (it != g_jobs.end()) {
+          it->second.last_access_ms = now_ms();
+          status = job_status_json(it->second);
+        }
       }
-      if (!found) reply_json(fd, 404, "Not Found", @{@"ok": @NO, @"error": @"unknown asset"});
-      else reply_json(fd, 200, "OK", job_status_json(j));
+      if (!status) reply_json(fd, 404, "Not Found", @{@"ok": @NO, @"error": @"unknown asset"});
+      else reply_json(fd, 200, "OK", status);
     } else if (rq.method == "POST" && rq.path == "/v1/fairplay/asset/remove") {
       NSDictionary* body = parse_json_body(rq.body);
       NSString* id = body && [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : nil;

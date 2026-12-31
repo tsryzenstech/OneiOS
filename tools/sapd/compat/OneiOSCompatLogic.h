@@ -1244,6 +1244,69 @@ static inline int oneios_fairplay_asset_status_path_c(char *out, size_t cap, con
     return n > 0 && (size_t)n < cap;
 }
 
+/* How far the daemon is with a package, in thousandths, or -1 while it cannot say: the transfer is 900 of them, the
+ * decryption of the package's members that follows is the rest. Never 1000, since the package then still has to be
+ * copied into place (an SM-S928B on 2026-12-31: 132 s, 17 s and 6 s for a 1 GB package). */
+static inline int oneios_fairplay_progress_milli_c(unsigned long long received, unsigned long long expected,
+                                                   unsigned long long members_done, unsigned long long members_total)
+{
+    if (members_total > 0) {
+        const double part = members_done < members_total ? (double)members_done / (double)members_total : 1.0;
+        const int milli = 900 + (int)(part * 100.0);
+        return milli > 999 ? 999 : milli;
+    }
+    if (expected == 0)
+        return -1;
+    return received < expected ? (int)((double)received / (double)expected * 900.0) : 900;
+}
+
+/* The share of the icon's ring that belongs to the daemon's work; the copy into place moves the rest. */
+#define ONEIOS_FAIRPLAY_ICON_SHARE 0.95
+
+/* The index in `text` (instructions loaded at text_addr) of the one function that refers to string_addr with an adrp
+ * and add pair and keeps its argument number `last_arg` (and none after it) in another register, or -1. appstored
+ * calls its two progress functions directly, with no selector or symbol, and each one names itself in a log string. */
+static inline long oneios_find_function_by_string_c(const uint32_t *text, size_t count, uint64_t text_addr,
+                                                    uint64_t string_addr, unsigned last_arg)
+{
+    long found = -1;
+    if (!text || last_arg > 6)
+        return -1;
+    for (size_t i = 0; i + 1 < count; ++i) {
+        const uint32_t adrp = text[i], add = text[i + 1];
+        if ((adrp & 0x9f000000u) != 0x90000000u || (add & 0xffc00000u) != 0x91000000u ||
+            ((add >> 5) & 31u) != (adrp & 31u))
+            continue;
+        int64_t pages = (int64_t)((((adrp >> 5) & 0x7ffffu) << 2) | ((adrp >> 29) & 3u));
+        if (pages & 0x100000)
+            pages -= 0x200000;
+        const uint64_t page = ((text_addr + i * 4) & ~(uint64_t)0xfff) + (uint64_t)(pages * 4096);
+        if (page + ((add >> 10) & 0xfffu) != string_addr)
+            continue;
+        if (found >= 0)
+            return -1;
+        size_t start = i;
+        while (start > 0 && i - start < 256 && text[start] != 0xd503237fu) /* pacibsp */
+            --start;
+        if (text[start] != 0xd503237fu)
+            return -1;
+        int keeps_last = 0;
+        for (size_t k = start; k < start + 24 && k < count; ++k) {
+            const uint32_t reg = (text[k] >> 16) & 31u;
+            if ((text[k] & 0xffe0ffe0u) != 0xaa0003e0u) /* mov xD, xM */
+                continue;
+            if (reg == last_arg)
+                keeps_last = 1;
+            else if (reg > last_arg && reg < 8)
+                return -1;
+        }
+        if (!keeps_last)
+            return -1;
+        found = (long)start;
+    }
+    return found;
+}
+
 static inline int oneios_fairplay_verified_path_c(char *out, size_t cap, const char *sha256_hex)
 {
     if (!out || cap == 0 || !sha256_hex || strlen(sha256_hex) != 64)

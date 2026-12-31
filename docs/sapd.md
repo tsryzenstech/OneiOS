@@ -283,6 +283,13 @@ binary whose SHA-256 the daemon reported as verified when its own signature chec
 role is new (`kOneiOSAppleIDRoleInstall`), so the shim does nothing else in that process. When the daemon
 has no credential or authorization yet, the hooks leave the old path unchanged.
 
+While the daemon downloads and decrypts a package, `appstored` waits and would show "Waiting". Its hook passes the
+daemon's byte and member counts to the App Store page (through `appstored`'s own progress functions, found by the log
+string each one names) and to the icon (an app asset promise on the install coordinator, which `appstored` then replaces
+with the real package's). The copy into place that follows does not move either back. An iOS build where these are not
+found keeps "Waiting"; `appstored` logs `package progress: store yes|no, icon yes|no` once. A package is given up after
+15 minutes without progress, not 15 minutes in all. Host-tested (24C69's `appstored` binary); not booted yet.
+
 On native iKernel, `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registers per-page keys through the
 emulated `/dev/oneios_fp` ioctls (`runtime/ikernel/src/fairplay_keys.rs`, matching
 `FairPlayPagerCore.h`), and the loader decrypts a `cryptid=1` Mach-O in RAM when a registered key set matches

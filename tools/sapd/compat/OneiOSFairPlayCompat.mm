@@ -35,11 +35,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
+#include <mach-o/dyld.h>
 #include <mach-o/fat.h>
+#include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #include <objc/message.h>
 #include <os/lock.h>
 #include <pthread.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -318,6 +323,200 @@ BOOL fairplay_available() {
   return obj && [obj[@"available"] boolValue] ? YES : NO;
 }
 
+// --- appstored: the package's real progress while the daemon works ----------------------------------
+//
+// The daemon's transfer and decryption take most of an install (149 of 160 s for a 1 GB package on an SM-S928B), and
+// appstored knows nothing of them: the App Store and the icon said "Waiting" all that time. Each status answer now goes
+// to both places iOS shows a download from:
+//   - the App Store page, through appstored's own ProgressCache, with the two functions its download handler calls;
+//   - the icon, through an app asset promise on the install coordinator. appstored replaces it with the promise of the
+//     real package when the daemon is done, as it may with any promise that is not complete.
+// The copy into place that follows starts from 0 again in both, so their setters keep what was already shown.
+// Everything here is optional: a class, a function or an answer that is not as expected leaves the old display.
+
+using ProgressBegin = void (*)(id cache, NSString *bid, long long now, long long total);
+using ProgressUpdate = void (*)(id cache, NSString *bid, long long now);
+
+pthread_mutex_t g_progress_mu = PTHREAD_MUTEX_INITIALIZER;
+id g_progress_cache = nil;
+NSMutableDictionary<NSString *, NSNumber *> *g_store_shown = nil;  // bundle id: ASDProgress units shown so far
+NSMutableDictionary<NSString *, id> *g_icon_promises = nil;        // bundle id: our promise, until the copy is done
+
+IMP g_orig_progress_cache_init = nullptr;
+BOOL g_h_progress_cache_init = NO;
+
+id hook_progress_cache_init(id self, SEL _cmd) {
+  id cache = reinterpret_cast<id (*)(id, SEL)>(g_orig_progress_cache_init)(self, _cmd);
+  pthread_mutex_lock(&g_progress_mu);
+  g_progress_cache = cache;
+  pthread_mutex_unlock(&g_progress_mu);
+  return cache;
+}
+
+IMP g_orig_asd_set_completed = nullptr;
+BOOL g_h_asd_set_completed = NO;
+
+void hook_asd_set_completed(id self, SEL _cmd, long long count) {
+  NSString *bid = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(self, sel_registerName("bundleID"));
+  const long long total = reinterpret_cast<long long (*)(id, SEL)>(objc_msgSend)(self, sel_registerName("totalUnitCount"));
+  if ([bid isKindOfClass:[NSString class]]) {
+    pthread_mutex_lock(&g_progress_mu);
+    NSNumber *shown = g_store_shown[bid];
+    if (shown) {
+      count = MAX(count, shown.longLongValue);
+      if (total > 0 && count >= total)
+        [g_store_shown removeObjectForKey:bid];
+      else
+        g_store_shown[bid] = @(count);
+    }
+    pthread_mutex_unlock(&g_progress_mu);
+  }
+  reinterpret_cast<void (*)(id, SEL, long long)>(g_orig_asd_set_completed)(self, _cmd, count);
+}
+
+IMP g_orig_promise_set_percent = nullptr;
+BOOL g_h_promise_set_percent = NO;
+
+void hook_promise_set_percent(id self, SEL _cmd, double percent) {
+  static Class streaming = objc_getClass("IXPromisedStreamingZipTransfer");
+  if (streaming && [self isKindOfClass:streaming]) {
+    NSString *name = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(self, sel_registerName("name"));
+    if ([name isKindOfClass:[NSString class]]) {
+      pthread_mutex_lock(&g_progress_mu);
+      NSString *package = nil;
+      for (NSString *bid in g_icon_promises) {
+        // appstored names the package's promise "<order>/<bundle id>:<item id>".
+        if ([name containsString:[NSString stringWithFormat:@"/%@:", bid]]) package = bid;
+      }
+      if (package && percent < 1.0)
+        percent = ONEIOS_FAIRPLAY_ICON_SHARE + (1.0 - ONEIOS_FAIRPLAY_ICON_SHARE) * percent;
+      else if (package)
+        [g_icon_promises removeObjectForKey:package];
+      pthread_mutex_unlock(&g_progress_mu);
+    }
+  }
+  reinterpret_cast<void (*)(id, SEL, double)>(g_orig_promise_set_percent)(self, _cmd, percent);
+}
+
+// The address of a function of the main image that names itself in `text`, callable; NULL unless there is exactly one.
+void *main_image_function(const char *text, unsigned lastArg) {
+  const struct mach_header_64 *image = nullptr;
+  for (uint32_t i = 0; i < _dyld_image_count() && !image; ++i) {
+    const auto *h = reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
+    if (h && h->magic == MH_MAGIC_64 && h->filetype == MH_EXECUTE) image = h;
+  }
+  if (!image) return nullptr;
+  const uint8_t *string = nullptr;
+  static const char *const kStringSections[] = {"__oslogstring", "__cstring"};
+  for (const char *section : kStringSections) {
+    unsigned long size = 0;
+    const uint8_t *data = getsectiondata(image, "__TEXT", section, &size);
+    if (data) string = static_cast<const uint8_t *>(memmem(data, size, text, strlen(text) + 1));
+    if (string) break;
+  }
+  unsigned long size = 0;
+  const uint8_t *code = getsectiondata(image, "__TEXT", "__text", &size);
+  if (!string || !code) return nullptr;
+  const long at = oneios_find_function_by_string_c(reinterpret_cast<const uint32_t *>(code), size / 4,
+                                                   reinterpret_cast<uint64_t>(code), reinterpret_cast<uint64_t>(string),
+                                                   lastArg);
+  if (at < 0) return nullptr;
+  void *function = const_cast<uint8_t *>(code) + at * 4;
+#if __has_feature(ptrauth_calls)
+  function = ptrauth_sign_unauthenticated(function, ptrauth_key_function_pointer, 0);
+#endif
+  return function;
+}
+
+ProgressBegin g_progress_begin = nullptr;
+ProgressUpdate g_progress_update = nullptr;
+
+// One package's display. Used by the one thread that waits for the daemon.
+struct PackageProgress {
+  NSString *bid = nil;
+  id coordinator = nil;
+  id promise = nil;
+  long long bytes = 0;  // of the package, for the App Store's rate and time left
+  int shown = -1;       // thousandths
+
+  PackageProgress(id task, NSString *bundle) : bid(bundle), coordinator(get_ivar_obj(task, "_coordinator")) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      g_progress_begin = reinterpret_cast<ProgressBegin>(
+          main_image_function("Failed to begin download progress: %lld with no bundleID", 3));
+      g_progress_update = reinterpret_cast<ProgressUpdate>(
+          main_image_function("Failed to update download progress: %lld with no bundleID", 2));
+      oneios_fairplay_note([NSString stringWithFormat:@"package progress: store %@, icon %@",
+                                                      g_progress_begin && g_progress_update ? @"yes" : @"no",
+                                                      objc_getClass("IXPromisedTransferToPath") ? @"yes" : @"no"]);
+    });
+    forget(bid);
+  }
+
+  static void forget(NSString *bundle) {
+    if (bundle.length == 0) return;
+    pthread_mutex_lock(&g_progress_mu);
+    [g_store_shown removeObjectForKey:bundle];
+    [g_icon_promises removeObjectForKey:bundle];
+    pthread_mutex_unlock(&g_progress_mu);
+  }
+
+  void show(NSDictionary *status) {
+    const unsigned long long expected = parse_u64_obj(status[@"expected"]);
+    const int milli = oneios_fairplay_progress_milli_c(parse_u64_obj(status[@"received"]), expected,
+                                                       parse_u64_obj(status[@"members_done"]),
+                                                       parse_u64_obj(status[@"members_total"]));
+    if (bid.length == 0 || milli <= shown) return;
+    const BOOL first = shown < 0;
+    if (first) bytes = expected > 0 ? static_cast<long long>(expected) : 1000;
+    pthread_mutex_lock(&g_progress_mu);
+    id cache = g_progress_cache;
+    if (first) {
+      if (!g_store_shown) g_store_shown = [NSMutableDictionary dictionary];
+      g_store_shown[bid] = @0;
+    }
+    pthread_mutex_unlock(&g_progress_mu);
+    if (cache && g_progress_begin && g_progress_update) {
+      const long long now = static_cast<long long>(static_cast<double>(bytes) * milli / 1000.0);
+      if (first)
+        g_progress_begin(cache, bid, now, bytes);
+      else
+        g_progress_update(cache, bid, now);
+    }
+    // A call to installcoordinationd for each hundredth.
+    if (first || milli / 10 != shown / 10) show_on_icon(first, milli);
+    shown = milli;
+  }
+
+  void show_on_icon(BOOL first, int milli) {
+    if (first) {
+      Class transfer = objc_getClass("IXPromisedTransferToPath");
+      SEL make = sel_registerName("initWithName:client:diskSpaceNeeded:");
+      SEL set = sel_registerName("setAppAssetPromise:error:");
+      if (!transfer || ![transfer instancesRespondToSelector:make] || ![coordinator respondsToSelector:set]) return;
+      // Client 1 is the App Store, which is this process.
+      promise = reinterpret_cast<id (*)(id, SEL, id, unsigned long long, unsigned long long)>(objc_msgSend)(
+          [transfer alloc], make, [NSString stringWithFormat:@"OneiOS package %@", bid], 1ULL,
+          static_cast<unsigned long long>(bytes));
+      NSError *error = nil;
+      if (!promise || !reinterpret_cast<BOOL (*)(id, SEL, id, NSError **)>(objc_msgSend)(coordinator, set, promise,
+                                                                                         &error)) {
+        oneios_fairplay_note([NSString stringWithFormat:@"package progress: no icon for %@ (%@)", bid,
+                                                        error.localizedDescription]);
+        promise = nil;
+        return;
+      }
+      pthread_mutex_lock(&g_progress_mu);
+      if (!g_icon_promises) g_icon_promises = [NSMutableDictionary dictionary];
+      g_icon_promises[bid] = promise;
+      pthread_mutex_unlock(&g_progress_mu);
+    }
+    if (promise)
+      reinterpret_cast<void (*)(id, SEL, double)>(objc_msgSend)(promise, sel_registerName("setPercentComplete:"),
+                                                                milli / 1000.0 * ONEIOS_FAIRPLAY_ICON_SHARE);
+  }
+};
+
 BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *sinfs, unsigned long long itemId,
                             NSString *bid, NSString *__autoreleasing *outURL, unsigned long long *outSize,
                             BOOL *outPlaintextVerified, BOOL *outPassthrough) {
@@ -355,27 +554,36 @@ BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *s
       !oneios_fairplay_asset_url_c(assetURLC, sizeof assetURLC, assetId.UTF8String))
     return NO;
   NSString *statusPath = [NSString stringWithUTF8String:statusPathC];
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+  // Give up after 15 minutes without a step forward, however long a large package takes.
+  constexpr int64_t kStalledMs = 15LL * 60LL * 1000LL;
+  int64_t deadline = monotonic_ms() + kStalledMs;
+  PackageProgress progress(dlTask, bid);
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:sel_registerName("isCancelled")] &&
         reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset cancelled item=%llu id=%@", itemId, assetId]);
       fairplay_remove_asset_id(assetId);
+      PackageProgress::forget(bid);
       return NO;
     }
     if (monotonic_ms() >= deadline) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset timeout item=%llu id=%@", itemId, assetId]);
       fairplay_remove_asset_id(assetId);
+      PackageProgress::forget(bid);
       return NO;
     }
     long sst = 0;
     NSData *sr = fairplay_json_request(@"GET", statusPath, nil, &sst);
     if (sst != 200 || sr.length == 0) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset status failed item=%llu status=%ld", itemId, sst]);
+      PackageProgress::forget(bid);
       return NO;
     }
     id so = parse_json_object(sr);
-    if (!so) return NO;
+    if (!so) {
+      PackageProgress::forget(bid);
+      return NO;
+    }
     NSDictionary *dict = (NSDictionary *)so;
     NSString *state = [dict[@"state"] isKindOfClass:[NSString class]] ? dict[@"state"] : nil;
     if ([state isEqualToString:@"ready"]) {
@@ -390,8 +598,12 @@ BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *s
       NSString *err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset failed item=%llu error=%@", itemId, err]);
       fairplay_remove_asset_id(assetId);
+      PackageProgress::forget(bid);
       return NO;
     }
+    const int before = progress.shown;
+    progress.show(dict);
+    if (progress.shown > before) deadline = monotonic_ms() + kStalledMs;
     usleep(200000);
   }
 }
@@ -1335,6 +1547,20 @@ BOOL oneios_appleid_activate_fairplay_install(NSError **error) {
                             reinterpret_cast<IMP>(hook_app_inst_main), &g_orig_app_inst_main, &g_h_app_inst_main,
                             @"-[AppInstallInstallTask main]", &first);
       }
+      // The package's progress is display only: an ABI that is not as expected must not fail the install hooks.
+      NSError *display = nil;
+      static const char *const kInitArgs[] = {"@", ":"};
+      static const char *const kCountArgs[] = {"@", ":", "q"};
+      static const char *const kPercentArgs[] = {"@", ":", "d"};
+      (void)register_hook(objc_getClass("ProgressCache"), "init", "@", kInitArgs, 2,
+                          reinterpret_cast<IMP>(hook_progress_cache_init), &g_orig_progress_cache_init,
+                          &g_h_progress_cache_init, @"-[ProgressCache init]", &display);
+      (void)register_hook(objc_getClass("ASDProgress"), "setCompletedUnitCount:", "v", kCountArgs, 3,
+                          reinterpret_cast<IMP>(hook_asd_set_completed), &g_orig_asd_set_completed,
+                          &g_h_asd_set_completed, @"-[ASDProgress setCompletedUnitCount:]", &display);
+      (void)register_hook(objc_getClass("IXDataPromise"), "setPercentComplete:", "v", kPercentArgs, 3,
+                          reinterpret_cast<IMP>(hook_promise_set_percent), &g_orig_promise_set_percent,
+                          &g_h_promise_set_percent, @"-[IXDataPromise setPercentComplete:]", &display);
     }
   }
   if (first && error) *error = first;
