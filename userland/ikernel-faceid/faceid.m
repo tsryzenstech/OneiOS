@@ -34,9 +34,11 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 #import <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <notify.h>
 #include <stdarg.h>
 #include <sys/socket.h>
@@ -82,8 +84,8 @@ say(const char *fmt, ...)
 	}
 	line[n++] = '\n';
 	line[n] = '\0';
-	/* Settings' unified log makes the selected private hooks visible to ioslog. */
-	NSLog(@"%s", line);
+	/* Public: this library's NSLog(@"%s") lines were stored as <private> on 27.3, so ioslog showed none of them. */
+	os_log(OS_LOG_DEFAULT, "%{public}s", line);
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	if (fd >= 0) {
 		write(fd, line, (size_t)n);
@@ -170,11 +172,12 @@ engine_ask(NSString *request)
 	if (s < 0) {
 		return nil;
 	}
-	struct timeval tv = { .tv_sec = 3 };    /* (RESET / STATUS answer at once unless a scan holds the engine) */
-	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	NSString *line = [request stringByAppendingString:@"\n"];
 	send(s, line.UTF8String, strlen(line.UTF8String), 0);
-	NSString *answer = engine_line(s);
+	/* RESET and STATUS answer at once unless a scan holds the engine. poll, as iKernel does not apply SO_RCVTIMEO to
+	 * a UNIX socket and this can be the main thread; the answer is one short line, sent whole. */
+	struct pollfd p = { .fd = s, .events = POLLIN };
+	NSString *answer = poll(&p, 1, 3000) > 0 ? engine_line(s) : nil;
 	close(s);
 	return answer;
 }
@@ -1852,6 +1855,8 @@ oneios_faceid_start(void)
 	}
 	@autoreleasepool {
 		if (in_prefs) {
+			/* The daemon puts PearlIDCapability into MobileGestalt's cache before it answers, and the pane is chosen from it. */
+			(void)engine_enrolled();
 			/* (16.5 loaded these at the start too: the device hooks are in before the pane asks) */
 			dlopen("/System/Library/PrivateFrameworks/BiometricKit.framework/BiometricKit", RTLD_LAZY);
 			dlopen("/System/Library/PrivateFrameworks/BiometricKitUI.framework/BiometricKitUI", RTLD_LAZY);

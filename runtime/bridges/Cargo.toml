@@ -69,5 +69,14 @@ path = "tools/wifictl.rs"
 name = "sensorctl"
 path = "tools/sensorctl.rs"
 
+# the fingerprint sensor through the vendor HAL (hal/fingerprint.rs)
+[[bin]]
+name = "fingerctl"
+path = "tools/fingerctl.rs"
+[[test]]
+name = "finger_binder"
+path = "tests/finger_binder.rs"
+harness = false
+
 [build-dependencies]
 cc = "1"

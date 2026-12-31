@@ -471,7 +471,7 @@ runtime/tests/host.sh             # what CI runs for the runtime: cargo test, fm
 
 `runtime/build.sh STAGE` runs `cargo build --release --locked --target aarch64-linux-android` twice: the static programs
 (`crt-static`; target dir `runtime/target/android-static`: `xnuhost` and `gpuctl` of the `xnuhost` crate; `bridgectl`,
-`wifictl`, `brightctl`, `batteryctl`, `thermalctl`, `sensorctl` of `onebridges`) and the dynamic ones that call Android's libraries
+`wifictl`, `brightctl`, `batteryctl`, `thermalctl`, `sensorctl`, `fingerctl` of `onebridges`) and the dynamic ones that call Android's libraries
 (`runtime/target/android`: `oneios-audio` of `onebridges`, `oneios-camera` and `camctl` of `onecamera`,
 `oneios-encoder` and `encctl` of `oneencoder`), then `oneios-tool build runtime display` (`oneios-display`,
 `displayctl`, `liboneios-display.so`, `oneios-display.dex`) and copies `runtime/bridges/net/oneios-net.sh`; every
@@ -718,6 +718,11 @@ in a complete local runtime package, add `--with-ikernel-face-id` alongside
 With the guest stopped, install all three helpers together on first use.
 Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
 Later Face ID updates can omit helpers already verified in the staged runtime.
+If the staged runtime is older than the daemon's signing identifier, the update is refused:
+stage the matching runtime first, or add `--runtime-file bin/oneios-tool=PATH` with its Android build.
+On 24C69, run `oneios-tool phone ikernel update --face-model` once per guest root, from a Mac with macOS 27.3
+(or `--face-model FILE` with its `facerec_fp3.1.3b_fa1.3.espresso.weights_nonane`). Face ID cannot enroll without it.
+There is no protection against photos ([native runtime](native-runtime.md#native-iphone-passcode-state)).
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example
