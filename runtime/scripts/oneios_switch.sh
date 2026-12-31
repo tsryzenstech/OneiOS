@@ -120,6 +120,37 @@ boot_id() { cat "$T/proc/sys/kernel/random/boot_id" 2>/dev/null; }
 # "dev:inode:size:mtime" of a file: what root recorded when it staged it.
 file_id() { stat -c '%d:%i:%s:%Y' "$1" 2>/dev/null; }
 
+# --- WAITING WITHOUT A PROCESS ----------------------------------------------
+# The session's loops (--watch, --keys, --feed, --usb-watch, --cpu-cap) run for
+# as long as iOS does. On the S24 Ultra each "sleep" (toybox, not a builtin of
+# Android's mksh), "stat" or "$(...)" of theirs cost about 20 ms of CPU, most of
+# it in the kernel (fork, exec, exit), and together they took 23 % of a core for
+# the whole session, the screen off included (2026-12-31). pause waits in the
+# shell itself: a read with a time limit on a FIFO nobody can write, because it
+# has no name any more once it is open. Anything but the time limit's own answer
+# (above 128) falls back to sleep, so a wait is never cut to a busy loop.
+PAUSE=0
+pause_start() {
+    PAUSE=0
+    [ -z "$T" ] || [ "${ONEIOS_TEST_PAUSE:-0}" = 1 ] || return 0
+    _pf="$CTL/.pause.$$"
+    rm -f "$_pf" 2>/dev/null
+    # (Tried in a subshell first: a failed redirection of exec ends the shell.)
+    if mkfifo -m 600 "$_pf" 2>/dev/null && ( exec 9<>"$_pf" ) 2>/dev/null; then
+        exec 9<>"$_pf"
+        PAUSE=1
+    fi
+    rm -f "$_pf" 2>/dev/null
+    return 0
+}
+pause() { # <seconds>
+    if [ "$PAUSE" = 1 ]; then
+        IFS= read -r -t "$1" _pz 2>/dev/null <&9
+        [ $? -le 128 ] || return 0
+    fi
+    sleep "$1"
+}
+
 # --- THE WAY BACK'S OWN HELPERS ---------------------------------------------
 # The watcher and the key readers must run whatever the guest does. They are
 # One UI-side processes in init's mount namespace; this puts the calling shell
@@ -2176,6 +2207,7 @@ case "$MODE" in
             return 0
         }
         echo 0 > "$CTL/cpu-cap.level"
+        pause_start
         csay "watching every $CAP_EVERY s: case $CASE_F (policy=$CASE_POLICY), cell $CELL_F; policies:$(for node in $NODES; do printf " %s" "$(pol_name "$node")"; done), tops$TOPS; independent case and battery caps; only battery level 3 asks for return"
         if [ "$BOOT_PACE_ON" = 1 ]; then
             csay "boot pace: capping CPU policies to $BOOT_PCT % of top for first $BOOT_PACE_SECS s (GPU uncapped; lifts to 100 % after boot)"
@@ -2227,11 +2259,11 @@ case "$MODE" in
                 j=0
                 while [ "$j" -lt 8 ]; do
                     soc_tick || exit 0
-                    sleep 0.25
+                    pause 0.25
                     j=$((j + 1))
                 done
             else
-                sleep $CAP_EVERY
+                pause $CAP_EVERY
             fi
         done ;;
     --usb-watch)
@@ -2366,7 +2398,8 @@ case "$MODE" in
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
         last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
-        unplugged=0; reconnect_adbd=0; last_udc=""
+        unplugged=0; reconnect_adbd=0; last_udc=""; steady_seen=0
+        pause_start
         while [ ! -e "$CTL/usb-watch.off" ]; do
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
@@ -2383,7 +2416,7 @@ case "$MODE" in
             if [ "$cable" != 1 ]; then
                 [ "$offline" = 1 ] || usay "cable is '${cable_raw:-unreadable}': offline immediately; USB repairs suspended"
                 unplugged=1
-                offline=1; online_samples=0; last_udc=""
+                offline=1; online_samples=0; last_udc=""; steady_seen=0
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
@@ -2405,12 +2438,21 @@ case "$MODE" in
                 fi
                 last_udc=$udc_state
             fi
-            if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
+            # A host that has the gadget configured, on One UI's controller, is adb at work: only the full sample
+            # (every tenth poll) reads the properties then, not five getprop processes on every poll.
+            steady=0
+            if [ "$full" = 0 ] && [ "$offline" = 0 ] && [ -n "$CTRL" ] && [ "$udc_state" = configured ] &&
+                [ "$reconnect_adbd" = 0 ] && [ "$steady_seen" = 1 ]; then
+                usb_binding
+                [ "$b" != "$CTRL" ] || steady=1
+            fi
+            if [ "$offline" = 0 ] && [ "$steady" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 if [ "$full" = 0 ]; then
                     cfg=$(getprop sys.usb.config); usb_binding
                     adbd=$(getprop init.svc.adbd)
                 fi
                 [ -z "$b" ] || failed_bind=0
+                steady_seen=0; steady_was="$fix $tries"
                 if [ "$reconnect_adbd" = 1 ]; then
                     reconnect_adbd=0
                     usb_rearm_gadget "USB reconnected: restart adbd on fresh FunctionFS endpoints" restart-adbd
@@ -2459,8 +2501,12 @@ case "$MODE" in
                     fi
                     [ -z "$reason" ] || usb_rearm_gadget "$reason"
                 fi
+                # Nothing to repair, and past the 15 s of a new plug-in.
+                if [ "$steady_was" = "$fix $tries" ] && [ "$adbd" = running ] && usb_has_adb "$cfg" && [ $((n - plug)) -ge 5 ]; then
+                    steady_seen=1
+                fi
             fi
-            sleep $EVERY; n=$((n + 1))
+            pause $EVERY; n=$((n + 1))
         done
         usay "ended (control/usb-watch.off)"
         exit 0 ;;
@@ -2750,11 +2796,22 @@ case "$MODE" in
         [ -z "$T" ] || exit 3
         L="$CTL/watchdog_feeder.log"
         was=""
+        pause_start
+        # The driver looks for a V anywhere in one write, so the shell's own echo does (printf is a process on
+        # Android). A refused write goes through the old way, which has the reason for the log.
+        wd_kick() { # <node> <word for a write that went through>
+            if { echo V > "$1"; } 2>/dev/null; then now="$now $1:$2"; return 0; fi
+            if e=$(printf V 2>&1 > "$1"); then now="$now $1:$2"; else now="$now $1:refused($e)"; fi
+        }
         while [ ! -e "$CTL/feeder.off" ]; do
             now=""
-            for wd in /dev/watchdog /dev/softdog $(cat "$CTL/softdog_nodes" 2>/dev/null); do
+            nodes="/dev/watchdog /dev/softdog"
+            [ ! -r "$CTL/softdog_nodes" ] || while IFS= read -r wd; do
+                case " $nodes " in *" $wd "*) ;; *) nodes="$nodes $wd" ;; esac
+            done < "$CTL/softdog_nodes"
+            for wd in $nodes; do
                 [ -c "$wd" ] || continue
-                if e=$(printf V 2>&1 > "$wd"); then now="$now $wd:written"; else now="$now $wd:refused($e)"; fi
+                wd_kick "$wd" written
             done
             for w in /sys/class/watchdog/watchdog*; do
                 ws=""; IFS= read -r ws 2>/dev/null < "$w/state" || : # no process per file
@@ -2763,10 +2820,10 @@ case "$MODE" in
                 case "$wi" in *[Ss]oft*) ;; *) continue ;; esac
                 d=/dev/${w##*/}
                 [ -c "$d" ] || continue
-                if e=$(printf V 2>&1 > "$d"); then now="$now $d:kicked"; else now="$now $d:refused($e)"; fi
+                wd_kick "$d" kicked
             done
             [ "$now" = "$was" ] || { echo "$(date +%T)$now" >> "$L"; was=$now; }
-            sleep 2
+            pause 2
         done
         exit 0
         ;;
@@ -2896,6 +2953,7 @@ case "$MODE" in
         kd=$2 tok=$3
         KS="$CTL/keys"
         reader_start
+        pause_start
         # A removed evdev fd can keep getevent alive in a tight error loop.
         # Watch the path identity separately so only this device's reader dies.
         key_stream() {
@@ -2903,12 +2961,24 @@ case "$MODE" in
             identity=$(stat -c '%d:%i' "$node" 2>/dev/null) || return 0
             getevent -lq "$kd" 2>/dev/null &
             ge=$!
+            held_fd=""
             while command kill -0 "$ge" 2>/dev/null; do
-                current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
-                [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                # The device getevent holds open against the one the path names
+                # now, compared by the shell itself; stat (a process) until its
+                # descriptor is found, and whenever the two differ.
+                if [ -z "$held_fd" ]; then
+                    for f in 3 4 5 6 7 8 9; do
+                        [ "$node" -ef "$P/$ge/fd/$f" ] && { held_fd=$f; break; }
+                    done
+                fi
+                if [ -z "$held_fd" ] || ! [ "$node" -ef "$P/$ge/fd/$held_fd" ]; then
+                    held_fd=""
+                    current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
+                    [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                fi
                 cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :
                 [ "$cur" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
-                sleep 1
+                pause 1
             done
             wait "$ge" 2>/dev/null
         }
@@ -3071,6 +3141,21 @@ case "$MODE" in
         inner=$(cat "$CTL/inner.pid" 2>/dev/null)
         handoff=0
         t=0
+        pause_start
+        # xnuhost's namespace against its parent's (the inner shell), compared by the shell itself. That shell's own
+        # namespace is checked against the recorded one with readlink (a process), as xnuhost's is, every tenth look
+        # and whenever the short way does not say yes.
+        looks=0
+        xnuhost_lives() {
+            if [ "$looks" -gt 0 ] && [ "$P/$pid/ns/mnt" -ef "$P/$inner/ns/mnt" ]; then
+                looks=$((looks - 1))
+                return 0
+            fi
+            looks=0
+            [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ] || return 1
+            if [ -n "$inner" ] && [ "$(readlink "$P/$inner/ns/mnt" 2>/dev/null)" = "$ns" ]; then looks=9; fi
+            return 0
+        }
         while :; do
             # A return someone else started (the app, adb, the key readers) is
             # theirs, with its own guard. Any other state, an unreadable one
@@ -3080,7 +3165,7 @@ case "$MODE" in
                 returning|returned) echo "$(date '+%F %T') watcher: a return is under way or done; nothing to do"; exit 0 ;;
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
-            if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
+            if ! xnuhost_lives; then
                 # session/ is guest-writable. Only adopt the inner shell's own
                 # xnuhost child, in the original namespace. Keep checking returns
                 # and feeding the wakelock during the bounded handoff.
@@ -3114,7 +3199,7 @@ case "$MODE" in
             # Nothing else keeps the phone awake with One UI's framework gone:
             # the session's wakelock again every 10 s, whoever released it.
             [ $((t % 10)) = 0 ] && awake
-            sleep 1; t=$((t + 1))
+            pause 1; t=$((t + 1))
         done
         ;;
     session|--check) ;;

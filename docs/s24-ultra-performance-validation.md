@@ -169,3 +169,18 @@ and uses MTU-sized scratch for normal traffic; the jumbo control-frame filter re
 The adaptive spin calculation also keeps its kernel-turn timing local and stores the previous
 user-turn timing with its owning vCPU instead of using adjacent shared slots. This does not
 change spin thresholds, wakeups, or CPU placement.
+
+## Host CPU of a session (2026-12-31)
+
+SM-S928B, iOS 27.3 (24C69), runtime 0.1.129, a 44 minute native iKernel session. The `thermal: 30 s: host CPU` lines
+said 320 to 590 % of 800 in use (sys 142 to 395 %) and 80 to 95 % with the screen quiet (sys about 50 %). What took it,
+from `/proc/PID/stat` read over adb and `simpleperf stat` with `raw_syscalls:sys_enter` (nothing is written on the
+phone; `record` needs a file there):
+
+| What | Measured | State |
+|---|---|---|
+| The switch script's loops (`sh` and the processes they start) | about 620 s of CPU in 2670 s, 23 % of a core at all times; 1200 page faults a second for each one-second loop | Fixed: `pause` and `-ef` in the shell. On the phone 100 turns of the old watcher cost 5.4 s of CPU, of the new one 0.04 s |
+| `bird` (iCloud Drive) asserting and starting again, 11 times in 14 minutes, each with a 240 line `kev`/`knote` report | the reports are its crash reports, printed on a breakpoint or a segmentation fault only, about 35 ms each | Fixed: `fchmod_extended` takes `KAUTH_UID_NONE` for no owner |
+
+Not booted yet with these fixes. The proof on the next boot: the quiet `host CPU` line falls by about 20 points, and no
+`iCloudDriveCore.framework/bird` breakpoint line is in `xnuhost.log`.

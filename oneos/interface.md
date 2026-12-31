@@ -339,6 +339,13 @@ and, far higher, shuts the phone down, but caps no CPU), so the cap keeps only t
 reached and under the usual 60 C discharge limit of a Li-ion cell [a guess: Samsung's own battery limits were not read
 on the phone].
 
+**The session's loops start no process** (2026-12-31). `--watch`, `--keys`, `--feed`, `--usb-watch` and `--cpu-cap` run for
+the whole session. Each turn waits in the shell (`pause`: a `read -t` on a FIFO without a name; `sleep` when that
+answers anything but its time limit) and compares namespaces and device nodes with the shell's `-ef`. Before, every turn
+started a `sleep` and one to four of `readlink`, `stat`, `printf` and `getprop`: on the S24 Ultra 23 % of a core for the
+whole session, screen off included (docs/s24-ultra-performance-validation.md, "Host CPU of a session"). The watcher
+still reads xnuhost's namespace name every tenth second, and at once when the short comparison fails.
+
 **The stop loop, both modes** (stage 2a, takeover-stages 2026-11-23). `oneios_switch.sh --stop-loop XNUHOST` keeps
 zygote, zygote_secondary, `bootanim` and every name of `control/base/stopped` stopped. It runs `XNUHOST --prop-wait 60
 init.svc.NAME=running ...` ([docs/booter.md](../docs/booter.md) 2.9d), which sleeps on init's property area until one
@@ -576,6 +583,8 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
    different. The watcher reads single-line kernel attributes with shell builtins and shares each full sample
    with that tick's repair checks. Unplugging immediately suspends writes. It takes two consecutive online
+   While a host has the gadget configured on One UI's controller and the last repair check found nothing, only the
+   30 s sample reads the properties, so a lost property is seen within 30 s there and within 3 s otherwise.
    samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. On a
    debounced reconnect, the watcher cycles the gadget and stops `adbd` so init creates fresh FunctionFS endpoints.
    It also detects a configured UDC losing its host while VBUS remains online. The existing repair opt-out applies.
