@@ -264,7 +264,6 @@ pub fn transform(root: &Path, opts: &S24uOptions) -> Result<(TransformReport, St
         ("ro.debuggable", "1"),
         ("ro.adb.secure", "1"),
         ("service.adb.root", "1"),
-        ("persist.sys.usb.config", "adb"),
     ] {
         set_build_prop(&prop_file, key, value)?;
     }

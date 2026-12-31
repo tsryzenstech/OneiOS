@@ -50,6 +50,7 @@ modem, the DSPs, `cnss-daemon` and the thermal engine on this phone.
 | Radio, DSPs, Wi-Fi, sensors, camera, codec, haptics, Bluetooth HALs | In `vendor` and `odm`, classes `hal`, `core`, `main` and `late_start` | All kept. `sys.boot_completed` is set by the service, as several vendor scripts wait for it |
 | Display | The vendor composer would hold the panel | Stopped whenever it starts, and SurfaceFlinger is left out |
 | Wi-Fi supplicant | `wificond` would compete with iOS for it | Stopped whenever it starts |
+| USB and adb | `/product` sets `persist.sys.usb.config=sec_charging`, which wins over `system`. Samsung's rules for it wait for `sys.boot_completed` and include an MTP function that the framework prepares | Selects USB for adb alone at boot, before and without the service |
 | Services that restart the phone | `bootchecker` waits for a framework. `lmkd` and `perfmond` are critical services | Left out |
 | Audio volume | No AudioService sets it | `oneios-audio` already sets the volume range itself when none is there |
 | Calls and data | The modem link only starts when `system_server` and the phone app are gone | Satisfied: neither exists |

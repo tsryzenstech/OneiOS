@@ -16,6 +16,13 @@ on post-fs-data
     mkdir /data/local/tmp/oneios/data 0755 root root
     mkdir /data/local/tmp/oneios/disks 0755 root root
 
+# USB for adb alone. /product/etc/build.prop (`sec_charging`) wins over the image's own persist.sys.usb.config, and
+# Samsung's rules for that mode wait for sys.boot_completed and bind an MTP function only the framework prepares. The
+# `adb` rule of init.qcom.usb.rc needs neither, so adb also comes up when the service below cannot run.
+# This runs after init.usb.rc, which sets the property from persist.sys.usb.config in the same event.
+on boot
+    setprop sys.usb.config adb
+
 service oneios_treble /system/bin/sh /system/bin/oneios-treble-init
     class late_start
     user root

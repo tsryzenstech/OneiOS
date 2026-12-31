@@ -413,6 +413,8 @@ echo 410 > $F/sys/class/power_supply/battery/temp; exit 0' TERM\nn=0\nwhile [ $n
         let rc = render_s24u_rc();
         // `phone gsi recover` looks for exactly this line.
         assert!(rc.lines().any(|l| l == "service oneios_treble /system/bin/sh /system/bin/oneios-treble-init"));
+        // /product sets another USB mode, and adb is the only way in: this must not depend on the service.
+        assert!(rc.contains("\non boot\n    setprop sys.usb.config adb\n"));
         assert!(rc.contains("    class late_start\n") && rc.contains("    seclabel u:r:su:s0\n"));
         assert!(rc.contains("    oom_score_adjust -1000\n") && rc.contains("    oneshot\n"));
         let init = render_s24u_init();
