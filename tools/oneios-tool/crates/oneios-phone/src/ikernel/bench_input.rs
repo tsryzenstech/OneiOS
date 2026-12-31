@@ -36,7 +36,8 @@ impl Touch {
 {SESSION}
 live || exit 1
 [ ! -L "{log}" ] && [ -f "{log}" ] || exit 1
-head -n 256 "{log}" | grep -E "xnuhost: session ABI |ikernel: input /dev/input/event"
+n=$(grep -an "xnuhost: session ABI " "{log}" | tail -n 1 | cut -d: -f1) # restart-ios appends its session to the same log
+tail -n +"${{n:-1}}" "{log}" | head -n 256 | grep -E "xnuhost: session ABI |ikernel: input /dev/input/event"
 "#
         );
         Self::parse(&adb.root_ok(&probe, "checking the live iKernel touchscreen")?)
@@ -56,7 +57,7 @@ head -n 256 "{log}" | grep -E "xnuhost: session ABI |ikernel: input /dev/input/e
         );
         // Only the event number and a plain device name can enter the root shell.
         let re = Regex::new(
-            r#"xnuhost I ikernel: input /dev/input/(event[0-9]+) "([a-zA-Z0-9 ._:+-]+)" touch \(x (-?[0-9]+)\.\.(-?[0-9]+), y (-?[0-9]+)\.\.(-?[0-9]+)\), not grabbed$"#,
+            r#"xnuhost I ikernel: input /dev/input/(event[0-9]+) "([a-zA-Z0-9 ._:+-]+)" touch \(x (-?[0-9]+)\.\.(-?[0-9]+), y (-?[0-9]+)\.\.(-?[0-9]+)(?:, MT protocol [AB] \([A-Za-z_, ]+\))?\), not grabbed$"#,
         )?;
         let mut matches = lines.filter_map(|s| re.captures(s));
         let c = matches.next().context("no current direct touchscreen in the iKernel log")?;
@@ -105,6 +106,8 @@ mod tests {
             Touch::parse(&PROBE.replace("fts_ts", "sec_touchscreen").replace("720", "4095").replace("1560", "4095"))
                 .unwrap();
         assert_eq!((samsung.x(3400), samsung.y(4080)), (3400, 4080));
+        let slots = PROBE.replace("0..1560)", "0..1560, MT protocol B (slots))");
+        assert_eq!(Touch::parse(&slots).unwrap().y(4080), 1554);
         assert_eq!(scale((-100, 100), 2048), 0);
         for bad in [
             PROBE.replace("pid 42", "pid 43"),
