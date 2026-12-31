@@ -274,13 +274,15 @@ thermalctl top -i 10        # in a session: xnuhost's busiest threads and the bu
 namespace (iOS's processes). "battery mA" is the battery’s net current, not the phone’s draw on USB power. Like the periodic runtime log, it uses
 the battery bridge’s sticky µA detection or the `ONEIOS_BATTERY_CURRENT_UNIT=u|m` override.
 
-### S25 Ultra load accounting
+### Load accounting on the S24 Ultra and S25 Ultra
 
-Environment-backed sessions on SM-S938 or pa3q read process CPU deltas at the existing load interval.
-SM8750 alone does not select this path. The `processes:` line separates xnuhost, descendants of the hosted
-task factory, helpers, kernel workers and other host programs. A native session without that factory cannot
-attribute guest CPU by hosted task PID. The `busy threads:` line samples threads of busy processes across
-intervals. PID and start time identify a process even when a worker changes its name.
+Environment-backed sessions on the S24 Ultra (SM-S928, e3q) and S25 Ultra (SM-S938, pa3q) read process CPU deltas
+at the existing load interval (30 s). The SoC alone does not select this path. The `processes:` line separates
+xnuhost, iOS's processes, helpers, kernel workers and other host programs. On the hosted engine iOS's processes are
+the children of the task factory and are given by PID. On the native engine they are the programs below the guest's
+`launchd` and are given by name (`accountsd[1234] 95%`). A daemon whose parent has ended is xnuhost's own child and
+counts under `ours`, by name. The `busy threads:` line samples the threads of up to four processes at 25% of a core
+or more across intervals, native iOS programs included. PID and start time identify a process even when a worker changes its name.
 
 The clocks line adds `ceiling now N MHz` when a readable policy limit is below 95% of its maximum.
 This reports the combined cpufreq limit without attributing it to a specific governor or changing it.

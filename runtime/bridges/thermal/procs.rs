@@ -24,10 +24,12 @@ use std::collections::HashMap;
 
 /// The task factory's name (task.rs `factory_main`); its children, the iOS tasks, keep it.
 pub const TASKS_COMM: &str = "xnuhost-tasks";
+/// The native engine has no factory: each iOS program is a host process with its own name, started by iOS's launchd.
+pub const GUEST_INIT_COMM: &str = "launchd";
 /// How many of each group the line names.
 const NAMED: usize = 3;
 const NAMED_REST: usize = 8;
-/// A process outside iOS at this share of one core or more has its threads read (the busy threads line).
+/// A process other than xnuhost and a hosted iOS task at this share of one core or more has its threads read (the busy threads line).
 pub const HOT_PCT: u64 = 25;
 /// At most this many such processes.
 pub const HOT_MAX: usize = 4;
@@ -152,7 +154,7 @@ pub enum Kind {
 }
 
 /// The kind of `pid` in `now`: xnuhost itself; an iOS task (a child of a `xnuhost-tasks` child of xnuhost, or that
-/// factory); our helper (another descendant of xnuhost, or a program named `oneios*`); a kernel thread (kthreadd, 2,
+/// factory; on the native engine, xnuhost's descendant `launchd` and everything below it); our helper (another descendant of xnuhost, or a program named `oneios*`); a kernel thread (kthreadd, 2,
 /// and its children); the rest of the host.
 pub fn kind(now: &Procs, pid: i32) -> Kind {
     let Some(p) = now.procs.get(&pid) else { return Kind::Host };
@@ -170,15 +172,18 @@ pub fn kind(now: &Procs, pid: i32) -> Kind {
         return Kind::Ours;
     }
     // another descendant of xnuhost (a few levels: a helper's own child)
+    let mut guest = p.comm == GUEST_INIT_COMM;
     let mut at = p.ppid;
     for _ in 0..6 {
         if at <= 1 {
             break;
         }
         if now.me != 0 && at == now.me {
-            return Kind::Ours;
+            return if guest { Kind::Task } else { Kind::Ours };
         }
-        at = now.procs.get(&at).map_or(0, |q| q.ppid);
+        let Some(q) = now.procs.get(&at) else { break };
+        guest |= q.comm == GUEST_INIT_COMM;
+        at = q.ppid;
     }
     Kind::Host
 }
@@ -268,11 +273,18 @@ pub fn line(
     tasks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let list = |v: Vec<String>| if v.is_empty() { String::new() } else { format!(" ({})", v.join(", ")) };
     let task_sum: u64 = tasks.iter().map(|t| t.1).sum();
+    // A hosted task has no name of its own (`oneios-tool phone profile --name` finds it); a native one has.
+    let native = |pid: i32| now.procs.get(&pid).filter(|p| p.comm != TASKS_COMM);
+    let task = |pid: i32, d: u64| match native(pid) {
+        Some(p) => format!("{}[{pid}] {}%", p.comm, share(d)),
+        None => format!("pid {pid} {}%", share(d)),
+    };
+    let keep = if tasks.iter().any(|t| native(t.0).is_some()) { NAMED_REST } else { NAMED };
     let mut out = format!("{seconds} s processes: xnuhost {}%", share(me));
     out += &format!(
         "; iOS's task processes {}% in {ntasks}{}",
         share(task_sum),
-        list(tasks.iter().take(NAMED).map(|&(pid, d)| format!("pid {pid} {}%", share(d))).collect())
+        list(tasks.iter().filter(|t| share(t.1) > 0).take(keep).map(|&(pid, d)| task(pid, d)).collect())
     );
     let titles = ["ours", "kernel threads", "the rest of the host"];
     for (i, g) in groups.iter().enumerate() {
@@ -301,7 +313,8 @@ pub fn busiest_host(was: &Procs, now: &Procs, n: usize) -> Vec<i32> {
     v.into_iter().take(n).map(|e| e.0).collect()
 }
 
-/// The processes outside iOS and xnuhost (ours and the rest of the host; not kernel threads) that took [`HOT_PCT`]
+/// The processes other than xnuhost, hosted iOS tasks and kernel threads (native iOS programs, ours and the rest of
+/// the host) that took [`HOT_PCT`]
 /// of one core or more between two readings, the busiest first, at most [`HOT_MAX`]: their threads are watched.
 pub fn hot(was: &Procs, now: &Procs, dt: u64, ncpu: u64) -> Vec<i32> {
     if dt == 0 {
@@ -310,7 +323,11 @@ pub fn hot(was: &Procs, now: &Procs, dt: u64, ncpu: u64) -> Vec<i32> {
     let mut v: Vec<(i32, u64)> = now
         .procs
         .iter()
-        .filter(|(&pid, _)| matches!(kind(now, pid), Kind::Host | Kind::Ours))
+        .filter(|(&pid, p)| match kind(now, pid) {
+            Kind::Host | Kind::Ours => true,
+            Kind::Task => p.comm != TASKS_COMM,
+            Kind::Xnuhost | Kind::Kernel => false,
+        })
         .map(|(&pid, p)| (pid, delta(&was.procs, pid, p)))
         .filter(|&(_, d)| d * 100 * ncpu >= HOT_PCT * dt)
         .collect();

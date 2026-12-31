@@ -3222,6 +3222,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `uplink.state` fallback, letters, numbers, spaces, dots, hyphens and underscores
   can appear directly in `wifi_ssid`. Other names use `wifi_ssid_hex` with two
   hex digits per byte, up to 32 bytes. The uplink summary logs only the SSID length.
+  The socket serves up to 512 connections. An iOS process that asks about Wi-Fi keeps one, plus one for each
+  kernel-event socket. The earlier limit of 64 was reached while an app opened on the S24 Ultra (2026-12-31), and the
+  refused processes connected again 116 times in 4 s. The new limit is host-tested, not booted.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association
@@ -3269,7 +3272,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `wifid` and Settings (and dropping `PrimaryRank` whenever user custom DNS or foreign
   services take over), preventing `configd`'s 127 s DHCP `'no server'` timeout from
   flipping `IPMonitor`'s `PrimaryService` and broadcasting global Network Configuration
-  Changes.
+  Changes. The configured service's own keys still came and went until guest preparation
+  [raised the DHCP client's retry limits](userland.md#dhcp-client-on-the-native-engine).
 - `AppleCredentialManager` OOL and host MIG buffer handling (host-tested and phone-booted on
   Galaxy S24 Ultra, SM-S928B, iOS 27.3 `24C69`, 2026-12-30: zero `acm: reject` lines in
   `xnuhost.log` and zero `ACMContextCreate failed: -536870206` errors in `ioslog.txt`):

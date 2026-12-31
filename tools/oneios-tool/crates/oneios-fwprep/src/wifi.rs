@@ -9,11 +9,45 @@ use std::path::Path;
 use plist::{Dictionary, Value};
 
 use crate::flags::FlagSet;
-use crate::plistx::{dict, marshal_binary, s, unmarshal};
+use crate::plistx::{dict, int, marshal_binary, s, unmarshal};
 use crate::util::{errorf, read_file, rename, stat, write_file_atomic_mode, Error, Result};
 
 pub const WIFI_SERVICE_ID: &str = "dev.idroid.en0";
 pub const SC_PREFS_REL_PATH: &str = "private/var/preferences/SystemConfiguration/preferences.plist";
+
+pub const IPCONFIGURATION_INFO: &str = "System/Library/SystemConfiguration/IPConfiguration.bundle/Info.plist";
+
+/// Makes the native guest's DHCP client wait instead of failing.
+///
+/// Android holds the lease and `idroid-dns` publishes it. The native engine has no BPF
+/// device, so iOS's own DISCOVER never leaves the phone. After `RetryCount` tries the
+/// client reports no server, clears en0's IPv4 and DNS state and starts again 60 s later.
+/// With the stock values (9 tries, at most 8 s apart) every network daemon therefore saw
+/// a network change about every 128 s. The client doubles its wait up to
+/// `MaximumRetryTimeSeconds`, so these values leave one quiet try an hour. A link change
+/// still restarts it. Returns `None` when nothing has to change.
+pub fn patient_dhcp(info: &[u8]) -> Result<Option<Vec<u8>>> {
+    const POLICY: [(&str, i64); 2] = [("MaximumRetryTimeSeconds", 3600), ("RetryCount", 1_000_000)];
+    let mut doc = unmarshal(info)?;
+    let settings = doc
+        .as_dictionary_mut()
+        .and_then(|d| d.get_mut("IPConfiguration"))
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| errorf!("IPConfiguration Info.plist has no IPConfiguration settings"))?;
+    let mut changed = false;
+    for (key, value) in POLICY {
+        let value = int(value);
+        if settings.get(key) != Some(&value) {
+            settings.insert(key.into(), value);
+            changed = true;
+        }
+    }
+    if changed {
+        marshal_binary(&doc).map(Some)
+    } else {
+        Ok(None)
+    }
+}
 
 pub fn wifi_cmd(args: &[String]) -> Result<()> {
     let mut fl = FlagSet::new("wifi");
@@ -266,12 +300,38 @@ fn primary_service_proxies<'a>(services: &'a Dictionary, order: &[Value]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plistx::{int, strs, write_plist};
+    use crate::plistx::{strs, write_plist};
     use crate::util::testutil::TempDir;
     use std::fs;
 
     fn read_doc(path: &Path) -> Dictionary {
         unmarshal(&fs::read(path).unwrap()).unwrap().into_dictionary().unwrap()
+    }
+
+    #[test]
+    fn dhcp_client_waits_instead_of_clearing_the_host_lease() {
+        let stock = dict([
+            ("CFBundleIdentifier", s("com.apple.SystemConfiguration.IPConfiguration")),
+            (
+                "IPConfiguration",
+                dict([
+                    ("InitialRetryTimeSeconds", int(1)),
+                    ("MaximumRetryTimeSeconds", int(8)),
+                    ("RetryCount", int(9)),
+                ]),
+            ),
+        ]);
+        let patched = patient_dhcp(&marshal_binary(&stock).unwrap()).unwrap().unwrap();
+        let doc = unmarshal(&patched).unwrap().into_dictionary().unwrap();
+        assert_eq!(doc["CFBundleIdentifier"], s("com.apple.SystemConfiguration.IPConfiguration"));
+        let settings = doc["IPConfiguration"].as_dictionary().unwrap();
+        assert_eq!(settings["InitialRetryTimeSeconds"], int(1));
+        assert_eq!(settings["MaximumRetryTimeSeconds"], int(3600));
+        assert_eq!(settings["RetryCount"], int(1_000_000));
+        // A second preparation leaves the file alone.
+        assert!(patient_dhcp(&patched).unwrap().is_none());
+        assert!(patient_dhcp(&marshal_binary(&dict([])).unwrap()).is_err());
+        assert!(patient_dhcp(b"broken").is_err());
     }
 
     #[test]
