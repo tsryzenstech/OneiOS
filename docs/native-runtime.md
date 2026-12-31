@@ -241,7 +241,14 @@ only when both files are installed. Settings selects its pane from the
 answer at boot when the cache is already there, and the daemon sets it when
 the cache appears later or is replaced: it looks every 10 s for at most 10
 minutes, then only before it answers a request. launchd's `WatchPaths` cannot
-do this, as iKernel registers vnode events but never sends one. Build it together with `passcode` using
+do this, as iKernel registers vnode events but never sends one. The
+answer stays in the cache when an older kit is put back, and every process
+sees it, not only Settings. SpringBoard has not been started with it on a phone
+yet. To undo it with iOS stopped, delete
+`private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`
+in the guest root (MobileGestaltHelper is expected to write a new one at the
+next start; not tried here), after putting back a kit without the Face ID files,
+which would set it again. Build it together with `passcode` using
 `oneios-tool build ikernel guest --guest-parts passcode,face-id`.
 The passcode shim explicitly starts the Face ID hooks on the main queue.
 This avoids relying on initialization of an early inserted library.
