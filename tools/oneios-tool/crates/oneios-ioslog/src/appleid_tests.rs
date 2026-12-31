@@ -279,3 +279,30 @@ fn plain_and_ioslog_text_files_are_read_together() {
     assert_eq!(json["kernel"].as_array().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The S24 Ultra sign-in of 2026-12-31: the password and the code were accepted, but the phone's SAPD kit predated the
+/// NAC engine, so the token exchange went out unsigned and Settings never got an account.
+#[test]
+fn an_unsigned_icloud_token_exchange_names_the_stale_kit() {
+    const NAC: &str = "2026-12-31 08:41:23.128673Z Preferences[376] Default OneiOSICloudSignIn: NAC 687 bytes -> sapd";
+    const HTTP: &str = "2026-12-31 08:41:23.523614Z Preferences[376] Default OneiOSSignIn: iCloud token exchange: HTTP";
+    const CHECK_IN: &str = "2026-12-31 08:41:23.574654Z akd[141] Error [com.apple.authkit:core] Failed to check in with IDMS! Error: Error Domain=AKAuthenticationError Code=-7026";
+    let report = |log: String| {
+        let mut scan = Scan::new();
+        crate::health::each_text_entry(log.as_bytes(), |t, p, m, r| scan.add(Some(t), p, m, r)).unwrap();
+        scan.json(&["test".to_string()])
+    };
+    let json = report(format!("{NAC} 0 bytes\n{HTTP} 400 bytes=0 reason=3005 nac=none\n{CHECK_IN}\n"));
+    assert_eq!(json["stopped"]["step"], "icloud-nac");
+    assert_eq!(json["stopped"]["whose"], "ours");
+    assert_eq!(step(&json, "icloud-token")["state"], "failed");
+
+    // A signed exchange that Apple refuses is not the kit's fault.
+    let json = report(format!("{NAC} 389 bytes\n{HTTP} 409 bytes=120 reason=none nac=0\n{CHECK_IN}\n"));
+    assert_eq!(step(&json, "icloud-nac")["state"], "ok");
+    assert_eq!(json["stopped"]["step"], "icloud-token");
+
+    let json = report(format!("{NAC} 389 bytes\n{HTTP} 200 bytes=4096 reason=none nac=0\n"));
+    assert_eq!(step(&json, "icloud-token")["state"], "ok");
+    assert!(json["stopped"].is_null());
+}

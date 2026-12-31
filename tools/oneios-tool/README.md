@@ -1747,6 +1747,8 @@ IOKit service an account daemon asked for and that the kernel does not have, and
 | `anisette-end` | `ADIProvisioningEnd failed` (-43004), `No Anisette for you today` | ours: the device side of ADI |
 | `keychain` | An account process reports `ACMContextCreate failed` or `NSOSStatusErrorDomain` -26276 | ours: no Secure Enclave |
 | `sign-in` | `AKAuthenticationError` can include background requests | match the error time to the sign-in attempt |
+| `icloud-nac` | `NAC N bytes -> sapd 0 bytes`: the token exchange went out unsigned | ours: refresh the SAPD kit |
+| `icloud-token` | `iCloud token exchange: HTTP` with anything but 2xx | not known |
 | `store-account` | `AMSErrorDomain` 7 or "doesn't have a storefront", excluding Simple Profile lookups | not known |
 
 The first step that failed and never succeeded is the `stopped at` line, with what to check next. Under it, every
@@ -3414,7 +3416,9 @@ oneios-tool phone image-check                 # the staged manifest.json against
 oneios-tool phone refresh-addons --sapd-kit DIR  # from One UI after staging the matching runtime, with SAPD already installed
                                               #   DIR is a trusted unpacked public kit (release-local/VERSION/kit/stage).
                                               #   Verify the transfer, run OneOS addon-merge replace then sapd-place, check the image.
-                                              #   Only public kit files are replaced. The phone's sapd-home stays in place.
+                                              #   Public kit files are replaced, with the NAC and FairPlay engine files when DIR has them
+                                              #   (a DIR from `sapd kit-fetch`). A phone kit without a NAC engine cannot sign in to iCloud.
+                                              #   The rest of the phone's sapd-home stays in place.
                                               #   Each placement commits separately. Rerun after a partial failure.
 oneios-tool phone prune [NAME ...]            # preview the selected obsolete OneOS files, or all candidates
 oneios-tool phone prune --apply NAME ...      # remove exactly these stage-relative names after repeating the checks
