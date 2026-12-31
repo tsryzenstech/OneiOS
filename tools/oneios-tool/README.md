@@ -26,7 +26,16 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   builds a flashable sparse (or raw) ext4 GSI from any base sparse/raw ext4 or EROFS GSI on Linux without root
   (refusing any Apple files via `oneios-package` checks), emitting `.sha256` and `.json` metadata.
   Install `fakeroot` and `e2fsdroid` for root ownership and Android file context labeling.
+- `oneios-tool build gsi image --device s24u --base <system.img|super.img> --adb-key <KEY.pub> --out <OUT.img>
+  [--stage-runtime DIR]` — builds the Galaxy S24 Ultra's standalone image from the phone's own `system`, with the
+  owners, labels and capabilities of the base. Needs e2fsprogs only. The output holds Samsung's files: never share it.
+  Host-tested, not booted: [docs/port-handoff/s24u-standalone-rom.md](../../docs/port-handoff/s24u-standalone-rom.md).
+- `oneios-tool build gsi super --base <super.img> --image <IMG> --out <OUT.img> [--partition system]` — replaces one
+  logical partition in a copy of a stock `super` image and leaves the partition table as it is.
+- `oneios-tool build gsi vbmeta --base <vbmeta.img> --out <OUT.img>` — a stock `vbmeta` with verification off, for
+  download mode. With fastbootd use `phone gsi flash --vbmeta IMG --disable-verity`.
 - `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
+  `--device s24u` renders the S24 Ultra's own scripts.
 - `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
   GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).
 - `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]` —
@@ -51,6 +60,7 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   and requests a service stop on the expected slot only. It requires an active OneiOS GSI service
   definition and checks its init rc entry if the standalone property is still missing at early boot.
   A connected device is handled immediately. Confirm the stop using `gsi service status`.
+  Use `--slot none` on a phone without slots.
   The optional previous console capture writes up to 4 MiB to a new private host file.
 - After a `GSI held after TZ-xpu-uio reset` message, `oneios-tool phone pull-log OUT --native --stopped`
   uses the previous native launch window from Treble init. It refuses missing or inconsistent

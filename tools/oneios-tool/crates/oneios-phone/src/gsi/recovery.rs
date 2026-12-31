@@ -23,11 +23,12 @@ echo "gsi: no readable pstore console"
 "#;
 
 fn script(slot: &str, capture: bool) -> String {
+    let suffix = if slot == "none" { String::new() } else { format!("_{slot}") };
     format!(
         r#"set -eu
 refuse() {{ echo "gsi: recovery refused: $*" >&2; exit 1; }}
 [ "$(id -u)" = 0 ] || refuse "root adbd required"
-[ "$(getprop ro.boot.slot_suffix)" = "_{slot}" ] || refuse "expected slot _{slot}"
+[ "$(getprop ro.boot.slot_suffix)" = "{suffix}" ] || refuse "expected slot {slot}"
 state=$(getprop init.svc.oneios_treble)
 case "$state" in running|restarting|stopping|stopped) ;; *) refuse "unknown oneios_treble service" ;; esac
 case "$(getprop ro.oneios.treble.standalone)" in
@@ -83,9 +84,9 @@ pub(super) fn recover(serial: Option<&str>, slot: &str, path: Option<&Path>) -> 
         .context("gsi recover requires --serial or ANDROID_SERIAL")?;
     let denied = std::env::var("ONEIOS_ADB_DENY").unwrap_or_default();
     ensure!(!denied.split([',', ' ']).any(|d| d == serial), "serial is in ONEIOS_ADB_DENY");
-    ensure!(matches!(slot, "a" | "b"), "choose the expected slot a or b");
+    ensure!(matches!(slot, "a" | "b" | "none"), "choose the expected slot a, b or none");
     let adb = std::env::var("ADB").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "adb".into());
-    eprintln!("gsi: waiting for the named device on ADB, expected slot _{slot}");
+    eprintln!("gsi: waiting for the named device on ADB, expected slot {slot}");
     // Keep wait and shell in a single invocation. -T preserves binary console bytes.
     let out = Command::new(adb)
         .args(["-s", &serial, "wait-for-device", "shell", "-T"])
@@ -107,7 +108,7 @@ mod tests {
     fn guarded_recovery_and_private_console() {
         let root = std::env::temp_dir().join(format!("oneios-recover-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let run = |slot: &str, gsi: &str, state: &str| {
+        let run_on = |expected: &str, slot: &str, gsi: &str, state: &str| {
             let mocked = r#"
 id() { echo 0; }
 getprop() {
@@ -120,7 +121,7 @@ getprop() {
 }
 setprop() { echo "$*" >> requests; }
 "#;
-            let s = script("b", true)
+            let s = script(expected, true)
                 .replace("/system/etc/init/", "./")
                 .replace("/sys/fs/pstore/", "./")
                 .replace("/proc/uptime", "uptime");
@@ -133,9 +134,13 @@ setprop() { echo "$*" >> requests; }
                 .output()
                 .unwrap()
         };
+        let run = |slot: &str, gsi: &str, state: &str| run_on("b", slot, gsi, state);
         let requests = root.join("requests");
         fs::write(root.join("uptime"), "7.85 15.1\n").unwrap();
         assert!(!run("_a", "1", "running").status.success());
+        // A phone without slots has to be named as one.
+        assert!(!run("", "1", "running").status.success());
+        assert!(!run_on("none", "_b", "1", "running").status.success());
         assert!(!run("_b", "", "running").status.success());
         fs::write(
             root.join("oneios-treble.rc"),
@@ -158,6 +163,7 @@ setprop() { echo "$*" >> requests; }
         assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(report(&out.stdout, Some(&dest)).is_err());
         assert_eq!(fs::read_to_string(requests).unwrap(), "ctl.stop oneios_treble\n".repeat(2));
+        assert!(run_on("none", "", "1", "running").status.success());
         fs::remove_dir_all(root).unwrap();
     }
 }

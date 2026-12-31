@@ -181,7 +181,7 @@ pub fn set_build_prop(prop_file: &Path, key: &str, val: &str) -> Result<()> {
     Ok(())
 }
 
-fn should_comment_init_rc_line(trimmed: &str) -> bool {
+pub(crate) fn should_comment_init_rc_line(trimmed: &str) -> bool {
     if trimmed.starts_with('#') || trimmed.is_empty() {
         return false;
     }
@@ -206,11 +206,16 @@ fn should_comment_init_rc_line(trimmed: &str) -> bool {
 /// Idempotently patch `/system/etc/init/hw/init.rc` so stripped ART/odsign/BPF/zygote triggers do
 /// not stall or reboot init while preserving `early_hal`, `hal`, `core`, and `zygote-start`.
 pub fn patch_init_rc(content: &str) -> (String, usize) {
+    patch_init_rc_lines(content, should_comment_init_rc_line)
+}
+
+/// Comment out the lines `comment` picks (it gets them without indentation).
+pub(crate) fn patch_init_rc_lines(content: &str, comment: fn(&str) -> bool) -> (String, usize) {
     let mut out = String::with_capacity(content.len() + 256);
     let mut patched = 0usize;
     for line in content.lines() {
         let trimmed = line.trim_start();
-        if should_comment_init_rc_line(trimmed) {
+        if comment(trimmed) {
             let indent_len = line.len() - trimmed.len();
             out.push_str(&line[..indent_len]);
             out.push_str("# [oneios-treble] ");
@@ -434,9 +439,10 @@ on boot
         .unwrap();
         fs::write(sys.join("build.prop"), "ro.build.type=userdebug\nro.debuggable=0\n").unwrap();
         if with_su_policy {
-            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type su)\n").unwrap();
+            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type su)\n(typepermissive su)\n").unwrap();
         } else {
-            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type init)\n").unwrap();
+            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type init)\n(type su)\n(roletype object_r su)\n")
+                .unwrap();
         }
     }
 

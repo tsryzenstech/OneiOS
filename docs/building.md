@@ -1811,6 +1811,7 @@ reset can still trigger the bootloader's normal fallback to the other slot.
 
 For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
 The command waits once for the named root ADB device, or acts immediately if online.
+Use `--slot none` on a phone without slots.
 It checks the running slot and the `oneios_treble` service before requesting a stop.
 If the standalone property is still absent during early init, recovery also requires
 the exact service entry in `/system/etc/init/oneios-treble.rc`. It reports uptime,
@@ -2236,7 +2237,7 @@ $T phone log --follow --markers    # kernel, launchd, backboardd, SpringBoard, t
                                    #   (right after a switch it waits for this session's log: the switch replaces it ~40 s in)
 $T phone log --gpu --tail 200      # named filters: --panic --markers --display --gpu --wifi --hid --mem --pen; --grep REGEX; --since SECONDS
 $T phone log --follow --save-auto  # also into out/session-logs/DATE/live-HHMMSS.log; --analyze: timeline and stacks at the end
-$T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
+$T phone log --list                # the logs by name: xnuhost, ioslog (live iOS os_log stream), treble-init, standalone, switch, return, outcome, display, bootui, watchdog, usb, logs/xnuhost-<epoch>.log
 $T phone ioslog --follow           # live iOS os_log stream (from guest oneios-oslog -> /dev/oneios-oslog -> session/ioslog.log) without returning to Android
 $T phone pull-log out/private/account --native --apple-account --since 2026-12-30T01:00:00Z
                                    # Apple Account entries from this boot at or after UTC, plus text and JSON reports
@@ -3267,6 +3268,15 @@ For `oneios-tool build gsi image`, install `fakeroot` and `e2fsdroid` alongside
 `mke2fs` on Linux. When available, the builder uses them for root ownership
 and Android filesystem metadata, including SELinux labels from the base GSI.
 Check the resulting image before flashing if either tool is missing.
+
+For the Galaxy S24 Ultra, `oneios-tool build gsi image --device s24u --base IMG --adb-key KEY.pub --out OUT.img` builds a
+standalone `system` from the phone's own `system.img` or stock `super.img`. It needs only e2fsprogs, works on Linux and
+macOS without root, and reads owners, labels and capabilities from the base. `--adb-key` is required. `--stage-runtime`
+puts a runtime inside. `oneios-tool build gsi super --base SUPER.img --image OUT.img --out NEW-SUPER.img` places the
+result in a copy of the stock `super` for download mode. `oneios-tool build gsi vbmeta --base VBMETA.img
+--out NEW-VBMETA.img` writes the `vbmeta` with verification off that a changed `system` needs there. The image and the
+`super` hold Samsung's files and must not be shared. No
+such image has been booted yet: [S24 Ultra standalone image](port-handoff/s24u-standalone-rom.md).
 
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.
 Use `--unicorn-tarball FILE` for a local copy of the pinned Unicorn 2.1.4 source archive. Both source builds

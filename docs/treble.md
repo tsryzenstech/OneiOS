@@ -247,6 +247,9 @@ RAM, and GPU resources. All build, root preparation, flashing, and lifecycle com
 (`oneios-tool build gsi`, `oneios-tool phone gsi`) and desktop GUI (`tools/oneios-gui`), retiring the legacy
 `scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts.
 
+The Galaxy S24 Ultra does not use this generic image: it has no slot b, and its own One UI `system` is the base. See
+[Galaxy S24 Ultra standalone image](port-handoff/s24u-standalone-rom.md).
+
 ### End-to-End iKernel 27.3 Treble GSI Workflow
 
 ```sh
@@ -328,6 +331,9 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
   binds USB configfs ADB dynamically across non-`g1`/`b.1` gadgets, strips crash-looping `lmkd.rc` and Gunyah's
   `com.android.virt` APEX, and launches `xnuhost --mode ikernel` directly without hosted `image/manifest.json` or
   legacy `a64-table`.
+- **SELinux label of the init service (`--seclabel auto`)**: `u:r:su:s0` only where the base's policy makes `su`
+  permissive (`(typepermissive su)`, userdebug and eng builds), else `u:r:init:s0`. A `user` build declares the type
+  too but gives it no permission, so init could not have started the service there.
 - **Non-Adreno GPU & Stripped-GSI Support (`runtime/xnuhost/src/ikernel_host/`, `runtime/ikernel-gpuhost/src/ndk.rs`)**:
   gates Mesa Turnip (`libvulkan_freedreno.so`) + `TU_DEBUG=nocb` on `/dev/kgsl-3d0` (while permitting PanVK
   `libvulkan_panfrost.so` without `/dev/kgsl-3d0`) so Mali, Exynos Xclipse, MediaTek, and PowerVR Treble devices
@@ -344,7 +350,9 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
 - **55 °C Battery Safeguard (`runtime/xnuhost/src/ikernel_host/thermal_link.rs`)**: enforced by default inside
   `ThermalAlsLink` in `session-mode=takeover` (standalone GSI and OneOS takeover alike), requesting return and
   latching a 60% CPU ceiling (`uclamp.max = 614`) at >= 55.0 °C battery temperature even when the case is cool or
-  another cap is active.
+  another cap is active. `oneios-treble-init` watches `session/return.request` itself (no One UI switch runs behind a
+  flashed GSI) and ends xnuhost on it: SIGTERM, then SIGKILL after 20 s. iOS stays stopped until the service is
+  started again. Before 2026-12-31 the request had no reader there and only the CPU ceiling applied.
 - **Mi A3 validation, 2026-12-21.** Flashed slot `_b` with Android retained on `_a`.
   Treble init verified `os_version=27.3 os_build=24C69` on encrypted data. The updated runtime
   ran from `/data/local/tmp/oneios/runtime`. The iOS log showed `Successfully spawned runningboardd[26]`

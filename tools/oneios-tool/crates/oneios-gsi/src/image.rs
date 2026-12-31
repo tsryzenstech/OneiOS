@@ -60,6 +60,14 @@ pub struct ImageBuildReport {
     pub base_format: ImageFormat,
     pub embedded_runtime: bool,
     pub transform: TransformReport,
+    /// The device profile, when the image is for one phone only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The Android build the base came from (device profiles).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_build: Option<String>,
+    /// False when the image holds a manufacturer's files: it must stay on the owner's machine.
+    pub redistributable: bool,
 }
 
 /// Inspect magic bytes to classify a GSI image (Android sparse, raw ext4, or EROFS).
@@ -106,7 +114,7 @@ fn run_tool(program: &str, args: &[&str], hint: &str) -> Result<()> {
     Ok(())
 }
 
-fn dir_size_bytes(dir: &Path) -> Result<u64> {
+pub(crate) fn dir_size_bytes(dir: &Path) -> Result<u64> {
     let mut total = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -124,7 +132,26 @@ fn dir_size_bytes(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+/// Call `seen` with every path below `root`, relative to it.
+pub(crate) fn walk(root: &Path, seen: &mut dyn FnMut(&str)) -> Result<()> {
+    let mut todo = vec![String::new()];
+    while let Some(dir) = todo.pop() {
+        let at = root.join(&dir);
+        for entry in fs::read_dir(&at).with_context(|| format!("read {}", at.display()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().with_context(|| format!("{} is not a UTF-8 path", entry.path().display()))?;
+            let rel = if dir.is_empty() { name.to_owned() } else { format!("{dir}/{name}") };
+            seen(&rel);
+            if entry.file_type()?.is_dir() {
+                todo.push(rel);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("mkdir {}", dst.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("read {}", src.display()))? {
         let entry = entry?;
@@ -153,7 +180,7 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut f = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -167,7 +194,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -374,6 +401,9 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         base_format,
         embedded_runtime,
         transform,
+        device: None,
+        base_build: None,
+        redistributable: true,
     };
 
     let file_name = opts.out_image.file_name().and_then(|s| s.to_str()).unwrap_or("oneios-gsi.img");

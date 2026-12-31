@@ -5,9 +5,15 @@
 //! HWC composer suppression, and zero Apple files in any redistributable GSI artifact).
 
 pub mod assets;
+pub mod erofs;
+pub mod ext4;
 pub mod flash;
 pub mod image;
+pub mod s24u;
+pub mod sparse;
+pub mod superimg;
 pub mod transform;
+pub mod vbmeta;
 
 pub use assets::{GsiEngine, SeclabelMode, DEFAULT_IOS_BUILD};
 pub use flash::{

@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 
 /// The stage's named log files: the id (`phone log --file`), its path below the stage, and what it is.
-pub const FILES: [(&str, &str, &str); 11] = [
+pub const FILES: [(&str, &str, &str); 12] = [
     (
         "xnuhost",
         "session/xnuhost.log",
@@ -17,6 +17,7 @@ pub const FILES: [(&str, &str, &str); 11] = [
         "live iOS os_log stream from oneios-oslog (OneOS: session/ioslog.log; Treble: logs/ioslog.log)",
     ),
     ("treble-init", "logs/treble-init.log", "standalone Project Treble GSI init script log"),
+    ("standalone", "logs/standalone.log", "the S24 Ultra standalone image: its battery watch, starts and stops of iOS"),
     ("switch", "switch.log", "the switch"),
     ("return", "return.log", "the return, with the watcher and the key readers"),
     ("outcome", "return.outcome", "how the last return ended"),
