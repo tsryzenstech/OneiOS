@@ -521,14 +521,11 @@ fn pdn_profile(config: &Config) -> Option<&str> {
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
-    let enabled = |key| {
-        config
-            .boot_args
-            .split_ascii_whitespace()
-            .filter_map(|arg| arg.split_once('='))
-            .rfind(|&(k, _)| k == key)
-            .is_some_and(|(_, value)| value == "1")
+    let switch = |key| {
+        let args = config.boot_args.split_ascii_whitespace().filter_map(|arg| arg.split_once('='));
+        args.rev().find(|&(k, _)| k == key).map(|(_, value)| value)
     };
+    let enabled = |key| switch(key) == Some("1");
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
@@ -537,6 +534,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         batch_to_rate: enabled("oneios-motion-batch"),
+        gather_motion: switch("oneios-motion-gather") != Some("0"),
         ..onebridges::sensors::Options::default()
     })
 }
@@ -1771,12 +1769,14 @@ mod tests {
         let options = sensor_hub_options(&config).unwrap();
         assert!(options.light && options.motion && options.pressure);
         assert!(!options.proximity);
-        assert!(!options.batch_to_rate);
+        assert!(!options.batch_to_rate && options.gather_motion);
         assert_eq!(options.hz, 25);
         assert_eq!(options.light_index, Some(1));
 
         config.boot_args = "oneios-motion-batch=1".into();
         assert!(sensor_hub_options(&config).unwrap().batch_to_rate);
+        config.boot_args = "oneios-motion-gather=0".into();
+        assert!(!sensor_hub_options(&config).unwrap().gather_motion);
 
         config.sensors = crate::config::Sensors::Off;
         assert!(sensor_hub_options(&config).is_none());

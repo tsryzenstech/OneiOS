@@ -212,6 +212,7 @@ fn hub() -> Hub {
         coalesce_motion: false,
         batch_us: None,
         batch_to_rate: false,
+        gather_motion: false,
         timeout: Options::default().timeout,
         wake: eventfd().unwrap(),
         streams: Mutex::new(Some(MotionDemand::ALL)),
@@ -445,7 +446,7 @@ fn samples_reach_the_listeners_and_are_counted() {
     assert_eq!(c.samples[3].load(Relaxed), 1);
     // the stats line says the minute's counts
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 10];
+    let mut shown = [0u64; 11];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -542,7 +543,7 @@ fn barometer_and_proximity_decode_units_and_rates() {
     assert_eq!(*prox_got.lock().unwrap(), [(true, 412), (false, 18)]);
 
     let log = crate::log::Capture::start();
-    let mut shown = [0u64; 10];
+    let mut shown = [0u64; 11];
     h.stats_line(&mut shown, 0);
     let lines = log.texts();
     assert!(
@@ -678,6 +679,102 @@ fn motion_cadence_is_immediate_then_bounded_and_keeps_only_the_newest() {
     let mut resumed = MotionCadence::new(20);
     assert!(!resumed.offer(sample(4.0), 1, time(221)));
     assert_eq!(resumed.attempt(time(221), |m| *m == sample(4.0)), Some(true));
+}
+
+#[test]
+fn motion_sockets_rest_for_a_few_samples_and_never_past_the_next_frame() {
+    let ms = Duration::from_millis;
+    // The S24 Ultra's 240 Hz: four samples, under half of the ten QRTR's sender lets wait.
+    let rest = gather_for(240.0, ms(200)).unwrap();
+    assert!(rest > ms(16) && rest < ms(17), "{rest:?}");
+    assert_eq!(gather_for(240.0, ms(20)), Some(ms(10)), "at most half of the guest's period");
+    assert_eq!(gather_for(240.0, ms(10)), None, "about one sample each time: read them as they come");
+    assert_eq!(gather_for(60.0, ms(200)), None);
+    for unknown in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(gather_for(unknown, ms(200)), None);
+    }
+    let mut h = hub();
+    let now = Instant::now();
+    let mut c = MotionCadence::new(20);
+    h.counts.physical_rate[Kind::Gyro.index()].store(u64::from(240f32.to_bits()), Relaxed);
+    assert_eq!(h.gather_until(Some(&c), now), None, "off");
+    h.gather_motion = true;
+    assert_eq!(h.gather_until(None, now), None, "every sample goes to the guest");
+    assert_eq!(h.gather_until(Some(&c), now), Some(now + rest));
+    c.next = Some(now + ms(5));
+    assert_eq!(h.gather_until(Some(&c), now), Some(now + ms(5)), "up at the guest's next frame");
+    c.next = Some(now);
+    assert_eq!(h.gather_until(Some(&c), now), Some(now + rest));
+    h.batch_to_rate = true;
+    assert_eq!(h.gather_until(Some(&c), now), None, "the hub batches");
+}
+
+#[test]
+fn an_oversampling_hub_wakes_the_thread_once_for_several_samples() {
+    use std::sync::mpsc;
+
+    let run = |gather_motion| {
+        let wait = Duration::from_secs(3);
+        let mut h = hub();
+        (h.hz, h.coalesce_motion, h.gather_motion) = (20, true, gather_motion);
+        let h = Arc::new(h);
+        let mut peers = Vec::new();
+        for kind in [Kind::Accel, Kind::Gyro, Kind::Light] {
+            let (socket, peer) = Socket::test_pair().unwrap();
+            peer.set_read_timeout(Some(wait)).unwrap();
+            peers.push(peer);
+            lock(&h.sensors).push(stream_sensor(kind, socket));
+        }
+        let (motion_tx, motion) = mpsc::channel();
+        let (lux_tx, lux) = mpsc::channel();
+        let listeners = Listeners {
+            motion: Some(Arc::new(move |m| motion_tx.send(*m).is_ok())),
+            light: Some(Arc::new(move |v| lux_tx.send(v).unwrap())),
+            ..Listeners::default()
+        };
+        h.set_display(true, MotionDemand { gyro: true, ..MotionDemand::default() });
+        let worker = h.clone();
+        *lock(&h.thread) = Some(std::thread::spawn(move || worker.worker(listeners, None)));
+        let mut request = [0; 256];
+        for peer in &peers {
+            peer.recv(&mut request).unwrap();
+        }
+        let sample = |x: f32| {
+            let v = Writer::new().float(1, x).float(1, 0.0).float(1, 0.0).varint(2, 3).done();
+            sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, v)])
+        };
+        let physical = Writer::new().float(1, 240.0).done();
+        peers[0].send(&sns_report(&ACC, &[(sns::MSG_PHYS_CONFIG_EVENT, physical)])).unwrap();
+        let start = Instant::now();
+        for i in 0..120u32 {
+            // Each pair at its own time, however late the last one was.
+            let at = start + Duration::from_micros(4167) * i;
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            peers[1].send(&sample(i as f32)).unwrap();
+            peers[0].send(&sample(i as f32)).unwrap();
+        }
+        // The light sensor does not wait for the motion sockets.
+        peers[2].send(&sample(5.0)).unwrap();
+        assert_eq!(lux.recv_timeout(wait).unwrap(), 5000);
+        let mut frames = Vec::new();
+        while frames.last().is_none_or(|m: &Motion| m.accel[0] != 119.0) {
+            frames.push(motion.recv_timeout(wait).unwrap());
+        }
+        let took = start.elapsed();
+        h.close();
+        let samples = [Kind::Accel, Kind::Gyro].map(|kind| h.counts.samples[kind.index()].load(Relaxed));
+        assert_eq!(samples, [120; 2], "every sample is read");
+        // A frame's channels belong together: both were read in the same turn.
+        assert!(frames.iter().skip(1).all(|m| m.have_gyro && (m.accel[0] - m.gyro[0]).abs() <= 1.0), "{frames:?}");
+        (h.counts.turns.load(Relaxed), frames.len() as u128, took)
+    };
+    let (turns, frames, took) = run(true);
+    // One turn a rest (16.7 ms) and one a frame (50 ms), and a few at the ends.
+    let most = took.as_millis() / 16 + took.as_millis() / 50 + 12;
+    assert!(u128::from(turns) <= most, "{turns} turns in {took:?}, {most} expected at most");
+    assert!(frames <= took.as_millis() / 50 + 2, "{frames} frames in {took:?}");
+    let (each, ..) = run(false);
+    assert!(each > u64::from(120u32) * 2 / 3 && each > turns * 3 / 2, "{each} turns without the rest, {turns} with it");
 }
 
 #[test]
