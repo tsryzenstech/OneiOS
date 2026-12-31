@@ -732,7 +732,11 @@ impl PhoneAp {
         session: &Session,
     ) -> Result<(), String> {
         // The hotspot is IPv4 only: no link-local address of ours to reach the phone's services by.
-        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{AP_IFACE}/disable_ipv6"), "1");
+        // Without it the firewall, which covers IPv4 alone, would leave them open to every client: do not start.
+        match std::fs::write(format!("/proc/sys/net/ipv6/conf/{AP_IFACE}/disable_ipv6"), "1") {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("IPv6 stays on: {e}")),
+            _ => {} // written, or a kernel without IPv6
+        }
 
         self.private_dir().map_err(|e| format!("private folder: {e}"))?;
         let ctrl_dir = self.ctrl_dir();
