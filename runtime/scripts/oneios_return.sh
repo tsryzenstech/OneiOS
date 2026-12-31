@@ -131,6 +131,8 @@ scrub_ikernel_wifi_creds() {
           "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
           "$S/data/ikernel-scratch/wpa_supplicant.conf" \
           "$S/data/ikernel-scratch/host-wifi-snapshot" 2>/dev/null
+    # The hotspot's hostapd configuration, when xnuhost was killed before hostapd had read it.
+    rm -rf "$S/data/ikernel-scratch/hotspot" 2>/dev/null
     return 0
 }
 do_reboot() { # <reason word>
@@ -888,12 +890,34 @@ if [ -n "$left" ]; then
         pass=$((pass + 1))
     done
 fi
+# Personal Hotspot (xnuhost's hotspot.rs) removes its own rules when it ends. After a SIGKILL its chains stay, and they
+# match swlan0, the name One UI gives its own hotspot: its clients could get no address and no traffic until a reboot.
+hotspot_leftovers() {
+    ip -4 rule del to 172.20.10.0/28 lookup 210 pref 16013 2>/dev/null || true
+    ip -4 rule del to 172.20.11.0/28 lookup 210 pref 16013 2>/dev/null || true
+    ip -4 route flush table 210 2>/dev/null || true
+    iptables -w 5 -S oneios_hs_in >/dev/null 2>&1 || return 0 # made first and removed last
+    for hr in "filter INPUT -i in" "filter FORWARD -i fwd" "filter FORWARD -o fwd" \
+              "mangle FORWARD -i mss" "mangle FORWARD -o mss" "nat POSTROUTING - nat"; do
+        # shellcheck disable=SC2086
+        set -- $hr
+        hi="$3 swlan0"; [ "$3" != - ] || hi=""
+        # shellcheck disable=SC2086
+        iptables -w 5 -t "$1" -D "$2" $hi -j "oneios_hs_$4" 2>/dev/null
+        iptables -w 5 -t "$1" -F "oneios_hs_$4" 2>/dev/null
+        iptables -w 5 -t "$1" -X "oneios_hs_$4" 2>/dev/null
+    done
+    # Forwarding was on for these rules alone; One UI turns it on itself for its own hotspot.
+    echo 0 > "$P/sys/net/ipv4/ip_forward" 2>/dev/null || true
+    say "hotspot: the rules of a killed session removed"
+}
 # Always delete any copied host Wi-Fi credentials (even if xnuhost exited early or was SIGKILL'd)
 # and clean up any leftover ikernel policy-routing rule/table (table 208, pref 16015).
 scrub_ikernel_wifi_creds
 if [ -z "$T" ] && [ "$(cat "$BASE/engine" 2>/dev/null)" = ikernel ] && command -v ip >/dev/null 2>&1; then
     ip -4 rule del from all lookup 208 pref 16015 2>/dev/null || true
     ip -4 route flush table 208 2>/dev/null || true
+    hotspot_leftovers
 fi
 
 # The display helper (OneiOS's runtime/display; oneios_switch.sh starts it on

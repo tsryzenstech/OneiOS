@@ -593,3 +593,60 @@ contains "kernel: [20249.923598] wacom_w90xx 60-0056: [sec_input] enabled_store:
 not_contains "returned -11"
 cleanup
 echo "return-failsafes test: pass (4: the OOM killer's dmesg line survives the session's binder lines)"
+
+# --- Test 5: what a killed session's Personal Hotspot leaves is removed, it could block One UI's own hotspot ---
+# The jumps are those of up_plan in runtime/xnuhost/src/ikernel_host/hotspot.rs. A chain goes only without jumps to it.
+new_fixture
+mkdir -p "$FIXTURE/proc/sys/net/ipv4"
+cat > "$FIXTURE/bin/iptables" <<'FAKE_IPTABLES'
+#!/bin/sh
+f="$ONEIOS_TEST_ROOT/state/iptables"
+[ "$1 $2" = "-w 5" ] || exit 2
+shift 2
+if [ "$1" = -S ]; then grep -q "^filter chain $2\$" "$f"; exit; fi
+t=$2; op=$3; c=$4
+shift 4
+case "$op" in
+    -F) grep -q "^$t chain $c\$" "$f"; exit ;;
+    -D) line="$t jump $c $*" ;;
+    -X) line="$t chain $c"; ! grep -q "^$t jump .* $c\$" "$f" || exit 1 ;;
+    *) exit 2 ;;
+esac
+grep -qxF "$line" "$f" || exit 1
+grep -vxF "$line" "$f" > "$f.new"
+mv "$f.new" "$f"
+FAKE_IPTABLES
+printf '#!/bin/sh\necho "$*" >> "$ONEIOS_TEST_ROOT/state/ip.log"\n' > "$FIXTURE/bin/ip"
+chmod 700 "$FIXTURE/bin/iptables" "$FIXTURE/bin/ip"
+sed -n '/^hotspot_leftovers() {/,/^}/p' "$RETURN" > "$FIXTURE/leftovers.sh"
+leftovers() {
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" PATH="$FIXTURE/bin:$PATH" P="$FIXTURE/proc" "$TEST_SH" -c \
+        'say() { echo "$*"; }; . "$1"; hotspot_leftovers' sh "$FIXTURE/leftovers.sh" 2>&1) || fail "5: $OUTPUT"
+}
+cat > "$FIXTURE/state/iptables" <<'RULES'
+filter chain oneios_hs_in
+filter chain oneios_hs_fwd
+mangle chain oneios_hs_mss
+nat chain oneios_hs_nat
+filter jump INPUT -i swlan0 -j oneios_hs_in
+filter jump FORWARD -i swlan0 -j oneios_hs_fwd
+filter jump FORWARD -o swlan0 -j oneios_hs_fwd
+mangle jump FORWARD -i swlan0 -j oneios_hs_mss
+mangle jump FORWARD -o swlan0 -j oneios_hs_mss
+nat jump POSTROUTING -j oneios_hs_nat
+filter jump FORWARD -j tetherctrl_FORWARD
+RULES
+echo 1 > "$FIXTURE/proc/sys/net/ipv4/ip_forward"
+leftovers
+contains "hotspot: the rules of a killed session removed"
+[ "$(cat "$FIXTURE/state/iptables")" = "filter jump FORWARD -j tetherctrl_FORWARD" ] ||
+    fail "5: left: $(cat "$FIXTURE/state/iptables")"
+[ "$(cat "$FIXTURE/proc/sys/net/ipv4/ip_forward")" = 0 ] || fail "5: forwarding stayed on"
+grep -qx -- "-4 rule del to 172.20.10.0/28 lookup 210 pref 16013" "$FIXTURE/state/ip.log" || fail "5: the rule stayed"
+# Without leftovers nothing of One UI's is touched.
+echo 1 > "$FIXTURE/proc/sys/net/ipv4/ip_forward"
+leftovers
+not_contains "hotspot"
+[ "$(cat "$FIXTURE/proc/sys/net/ipv4/ip_forward")" = 1 ] || fail "5: forwarding was changed without a hotspot"
+cleanup
+echo "return-failsafes test: pass (5: a killed session's hotspot rules are removed)"

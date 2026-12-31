@@ -238,6 +238,12 @@ pub(crate) fn is_wifi_linux_name(name: &[u8]) -> bool {
     name.starts_with(b"wlan") || name.starts_with(b"swlan")
 }
 
+/// The phone's own access point (Personal Hotspot, xnuhost's hotspot.rs). A `swlan` link is a station only on a phone
+/// that has no `wlan0`; beside one it serves other devices and must never lend its address to en0.
+fn is_host_access_point(name: &[u8], has_station: impl FnOnce() -> bool) -> bool {
+    name.starts_with(b"swlan") && has_station()
+}
+
 pub(crate) fn is_cell_linux_name(name: &[u8]) -> bool {
     name.starts_with(b"rmnet")
         || name.starts_with(b"v4-rmnet")
@@ -745,6 +751,9 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                             awdl_ipv6_ll = Some((addr, mask));
                         }
                     }
+                    continue;
+                }
+                if is_host_access_point(name, || std::path::Path::new("/sys/class/net/wlan0").exists()) {
                     continue;
                 }
 
@@ -3137,6 +3146,8 @@ mod tests {
     fn wifi_and_cellular_name_classification_and_uplink_state_parser() {
         assert!(is_wifi_linux_name(b"wlan0"));
         assert!(is_wifi_linux_name(b"swlan0"));
+        assert!(is_host_access_point(b"swlan0", || true) && !is_host_access_point(b"swlan0", || false));
+        assert!(!is_host_access_point(b"wlan0", || panic!("only a swlan link needs the look")));
         assert!(!is_wifi_linux_name(b"rmnet_data0"));
 
         assert!(is_cell_linux_name(b"rmnet_data0"));
