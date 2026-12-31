@@ -39,6 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::awdl_link::{self, AwdlLink};
 use super::bt_link::RadioCoex;
+use super::hotspot::{self, Hotspot};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -78,7 +79,7 @@ const PDN_DNS_STATE_NAME: &str = "pdn-dns.state";
 const NETLINK_GENERIC: i32 = 16;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
-const NLM_F_ACK: u16 = 4;
+pub(super) const NLM_F_ACK: u16 = 4;
 const NLM_F_DUMP: u16 = 0x300;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -308,7 +309,7 @@ impl NetUplink {
     /// writing `<scratch>/resolv.conf` and `<scratch>/uplink.state` (and `<root_parent>/network-v4` when
     /// `root_parent` is given).
     pub fn start(scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
-        Self::start_with_policy(scratch, root_parent, s24_ultra, CellOwner::Legacy)
+        Self::start_with_policy(scratch, root_parent, s24_ultra, CellOwner::Legacy, false)
     }
 
     pub(super) fn start_with_policy(
@@ -316,8 +317,9 @@ impl NetUplink {
         root_parent: Option<&str>,
         s24_ultra: bool,
         owner: CellOwner,
+        hotspot: bool,
     ) -> Option<Self> {
-        Self::start_resolved(UplinkStart::discover("", owner), scratch, root_parent, s24_ultra)
+        Self::start_resolved(UplinkStart::discover("", owner), scratch, root_parent, s24_ultra, hotspot)
     }
 
     /// Starts the takeover uplink manager for a specific Wi-Fi interface name (normally `"wlan0"`).
@@ -327,10 +329,17 @@ impl NetUplink {
             scratch,
             root_parent,
             s24_ultra,
+            false,
         )
     }
 
-    fn start_resolved(start: UplinkStart, scratch: &str, root_parent: Option<&str>, s24_ultra: bool) -> Option<Self> {
+    fn start_resolved(
+        start: UplinkStart,
+        scratch: &str,
+        root_parent: Option<&str>,
+        s24_ultra: bool,
+        hotspot: bool,
+    ) -> Option<Self> {
         let ifname = start.ifname.as_str();
         if scratch.is_empty() {
             return None;
@@ -457,6 +466,20 @@ impl NetUplink {
             }
         };
 
+        if let Some(control) = control.as_ref().filter(|_| hotspot && wlan_exists) {
+            let ctl = Arc::downgrade(&control.ctl);
+            let post = Box::new(move |code: u32, payload: &[u8]| {
+                if let Some(ctl) = ctl.upgrade() {
+                    ctl.post_80211(code, payload);
+                    // Off again: AWDL may have the radio back.
+                    ctl.wake_awdl();
+                }
+            });
+            if let Some(h) = Hotspot::for_phone(ifname, scratch_trimmed, &resolv_conf, control.ctl.coex.clone(), post) {
+                let _ = control.ctl.hotspot.set(h);
+            }
+        }
+
         let awdl = control.as_ref().and_then(|control| {
             let mut mac = read_mac(ifname)?;
             mac[0] = (mac[0] | 2) & !1;
@@ -464,7 +487,9 @@ impl NetUplink {
             let ctl = control.ctl.clone();
             let state = move || {
                 let live = ctl.live.lock().unwrap_or_else(PoisonError::into_inner);
-                (live.powered, awdl_infra(&live))
+                // As on an iPhone, AWDL leaves the radio while the hotspot is on.
+                let shared = ctl.hotspot.get().is_some_and(Hotspot::active);
+                (live.powered && !shared, awdl_infra(&live))
             };
             match AwdlLink::start(
                 ifname,
@@ -537,6 +562,10 @@ impl NetUplink {
     pub fn stop(&mut self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
+        }
+        // The hotspot first: it takes its interface, firewall chains and routes away with it.
+        if let Some(hotspot) = self.control.as_ref().and_then(|c| c.ctl.hotspot.get()) {
+            hotspot.shutdown();
         }
         drop(self.awdl.take());
         // The control first: its worker owns the radio while it runs (and may be in a scan or a DHCP exchange).
@@ -2537,7 +2566,7 @@ fn renew_dhcpv4(
 
 // ---------------------------------------------------------------- lightweight nl80211 helpers
 
-struct Genl {
+pub(super) struct Genl {
     fd: OwnedFd,
     family: u16,
     scan_group: u32,
@@ -2545,7 +2574,7 @@ struct Genl {
 }
 
 impl Genl {
-    fn open_nl80211() -> Option<Self> {
+    pub(super) fn open_nl80211() -> Option<Self> {
         let fd = open_sock(libc::AF_NETLINK, libc::SOCK_RAW, NETLINK_GENERIC).ok()?;
         // SAFETY: zeroed sockaddr_nl bound to kernel-assigned pid.
         unsafe {
@@ -2625,7 +2654,7 @@ impl Genl {
         Some(fd)
     }
 
-    fn call(&mut self, cmd: u8, flags: u16, attrs: &[u8], each: impl FnMut(&[u8])) -> Result<(), i32> {
+    pub(super) fn call(&mut self, cmd: u8, flags: u16, attrs: &[u8], each: impl FnMut(&[u8])) -> Result<(), i32> {
         self.call_to(self.family, cmd, flags, attrs, each)
     }
 
@@ -3039,6 +3068,10 @@ fn path_exists(p: &str) -> bool {
 //   16 SCAN_CLEAR  ()                     -> ()
 //   19 CURRENT_BSS ()                     -> GET_SCAN page for the actual association only
 //   20 LAST_DEAUTH ()                     -> u32 reason, [6] peer (all zero if none)
+//   21 HOTSPOT_STATE  ()                  -> u8 available, u8 phase (0 off, 1 starting, 2 on), u8 clients, u8 hidden
+//   22 HOTSPOT_START  [`hotspot::Request`] -> ()      WIFI_DIRECT_GROUP_STARTED when up, MODE_CHANGED when refused
+//   23 HOTSPOT_STOP   ()                  -> ()       MODE_CHANGED
+//   24 HOTSPOT_HIDDEN u8 hidden           -> ()       (21 to 24: -EOPNOTSUPP on a host without the hotspot)
 //
 // A GET_SCAN entry: [6] bssid, u8 ssid_len, [32] ssid, i16 rssi, i16 noise, u16 freq_mhz, u16 beacon_interval,
 // u16 capability, u32 age_ms, u16 ie_len, ie_len bytes of whole information elements (at most MAX_SCAN_IES).
@@ -3056,6 +3089,10 @@ pub const CTL_OP_DISCONNECT: u16 = 15;
 pub const CTL_OP_SCAN_CLEAR: u16 = 16;
 const CTL_OP_CURRENT_BSS: u16 = 19;
 const CTL_OP_LAST_DEAUTH: u16 = 20;
+const CTL_OP_HOTSPOT_STATE: u16 = 21;
+const CTL_OP_HOTSPOT_START: u16 = 22;
+const CTL_OP_HOTSPOT_STOP: u16 = 23;
+const CTL_OP_HOTSPOT_HIDDEN: u16 = 24;
 pub const CTL_REPLY: u16 = 0x8000;
 pub const CTL_HDR_LEN: usize = 8;
 pub const CTL_REPLY_HDR_LEN: usize = 12;
@@ -3717,6 +3754,8 @@ struct Ctl {
     stop: AtomicBool,
     awdl_wake: OnceLock<Arc<OwnedFd>>,
     coex: Arc<RadioCoex>,
+    /// Personal Hotspot, where the host has it (hotspot.rs).
+    hotspot: OnceLock<Hotspot>,
 }
 
 fn awdl_infra(live: &LiveWifi) -> u16 {
@@ -3741,7 +3780,39 @@ impl Ctl {
             stop: AtomicBool::new(false),
             awdl_wake: OnceLock::new(),
             coex: Arc::new(RadioCoex::default()),
+            hotspot: OnceLock::new(),
         }
+    }
+
+    fn wake_awdl(&self) {
+        if let Some(wake) = self.awdl_wake.get() {
+            awdl_link::wake(wake.as_raw_fd());
+        }
+    }
+
+    /// Operations 21 to 24.
+    fn hotspot_request(&self, hotspot: &Hotspot, op: u16, payload: &[u8]) -> (i32, Vec<u8>) {
+        let sent = match op {
+            CTL_OP_HOTSPOT_STATE => return (0, hotspot.state().to_vec()),
+            CTL_OP_HOTSPOT_START => {
+                let Some(req) = hotspot::Request::decode(payload) else { return (-libc::EINVAL, Vec::new()) };
+                let live = self.live_snapshot();
+                if !live.powered {
+                    return (-libc::ENETDOWN, Vec::new());
+                }
+                let joined = live.link == LINK_UP;
+                let station = hotspot::Station {
+                    freq_mhz: if joined { live.freq_mhz } else { 0 },
+                    ip: live.ipv4.filter(|_| joined).map(|(ip, _)| ip),
+                };
+                let sent = hotspot.turn_on(req, station);
+                self.wake_awdl();
+                sent
+            }
+            CTL_OP_HOTSPOT_STOP => hotspot.turn_off(),
+            _ => hotspot.hide(payload.first().is_some_and(|&b| b != 0)),
+        };
+        (if sent { 0 } else { -libc::ESHUTDOWN }, Vec::new())
     }
 
     fn live_snapshot(&self) -> LiveWifi {
@@ -3755,9 +3826,7 @@ impl Ctl {
         let new = (live.powered, awdl_infra(&live));
         if old != new {
             self.coex.infra.store(new.1, Ordering::Release);
-            if let Some(wake) = self.awdl_wake.get() {
-                awdl_link::wake(wake.as_raw_fd());
-            }
+            self.wake_awdl();
         }
         result
     }
@@ -3928,6 +3997,9 @@ impl Ctl {
             }
             CTL_OP_SET_POWER => {
                 let on = payload.first().copied().unwrap_or(0) != 0;
+                if let Some(hotspot) = self.hotspot.get().filter(|h| !on && h.active()) {
+                    hotspot.turn_off();
+                }
                 self.request_link_change(Some(on));
                 Some((0, Vec::new()))
             }
@@ -4016,6 +4088,10 @@ impl Ctl {
                 cache.good_until = None;
                 Some((0, Vec::new()))
             }
+            CTL_OP_HOTSPOT_STATE..=CTL_OP_HOTSPOT_HIDDEN => Some(match self.hotspot.get() {
+                Some(hotspot) => self.hotspot_request(hotspot, op, payload),
+                None => (-libc::EOPNOTSUPP, Vec::new()),
+            }),
             _ => Some((-libc::EOPNOTSUPP, Vec::new())),
         }
     }
@@ -7257,6 +7333,14 @@ unreachable default dev lo table 254 metric 4278198272\n";
             assert!(live.link == LINK_IDLE && live.assoc_result == 0 && live.ssid.is_empty());
         }
         assert_eq!(*log.lock().unwrap(), ["configure len=4", "lost", "configure len=4", "lost"]);
+    }
+
+    #[test]
+    fn hotspot_operations_need_a_host_that_has_one() {
+        let ctl = Ctl::new(LiveWifi::from_link(true, None, false, None, *b"IN"));
+        for op in CTL_OP_HOTSPOT_STATE..=CTL_OP_HOTSPOT_HIDDEN {
+            assert_eq!(ctl.request(-1, op, &[]), Some((-libc::EOPNOTSUPP, vec![])));
+        }
     }
 
     #[test]

@@ -2143,6 +2143,30 @@ Host tests passed with `runtime/ikernel/test-host.sh --bin ikernel -- gnss`.
 On a phone, check for `ikernel-gpsd: listening on Mach service com.apple.gpsd`
 and no repeated SPI assertion. A listening daemon alone does not confirm a location fix.
 
+### Internet Sharing service
+
+Apple's `misd` needs a kernel bridge, pf, bootpd and a tethering connection from CommCenter, which iKernel does not
+have, so its launchd job stays pruned. Without any owner of `com.apple.MobileInternetSharing`, iOS had no switch for
+[Personal Hotspot](hardware.md#native-ikernel-personal-hotspot): the 24C69 log showed
+`failed lookup: name = com.apple.MobileInternetSharing`.
+
+[`oneios-misd`](../userland/ikernel-misd/oneios-misd.c) takes the service over. It keeps the state and the client
+counts, publishes them in the dynamic store under `com.apple.MobileInternetSharing`, and notifies NETRB clients. It
+answers only programs with the entitlement `com.apple.MobileInternetSharing.allow`, as `misd` does. The hotspot is
+off after every boot. Port forwarding and virtual machine networks are refused.
+
+`fwprep` adds the job `org.oneios.misd` to the launchd cache when `/usr/libexec/oneios-misd` is in the guest and
+removes it with the binary. If the cache already has an owner of the service, that one is kept. The test talks to it
+over real XPC connections on macOS:
+
+```sh
+clang -fblocks -Wall -Wextra -Werror -o out/test_misd userland/ikernel-misd/test_misd.c \
+    -framework CoreFoundation && out/test_misd
+```
+
+Not phone-booted. On a phone, look for `oneios-misd: listening on com.apple.MobileInternetSharing` in
+`/private/var/tmp/oneios-misd.log` of the guest.
+
 ### Native cellular call services
 
 On iPhone18,2 24B156, WirelessRadioManagerd retried roughly every 15 seconds

@@ -733,8 +733,17 @@ requires the `galaxy-s24-ultra` profile and live Android properties matching
 `SM-S928*`, `e3q` and `SM8650` together. A forced profile, saved properties or
 `ONEIOS_IKERNEL_BASEBAND=1` alone cannot enable it. The worker waits for a verified
 SIM mapping before starting a data call. The [earlier SM-S928B boot](#native-preboot-across-ios-27-updates)
-passed modem health with both slots empty. The S24 Ultra packet data change is
-host-tested only, **not booted**.
+passed modem health with both slots empty. The S24 Ultra packet data path
+first came up on a phone on 2026-12-31 (SM-S928B, Android 17, runtime 0.1.129,
+iOS 27.3 `24C69`, one active SIM). `xnuhost.log` has `pdn: PDN up on rmnet_data7, subscription 0` and
+`net uplink: published primary=cellular nameservers=2`, and `rmnet_data7` counted 27 packets in and 41 out without
+errors before Wi-Fi took over. A page load with Wi-Fi off was not tried.
+
+In the same boot CommCenter registered on the home network over LTE (`kRegisteredHome`) and reported SMS as `ready`
+over the baseband. It did not report an IMS voice registration. No call was placed and no message was sent, so
+calls and SMS delivery remain unverified. The two Android binder transactions that
+`runtime/bridges/baseband/call_audio.rs` uses for call audio (AudioFlinger 18, audio policy 5) match this phone's
+`audioflinger-aidl-cpp.so` and `audiopolicy-aidl-cpp.so`.
 
 With an active SIM and Wi-Fi off, check for `pdn: PDN up on rmnet_data7`,
 `published primary=cellular nameservers=` with a nonzero count and a fresh

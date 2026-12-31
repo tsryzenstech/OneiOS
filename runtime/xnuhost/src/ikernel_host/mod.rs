@@ -25,6 +25,7 @@ mod gpu_warmup;
 pub mod haptic;
 pub mod hid;
 pub mod host_look;
+mod hotspot;
 pub mod kgsl_boost;
 pub mod killer;
 pub mod mic_link;

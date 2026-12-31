@@ -1225,7 +1225,7 @@ mod tests {
                 "gpu",
                 "guest",
                 "--guest-parts",
-                "audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,netbench",
+                "audio,camera,dns,gpsd,misd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer,netbench",
                 "--gpu-parts",
                 "lib,driver,bundle",
                 "--out",

@@ -869,6 +869,7 @@ pub fn main(config: &Config) -> i32 {
         torch_socket: if is_macos { String::new() } else { s.torch_socket() },
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
+        hotspot: !is_macos && s.hotspot.unwrap_or(model.starts_with("SM-S928")),
         s25_ultra,
         takeover: config.session_mode == SessionMode::Takeover,
         on_return: return_hook,

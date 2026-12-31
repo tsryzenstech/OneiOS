@@ -72,6 +72,8 @@ pub struct Paths {
     /// The flashlight route is independent of the SM-S928 network and thermal policies.
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
+    /// iOS's Personal Hotspot on the phone's own Wi-Fi (hotspot.rs, `ikernel-hotspot`)
+    pub hotspot: bool,
     pub s25_ultra: bool,
     /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
     pub takeover: bool,
@@ -155,6 +157,7 @@ impl Default for Paths {
             torch_socket: String::new(),
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
+            hotspot: false,
             s25_ultra: false,
             takeover: false,
             on_return: None,
@@ -401,8 +404,13 @@ impl Bridge {
         };
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
-            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, owner);
+            *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) = NetUplink::start_with_policy(
+                &self.paths.scratch,
+                root_parent,
+                self.paths.s24_ultra,
+                owner,
+                self.paths.hotspot,
+            );
         }
         if self.paths.cell_iradio {
             // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).

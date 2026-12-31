@@ -442,6 +442,7 @@ impl Payload {
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_ID)?;
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_UNLOCK)?;
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_HEADSET)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_MISD)?;
         if !self.has_companion() {
             self.check_upgrade_kit(stage, old)?;
             return self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM);
@@ -503,6 +504,7 @@ impl Payload {
                 || rel == pack::IKERNEL_FACE_ID
                 || rel == pack::IKERNEL_FACE_UNLOCK
                 || rel == pack::IKERNEL_HEADSET
+                || rel == pack::IKERNEL_MISD
                 || rel == pack::IKERNEL_INSTALLER
                 || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"

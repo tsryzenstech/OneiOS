@@ -220,7 +220,7 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   reference pair, pass `--fwprep-ref` to both `fwprep` and `guest` builds, or run
   `oneios-tool build ikernel fwprep guest --guest-parts dns --fwprep-ref --out out/ikernel-ref`.
   The reference helper needs its original Mach listener. See [DNS routing](../../docs/port-handoff/airplay-resolver.md).
-- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
+- **Guest components.** Select comma-separated `audio,camera,clipboard,dns,gpsd,misd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench`
   or omit `--guest-parts` for the fourteen default iOS parts (all except `oneinstaller`).
   The `oneios-app` build links NetworkExtension and signs the UIKit companion with the
   hotspot configuration entitlement for [saved Wi-Fi selection](../../docs/userland.md#import-a-saved-wi-fi-network).
@@ -253,6 +253,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   or add `--with-ikernel-headset` to `build all --with-ikernel`.
   `phone ikernel update --compat DIR` replaces the Apple ID and App Store shims (`build guest compat --out DIR`) in every
   staged boot add-on, with `DIR/oneios-fairplayd` when present, and updates `runtime.json` to match.
+  `phone ikernel update --misd FILE` installs the [Internet Sharing service](../../docs/userland.md#internet-sharing-service)
+  for Personal Hotspot in the same way. Run `phone ikernel prepare-v54` after it to add the launchd job.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
   from the default iKernel guest root. It refuses an active session.
   The optional OneInstaller app can be installed with `phone ikernel install-guest-app`, which also links `/var/jb/bin/oneinstaller`.
@@ -3051,7 +3053,7 @@ first frame with `phone log --follow --grep 'guest ready'`. See the
 OneOS handles ordinary updates on the next iKernel switch. `build package --with-ikernel`
 includes the signed DNS, audio, camera, GPS, Ultra layout, VPN status, SpringBoard startup guard, Camera zoom and OneiOS companion files under `lib/guest/ikernel/24B156/`.
 For prebuilt inputs, supply the guest files from
-`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer`.
+`oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,misd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer`.
 The Camera zoom shim is prepared automatically only on verified `SM-S948*` devices; unsupported models do not receive it. Older kits can omit the Ultra helper or the companion. New releases require both.
 On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.

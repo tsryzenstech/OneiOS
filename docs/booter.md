@@ -3004,6 +3004,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-corner-radius` | `auto` | the panel's corner radius in points. `auto`: 2 on `SM-S928*`, the iPhone's 62 elsewhere (75 pixels on the Mi A3's compact notch). `iphone` keeps the iPhone's, `1..200` sets one. On an S24 Ultra, app windows and the keyboard follow it through the [Ultra helper](../userland/ultra-island/README.md#app-scene-corners), so not with both `ikernel-home-grid=0` and `ikernel-volume-right=0`. Hosted XNU's `corner-radius` is not read here |
 | `ikernel-volume-right` | `1` | read by V54 guest preparation: the volume slider at the right edge on `SM-S928*` ([Ultra helper](../userland/ultra-island/README.md#volume-slider)). `0` keeps it at the left |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
+| `ikernel-hotspot` | `auto` | `auto\|0\|1`: [Personal Hotspot](hardware.md#native-ikernel-personal-hotspot) on the phone's Wi-Fi chip. `auto` offers it on `SM-S928*` with an iOS guest; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |
 | `ikernel-log-only` | empty | ikernel's `--only PROG,PROG` list: the `ikernel-log` detail kinds (`trap`, `enter`, `vm`, `path`, `caller`, `mach`, `launch`, `memorystatus`) apply to these programs alone; every other program keeps only the always-on lines, so a single guest program (for example `fairplayd.H2`) can be traced without flooding the log |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
@@ -3189,6 +3190,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   During [Bluetooth initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69),
   xnuhost watches the guest socket for hangup. Closing the session waits
   up to 250 ms for an outstanding Reset without sending a duplicate.
+- `wifi.sock` operations 21 to 24 are [Personal Hotspot](hardware.md#native-ikernel-personal-hotspot): state, start,
+  stop and hidden name. A host without it answers `-EOPNOTSUPP`, and iKernel then refuses `HOST_AP_MODE` as before.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when

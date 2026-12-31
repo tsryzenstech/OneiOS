@@ -328,6 +328,9 @@ pub struct Settings {
     pub jailbreak: bool,
     /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
     pub tweaks: bool,
+    /// ikernel-hotspot=auto|0|1 (auto: on for the S24 Ultra): iOS's Personal Hotspot on the phone's own Wi-Fi
+    /// (hotspot.rs)
+    pub hotspot: Option<bool>,
     /// ikernel-carplay=0|1 (0): experimental wireless CarPlay bridge (default OFF)
     pub carplay: bool,
     /// ikernel-carplay-display-uuid=UUID: 36-byte display UUID for external-touchscreen HID matching
@@ -373,6 +376,7 @@ const KEYS: &[&str] = &[
     "ikernel-camera-zoom",
     "ikernel-jailbreak",
     "ikernel-tweaks",
+    "ikernel-hotspot",
     "ikernel-carplay",
     "ikernel-carplay-display-uuid",
     "ikernel-os",
@@ -416,6 +420,7 @@ impl Default for Settings {
             camera_fused_zoom: None,
             jailbreak: false,
             tweaks: false,
+            hotspot: None,
             carplay: false,
             carplay_display_uuid: String::new(),
             os: GuestOsSetting::Auto,
@@ -553,6 +558,7 @@ impl Settings {
             "ikernel-hint-run-delay" => self.hint_run_delay = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
+            "ikernel-hotspot" => self.hotspot = if value == "auto" { None } else { Some(parse_bool(value)?) },
             "ikernel-carplay" => self.carplay = parse_bool(value)?,
             "ikernel-carplay-display-uuid" => {
                 if value.len() > 36 || value.contains('\n') {
@@ -627,6 +633,7 @@ impl Settings {
                 "ikernel-hint-run-delay" => self.hint_run_delay = lower.hint_run_delay,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
+                "ikernel-hotspot" => self.hotspot = lower.hotspot,
                 "ikernel-carplay" => self.carplay = lower.carplay,
                 "ikernel-carplay-display-uuid" => self.carplay_display_uuid.clone_from(&lower.carplay_display_uuid),
                 "ikernel-os" => self.os = lower.os,
@@ -1084,6 +1091,11 @@ mod tests {
         assert_eq!(s, Settings::default(), "a refused value changes nothing");
         s.set("ikernel-panel-port", "28000").unwrap();
         s.set("ikernel-realtime", "0").unwrap();
+        assert_eq!(s.set("ikernel-hotspot", "maybe"), Err(KeyError::Bad));
+        for (value, want) in [("1", Some(true)), ("0", Some(false)), ("auto", None)] {
+            s.set("ikernel-hotspot", value).unwrap();
+            assert_eq!(s.hotspot, want);
+        }
         s.set("ikernel-gpu-driver", "off").unwrap();
         let mut lower = Settings::default();
         lower.set("ikernel-panel-port", "29000").unwrap();

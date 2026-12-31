@@ -1077,7 +1077,7 @@ the next boot's reports say. The PC cannot rank them for the phone.
 **wifid's `sets 25` -> 102** is `APPLE80211_IOC_HOST_AP_MODE` (24A446's table; the PC's iOS log names it: `IOCTL
 type 25/'APPLE80211_IOC_HOST_AP_MODE', len[0] return -1`, the framework's `-3903`). 102 is `EOPNOTSUPP`: the driver
 refuses the access point modes on purpose (`kRefusedSets`, bit 25), and wifid goes on with its attach and scans after
-it (PC and phone). Right as it is.
+it (PC and phone). Right as it is in hosted XNU; iKernel has [its own access point](#native-ikernel-personal-hotspot).
 
 **Who brings en0 up and what starts a join** [F 24A446, PC boot]: configd's IPConfiguration sets `IFF_UP` (the
 `first enable` line names configd) after its first Apple80211 requests (`gets 12` CARD_CAPABILITIES, `gets 1` SSID),
@@ -1458,7 +1458,8 @@ join enabled requested by "..." enabled 1`). The Settings switch off and on, or 
   session (a new DHCP lease). The factory address is not set by the bridge (the framework sets wlan0's address
   through the Wi-Fi HAL; the bridge does not use that HAL).
 - A WPA3-only network when iOS gives the 32-byte key instead of the password: not joinable (logged).
-- Enterprise (802.1X) networks, WEP, hotspot (iOS's Personal Hotspot), AWDL/AirDrop: not in the first version.
+- Enterprise (802.1X) networks, WEP, hotspot (iOS's Personal Hotspot), AWDL/AirDrop: not in the first version of the
+  hosted driver. iKernel has [Personal Hotspot](#native-ikernel-personal-hotspot) and [AWDL](#native-ikernel-awdl).
 - The fork's return does not run `wifictl restore` after a kill yet (`oneos/interface.md` section 6).
 - Mobile data (rmnet) as the uplink: not with this design (no NAT); not planned.
 
@@ -2603,6 +2604,41 @@ Use a stock Apple peer first, then a Pixel 10 or Galaxy with Quick Share's AirDr
 Use the temporary Everyone visibility for reception, accept the transfer on the receiving device,
 and verify matching checksums. Stock Android Quick Share can also offer a QR flow on devices
 without direct AirDrop support. [Google Quick Share support](https://support.google.com/googleplay/answer/9286773)
+
+### Native iKernel Personal Hotspot
+
+Host-tested only, **not phone-booted** (2026-12-31). iOS's switch drives an access point, DHCP, DNS and NAT that run
+on the Linux side. On by default on the Galaxy S24 Ultra (`SM-S928*`) in iKernel Takeover; other phones opt in with
+`ikernel-hotspot=1`, and `ikernel-hotspot=0` restores the earlier refusal on every phone.
+
+| Step | Who |
+|---|---|
+| Settings or Control Center sets the state through NETRB | [`oneios-misd`](userland.md#internet-sharing-service) answers `com.apple.MobileInternetSharing` and publishes the state |
+| `wifid` sees state 1023 and sets Apple80211 `HOST_AP_MODE` (25) on `en0` | `runtime/ikernel/src/wifi.rs` checks the request and forwards operation 22 on `wifi.sock` |
+| Interface `swlan0`, `hostapd`, address, DHCP, DNS, NAT | `runtime/xnuhost/src/ikernel_host/hotspot.rs` |
+| Event 30 (up), 8 (down or refused), 12 and 13 (a client joined or left) | back to `wifid`, which reports the clients to `oneios-misd` |
+
+- Only WPA2-CCMP with iOS's own name and password. A request without a usable key is refused, never opened.
+- The access point uses the station's channel when that lies in the requested band, because the chip has one radio
+  per band. Otherwise it uses the requested channel or 6. It never uses a radar (DFS) channel.
+- Clients get 172.20.10.0/28 as from an iPhone (172.20.11.0/28 when the uplink already uses that range), at most 5 of
+  them. DNS is relayed to the session's current resolvers. IPv4 only.
+- Traffic follows table 208, so clients use Wi-Fi while iOS is on Wi-Fi and mobile data otherwise. Clients cannot
+  reach the phone's other services, and nothing from the uplink can open a connection to a client.
+- Routes are in table 210 behind rule 16013. Firewall rules are in chains named `oneios_hs_*`. Turning the hotspot
+  off, turning Wi-Fi off, or ending the session removes them and restores `ip_forward`. The kernel deletes `swlan0`
+  if xnuhost dies.
+- AWDL (AirDrop) is parked while the hotspot is on.
+- The `hostapd` configuration has the password. It is in a private directory and is deleted once read. Neither the
+  password nor client addresses are logged.
+
+`xnuhost.log` shows `ikernel: hotspot: ready (off until iOS turns it on)`, then `hotspot: on at N MHz`,
+`hotspot: a client joined, N now` and `hotspot: off`. `hotspot: not started:` gives the reason of a refusal.
+A kernel test with network namespaces covers a DHCP lease, DNS over UDP and TCP, NAT, isolation and the complete
+removal, with a stand-in for `hostapd`. It is ignored by default because it needs `CAP_NET_ADMIN`:
+`cargo test -p xnuhost a_client_is_served_through_the_kernel -- --ignored`. Not known until a phone test: the
+vendor `hostapd` outside its init service, an access point beside the station on this driver, and whether Settings
+shows the row while CommCenter reports no data connection of its own.
 
 ### How iOS's `awdl0` maps onto Wonder (historical design, 2026-11-23)
 

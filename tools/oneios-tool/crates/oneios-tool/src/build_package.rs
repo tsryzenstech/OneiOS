@@ -967,6 +967,9 @@ fn notices(
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file() {
             notice.push_str("The OneiOS Ultra layout helper is built from userland/ultra-island (MIT, LICENSE).\n");
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_MISD).is_file() {
+            notice.push_str("The Internet Sharing service is built from userland/ikernel-misd (MIT, LICENSE).\n");
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_STATUS_BAR).is_file() {
             notice.push_str("The split status bar helper comes from tiann/iDroid guest/panel/StatusBar.m (GPL-3.0-or-later, LICENSE.ikernel).\n");
         }

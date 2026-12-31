@@ -34,12 +34,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-const DEFAULT_PARTS: [GuestPart; 14] = [
+const DEFAULT_PARTS: [GuestPart; 15] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
+    GuestPart::Misd,
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
@@ -51,12 +52,13 @@ const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 21] = [
+const ALL_PARTS: [GuestPart; 22] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
     GuestPart::Dns,
     GuestPart::Gpsd,
+    GuestPart::Misd,
     GuestPart::UltraIsland,
     GuestPart::VpnAuth,
     GuestPart::BootGuard,
@@ -3689,6 +3691,35 @@ pub(crate) fn plan_units(
                     sign_id: "com.apple.gpsd".into(),
                 });
             }
+            GuestPart::Misd => {
+                let dir = repo_root.join("userland/ikernel-misd");
+                units.push(GuestUnit {
+                    cache_key: "misd".into(),
+                    label: "Internet Sharing service".into(),
+                    sources: vec![require_file(&dir.join("oneios-misd.c"))?],
+                    extra_inputs: vec![],
+                    entitlements: Some(require_file(&dir.join("entitlements.plist"))?),
+                    plist_copy: None,
+                    dest_rel: PathBuf::from("guest").join(oneios_package::pack::IKERNEL_MISD),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-fblocks",
+                        "-framework",
+                        "CoreFoundation",
+                        "-framework",
+                        "SystemConfiguration",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.misd".into(),
+                });
+            }
             GuestPart::Netbench => {
                 units.push(GuestUnit {
                     cache_key: "netbench".into(),
@@ -4894,6 +4925,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 p,
                 GuestPart::Oneinstaller
                     | GuestPart::Gpsd
+                    | GuestPart::Misd
                     | GuestPart::UltraIsland
                     | GuestPart::BootGuard
                     | GuestPart::Passcode
@@ -5527,6 +5559,8 @@ int main(void) {
             ("userland/ikernel-gpsd/coregps_proto.c", "#include \"coregps_proto.h\"\nint cg(void) { return 0; }\n"),
             ("userland/ikernel-gpsd/ikernel-gpsd.m", "int main(void) { return 0; }\n"),
             ("userland/ikernel-gpsd/entitlements.plist", "<plist><dict/></plist>"),
+            ("userland/ikernel-misd/oneios-misd.c", "int main(void) { return 0; }\n"),
+            ("userland/ikernel-misd/entitlements.plist", "<plist><dict/></plist>"),
             ("guest/installer/adhoc_sign.h", "// header\n"),
             ("guest/installer/install_registration.h", "// reg\n"),
             ("guest/installer/install_transaction.h", "// txn\n"),
@@ -5869,6 +5903,11 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(gpsd.dest_rel, Path::new("guest/usr/libexec/ikernel-gpsd"));
         assert_eq!(gpsd.sign_id, "com.apple.gpsd");
         assert!(gpsd.entitlements.is_some());
+
+        let misd = by_key("misd");
+        assert_eq!(misd.dest_rel, Path::new("guest").join(oneios_package::pack::IKERNEL_MISD));
+        assert_eq!((misd.expected_arch, misd.sign_id.as_str()), ("arm64e", "org.oneios.misd"));
+        assert_eq!(misd.entitlements, Some(dir.join("userland/ikernel-misd/entitlements.plist")));
 
         let inst = by_key("installer");
         assert_eq!(inst.expected_arch, "arm64e");

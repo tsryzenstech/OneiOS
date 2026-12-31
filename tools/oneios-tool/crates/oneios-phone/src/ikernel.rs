@@ -472,6 +472,9 @@ pub enum Command {
         /// into the stopped guest. Face ID needs them. An Apple file: it is never packaged.
         #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = MAC_FACE_MODEL)]
         face_model: Option<PathBuf>,
+        /// Install the signed Internet Sharing service (Personal Hotspot). Run `prepare-v54` after it for its launchd job.
+        #[arg(long, value_name = "FILE")]
+        misd: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -2037,8 +2040,13 @@ fn face_model_item(path: &Path) -> Result<UpdateItem> {
 
 const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
 /// Guest helpers a kit may leave out. A root keeps exactly those of the runtime it was prepared from.
-const OPTIONAL_HELPERS: [&str; 4] =
-    [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK, pack::IKERNEL_HEADSET];
+const OPTIONAL_HELPERS: [&str; 5] = [
+    pack::IKERNEL_PASSCODE,
+    pack::IKERNEL_FACE_ID,
+    pack::IKERNEL_FACE_UNLOCK,
+    pack::IKERNEL_HEADSET,
+    pack::IKERNEL_MISD,
+];
 
 pub fn collect_update_items(
     gpuhost: Option<&Path>,
@@ -2065,10 +2073,12 @@ pub fn collect_update_items(
                 pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
                 pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
                 pack::IKERNEL_HEADSET => ("--headset", "org.oneios.Headset"),
+                pack::IKERNEL_MISD => ("--misd", "org.oneios.misd"),
                 _ => ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID),
             };
-            if guest == pack::IKERNEL_FACE_UNLOCK {
-                validate_oneios_app_header(&bytes).context("--face-unlock requires an arm64e Mach-O executable")?;
+            if matches!(guest, pack::IKERNEL_FACE_UNLOCK | pack::IKERNEL_MISD) {
+                validate_oneios_app_header(&bytes)
+                    .with_context(|| format!("{option} requires an arm64e Mach-O executable"))?;
             } else {
                 validate_island_header(&bytes).with_context(|| format!("{option} requires an arm64e Mach-O dylib"))?;
             }
@@ -2179,7 +2189,7 @@ pub fn collect_update_items(
     }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock, --face-model or --headset"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock, --face-model, --headset or --misd"
         );
     }
     Ok(items)
@@ -2963,6 +2973,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         headset,
         compat,
         face_model,
+        misd,
     } = command
     else {
         return Ok(Vec::new());
@@ -2973,6 +2984,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         (face_id, pack::IKERNEL_FACE_ID),
         (face_unlock, pack::IKERNEL_FACE_UNLOCK),
         (headset, pack::IKERNEL_HEADSET),
+        (misd, pack::IKERNEL_MISD),
     ] {
         if let Some(path) = path {
             let path = path.to_str().context("guest helper path is not UTF-8")?;
@@ -5697,6 +5709,7 @@ esac
             ("--face-id", "org.oneios.FaceID", 6),
             ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID, 2),
             ("--headset", "org.oneios.Headset", 6),
+            ("--misd", "org.oneios.misd", 2),
         ] {
             let src = dir.join(id);
             fs::write(&src, signed_macho(id, kind, true, b"fixture").0).unwrap();
@@ -5709,7 +5722,7 @@ esac
         let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_PASSCODE);
         args.extend(["--runtime-file".into(), format!("{rel}={}", args[3])]);
         let items = plan(&args).unwrap();
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 10);
         for name in OPTIONAL_HELPERS {
             let root = items.iter().find(|i| i.in_root && i.rel == name).unwrap();
             let kit = items.iter().find(|i| !i.in_root && i.rel == format!("{}/{name}", pack::IKERNEL_GUEST)).unwrap();

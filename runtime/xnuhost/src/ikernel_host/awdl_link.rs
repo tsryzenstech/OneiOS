@@ -189,7 +189,7 @@ unsafe extern "C" fn native_awdl_radio_start(ctx: *mut Radio, air: *mut u8) -> i
     }
     // SAFETY: air is the C core's writable six-byte array, separate from the returned MAC.
     unsafe { std::ptr::copy_nonoverlapping(state.mac.as_ptr(), air, 6) };
-    radio.coex.awdl_active.store(true, Ordering::Release);
+    radio.coex.set_awdl(true);
     0
 }
 
@@ -199,7 +199,7 @@ unsafe extern "C" fn native_awdl_radio_stop(ctx: *mut Radio) {
     let radio = unsafe { &mut *ctx };
     radio.wonder.disable();
     radio.load.reset();
-    radio.coex.awdl_active.store(false, Ordering::Release);
+    radio.coex.set_awdl(false);
     radio.completions.clear();
 }
 
