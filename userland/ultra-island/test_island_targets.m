@@ -139,6 +139,14 @@ static CGRect CGRectMake(double x, double y, double width, double height)
 - (id)indicatorContainerViewDescription { return indicator; }
 @end
 
+/* Like UIKit's: the first message to the class asks for the displays, which must not happen in the constructor. */
+static unsigned screenInitializations, listInitializations;
+@interface UIScreen : IslandObject @end
+@implementation UIScreen
++ (void)initialize { ++screenInitializations; }
+- (CGFloat)_displayCornerRadius { return 2; }
+@end
+
 #include "ultra_island_targets.h"
 
 @interface HomeList : IslandObject
@@ -168,6 +176,11 @@ static CGRect CGRectMake(double x, double y, double width, double height)
 @interface WrongMetrics : HomeMetrics
 @end
 @implementation WrongMetrics
+@end
+
+@interface IconList : UIView @end
+@implementation IconList
++ (void)initialize { ++listInitializations; }
 @end
 
 @interface VolumeSlider : IslandObject @end
@@ -230,6 +243,20 @@ static void checkSceneCornersABI(void)
     assert(!sceneCornersMethod(handle, handle) && !sceneCornersMethod(corners, corners));
     assert(class_addMethod(wrong, method_getName(method), method_getImplementation(method), "@@:@@@@"));
     assert(!sceneCornersMethod(wrong, corners) && sceneCornersMethod(handle, corners));
+}
+
+static void checkEarlyLookups(void)
+{
+    Class list = objc_getClass("IconList"), view = objc_getClass("UIView");
+    assert(islandInherits(list, view) && islandInherits(view, view));
+    assert(!islandInherits(view, list) && !islandInherits(Nil, view) && !islandInherits(list, Nil));
+    Method radius = screenCornerRadiusMethod();
+    assert(radius && method_getImplementation(radius));
+    assert(screenInitializations == 0 && listInitializations == 0);
+    // The fixture notices a message: this is what the constructor did with UIScreen.class.
+    assert([UIScreen new] && [IconList new]);
+    assert(screenInitializations == 1 && listInitializations == 1);
+    puts("ultra-island: early class lookups run no +initialize");
 }
 
 static void checkGridABI(void)
@@ -300,6 +327,7 @@ static void checkIdleTransition(UIView *view)
 
 int main(void)
 {
+    checkEarlyLookups();
     checkGridABI();
     checkVolumeABI();
     checkSceneCornersABI();

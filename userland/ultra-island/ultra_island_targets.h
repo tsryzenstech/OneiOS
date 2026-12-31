@@ -31,6 +31,23 @@ static Method checkedMethod(Class cls, SEL selector, const char *result, const c
     return method;
 }
 
+/* The library's constructor installs these adapters before SpringBoard's main. A message to a UIKit class there runs its
+ * +initialize, and UIScreen's asks the render server for the displays. backboardd refuses that until its window server is
+ * ready, and QuartzCore aborts the process after 5 s of refusals. SpringBoard's own main asks only later. So look
+ * classes up by name and walk them with the runtime's functions, which run no +initialize for a method that exists. */
+static BOOL islandInherits(Class cls, Class base)
+{
+    for (Class c = cls; c && base; c = class_getSuperclass(c))
+        if (c == base)
+            return YES;
+    return NO;
+}
+
+static Method screenCornerRadiusMethod(void)
+{
+    return checkedMethod(objc_getClass("UIScreen"), sel_registerName("_displayCornerRadius"), @encode(CGFloat), NULL);
+}
+
 /* Only install if each argument and result used by the grid adapter still
  * matches. A change to the return convention for either struct is fatal. */
 static BOOL homeGridMethods(Class list, Class metrics)

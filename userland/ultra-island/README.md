@@ -90,6 +90,28 @@ SpringBoard logs `oneios-corners: SpringBoard scene adapter installed`, then onc
 `stock scene corners retained` means the adapter did not apply. With both `ikernel-home-grid=0` and
 `ikernel-volume-right=0` the library is not loaded and the keyboard keeps the iPhone's corners. **Host-tested, not booted.**
 
+## Before SpringBoard's main
+
+The constructor installs the grid, slider and corner adapters before SpringBoard's `main`, so that the first layout
+already uses them. It must send no message to a UIKit class: that runs the class's `+initialize`, and the one that
+`UIScreen.class` runs asks the render server for the displays. backboardd answers that query with -81182718 until its
+window server is ready (`StartWindowServer: enabling out of process display observation`), QuartzCore tries again every
+500 ms, and after 5 s it logs `CoreAnimation: Unable to query displays from server` and aborts. SpringBoard's own start
+does not ask that early: in the 09:12 boot of 2026-12-31 it went on 79 ms after backboardd's `display MiG server ready`,
+which comes after the window server. That it waits for that server is a guess from this timing, not read in its code.
+
+The corner adapter did this on the S24 Ultra on 2026-12-31 (24C69). backboardd needs 7 to 8 s to get there, so in each
+of the three boots logged with it the first SpringBoard aborted and launchd started a second one. The return address in
+the abort's stack is the one after `objc_opt_class(UIScreen)`. In two boots of the same day without the adapter the first
+SpringBoard lived, although backboardd enabled the query 6.9 s and 8.2 s after SpringBoard was started. The constructor
+now finds classes with `objc_getClass` and walks them with `class_getSuperclass`, which run no `+initialize`
+(`islandInherits`, `screenCornerRadiusMethod`). `test_island_targets.m` checks that, and 24C69's `class_getInstanceMethod`
+passes the lookup only the resolver flag, not the initialize one. A lookup of a method that does not exist can still send
+`+resolveInstanceMethod:` and so run `+initialize`: if a later iOS drops `_displayCornerRadius`, look here first.
+
+**Host-tested, not booted.** On the phone, `oneios-corners: SpringBoard scene adapter installed` must come
+from the first SpringBoard, within a second of `oneios-home`, with no `Unable to query displays` and one `Successfully spawned SpringBoard` in iOS's log.
+
 ## Preferences
 
 Both OneiOS.app implementations atomically replace

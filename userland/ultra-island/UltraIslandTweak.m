@@ -581,7 +581,7 @@ static void installHomeGrid(void)
     SEL model = sel_registerName("layoutMetricsForModel:");
     Method oriented = checkedMethod(list, orientation, @encode(id), @encode(NSInteger));
     Method modeled = checkedMethod(list, model, @encode(id), @encode(id));
-    if (![list isSubclassOfClass:UIView.class] || !homeGridMethods(list, homeMetricsClass) ||
+    if (!islandInherits(list, objc_getClass("UIView")) || !homeGridMethods(list, homeMetricsClass) ||
         !oriented || !modeled) {
         NSLog(@"oneios-home: stock grid retained, incompatible layout metrics ABI");
         return;
@@ -682,7 +682,7 @@ static void installSceneCorners(void)
     Class handle = objc_getClass("SBDeviceApplicationSceneHandle");
     Class corners = objc_getClass("BSCornerRadiusConfiguration");
     Method method = sceneCornersMethod(handle, corners);
-    Method radius = checkedMethod(UIScreen.class, sel_registerName("_displayCornerRadius"), @encode(CGFloat), NULL);
+    Method radius = screenCornerRadiusMethod();
     if (!method || !radius) {
         NSLog(@"oneios-corners: stock scene corners retained (handle=%d corners=%d method=%d radius=%d)",
             handle != Nil, corners != Nil, method != NULL, radius != NULL);
