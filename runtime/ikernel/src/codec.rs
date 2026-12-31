@@ -90,6 +90,8 @@ const MIN_CODED_SIZE: u32 = 96;
 const MAX_DECODABLE_DIM: u32 = 4096;
 const MAX_ENCODABLE_DIM: u32 = 16384;
 const HOST_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+// How long to sleep before a full guest queue is tried again. A dequeue sends no signal to the host.
+const QUEUE_ROOM_RETRY: Duration = Duration::from_millis(1);
 // A streaming encoder normally produces its picture without EOS. Allow for
 // delayed MediaCodec output (helper wakeups back off to 64 ms), then drain
 // encoders that buffer the last picture. The original finish deadline still applies.
@@ -2444,8 +2446,13 @@ struct GuestQueue {
 }
 
 impl GuestQueue {
+    /// False when this message can never be queued. A full queue still takes it once the guest has read some.
+    fn accepts(&self, data: &[u8]) -> bool {
+        self.queue_addr != 0 && self.notify_port != 0 && !data.is_empty() && data.len() <= MAX_GUEST_MESSAGE
+    }
+
     fn enqueue(&self, data: &[u8]) -> bool {
-        if self.queue_addr == 0 || self.notify_port == 0 || data.is_empty() || data.len() > MAX_GUEST_MESSAGE {
+        if !self.accepts(data) {
             return false;
         }
         let size = data.len() as u32;
@@ -2950,8 +2957,30 @@ struct DecodeWorkerArg {
     next_req: Arc<AtomicU64>,
 }
 
-fn enqueue_guest(queue: &Arc<Mutex<GuestQueue>>, bytes: &[u8]) -> bool {
-    queue.lock().unwrap_or_else(PoisonError::into_inner).enqueue(bytes)
+/// Queues one message from a delivery worker, waiting while the queue is full.
+///
+/// A compressed picture is split over many messages and can be larger than the whole queue (the first picture of a
+/// recording, or one with a lot of motion). Dropping one part leaves the guest with half a sample: it joins the next
+/// picture to it, refuses both and never completes them, and the recorder waits for them for ever. So only the end of
+/// the session gives up. Never call this with the session's lock held.
+fn enqueue_guest(shared: &Arc<(Mutex<SessionShared>, Condvar)>, queue: &Arc<Mutex<GuestQueue>>, bytes: &[u8]) -> bool {
+    let (lock, cv) = &**shared;
+    loop {
+        {
+            let q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.enqueue(bytes) {
+                return true;
+            }
+            if !q.accepts(bytes) {
+                return false;
+            }
+        }
+        let g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.stopping {
+            return false;
+        }
+        drop(cv.wait_timeout(g, QUEUE_ROOM_RETRY).unwrap_or_else(PoisonError::into_inner));
+    }
 }
 
 fn wait_guest_reply(
@@ -2966,7 +2995,7 @@ fn wait_guest_reply(
         g.awaited_request = request_id;
         g.reply = None;
     }
-    if !enqueue_guest(queue, msg) {
+    if !enqueue_guest(shared, queue, msg) {
         let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         g.awaited_request = 0;
         return None;
@@ -2982,10 +3011,17 @@ fn wait_guest_reply(
     g.reply.take()
 }
 
-fn send_reply_status(queue: &Arc<Mutex<GuestQueue>>, msg_type: u32, uuid: &[u8; 16], request: u64, err: i32) {
+fn send_reply_status(
+    shared: &Arc<(Mutex<SessionShared>, Condvar)>,
+    queue: &Arc<Mutex<GuestQueue>>,
+    msg_type: u32,
+    uuid: &[u8; 16],
+    request: u64,
+    err: i32,
+) {
     let mut w = VtWriter::new(msg_type, FLAG_REPLY, uuid, request);
     w.s32(cc(b",err"), err);
-    let _ = enqueue_guest(queue, &w.into_bytes());
+    let _ = enqueue_guest(shared, queue, &w.into_bytes());
 }
 
 fn emit_dropped_decode(arg: &DecodeWorkerArg, frame_id: i64) {
@@ -3023,7 +3059,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         for f in dropped {
                             emit_dropped_decode(&arg, f);
                         }
-                        send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, 0);
+                        send_reply_status(&arg.shared, &arg.queue, msg_type, &arg.uuid, req_id, 0);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
@@ -3120,7 +3156,7 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         emit_dropped_decode(&arg, f);
                     }
                     if let Some((msg_type, req_id, _)) = pending.1 {
-                        send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, 0);
+                        send_reply_status(&arg.shared, &arg.queue, msg_type, &arg.uuid, req_id, 0);
                     }
                 }
             }
@@ -3306,7 +3342,7 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
             }
             return false;
         }
-        if !enqueue_guest(&arg.queue, &msg) {
+        if !enqueue_guest(&arg.shared, &arg.queue, &msg) {
             return false;
         }
     }
@@ -3369,7 +3405,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             failed += 1;
                             emit_encoded_frame(&arg, f, Err(VT_ENCODER_MALFUNCTION));
                         }
-                        send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
+                        send_reply_status(&arg.shared, &arg.queue, msg_type, &arg.uuid, req_id, status);
                         g = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
@@ -3653,7 +3689,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     emit_encoded_frame(&arg, f, Err(err_code));
                 }
                 if let Some((msg_type, req_id, _)) = pending.1 {
-                    send_reply_status(&arg.queue, msg_type, &arg.uuid, req_id, status);
+                    send_reply_status(&arg.shared, &arg.queue, msg_type, &arg.uuid, req_id, status);
                 }
             }
             _ => {}
@@ -3783,8 +3819,21 @@ impl Client {
         Ok([self.send_cap, self.send_addr, queue_addr])
     }
 
+    /// A reply on the guest's own calling thread. The guest waits for it, so a full queue gets time to drain.
     fn send_guest(&self, msg: &[u8]) -> bool {
-        enqueue_guest(&self.queue, msg)
+        let deadline = Instant::now() + HOST_WAIT_TIMEOUT;
+        loop {
+            {
+                let q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                if q.enqueue(msg) {
+                    return true;
+                }
+                if !q.accepts(msg) || Instant::now() >= deadline {
+                    return false;
+                }
+            }
+            std::thread::sleep(QUEUE_ROOM_RETRY);
+        }
     }
 
     fn reply_status(&self, h: &VtHeader, err: i32) {
@@ -6367,6 +6416,41 @@ mod tests {
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
         server.join().unwrap();
         host_bridge::test_surfaces().lock().unwrap().remove(&surface);
+    }
+
+    #[test]
+    fn a_picture_larger_than_the_guest_queue_arrives_whole() {
+        // 640 KiB in message-sized parts, for a guest that reads slower than the encoder writes.
+        const PARTS: usize = 40;
+        let words = vec![0u32; QUEUE_MAP_BYTES as usize / 4].leak();
+        words[0] = QUEUE_CAPACITY;
+        let queue_addr = words.as_mut_ptr() as u64;
+        let queue = Arc::new(Mutex::new(GuestQueue { queue_addr, notify_port: 7 }));
+        let shared = Session::new(cc(b"avc1"), true).shared;
+        let part = |i: usize| vec![i as u8; MAX_GUEST_MESSAGE - i];
+        let reader = std::thread::spawn(move || {
+            (0..PARTS)
+                .map(|_| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    dequeue_guest(queue_addr)
+                })
+                .collect::<Vec<_>>()
+        });
+        for i in 0..PARTS {
+            assert!(enqueue_guest(&shared, &queue, &part(i)), "part {i}");
+        }
+        for (i, got) in reader.join().unwrap().iter().enumerate() {
+            assert!(*got == part(i), "part {i} is out of order or damaged");
+        }
+
+        // Nobody reads any more: only the end of the session ends the wait. A message that can never fit does not wait.
+        assert!(!enqueue_guest(&shared, &queue, &vec![0; MAX_GUEST_MESSAGE + 1]));
+        while queue.lock().unwrap().enqueue(&part(0)) {}
+        let (ending, full) = (Arc::clone(&shared), Arc::clone(&queue));
+        let blocked = std::thread::spawn(move || enqueue_guest(&ending, &full, &[1; 1024 * 16]));
+        shared.0.lock().unwrap().stopping = true;
+        shared.1.notify_all();
+        assert!(!blocked.join().unwrap());
     }
 
     #[test]

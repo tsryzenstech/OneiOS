@@ -7159,6 +7159,14 @@ in for it. Our provider has neither, since Apple's ISP does that work. The camer
 phone's own HAL corrects the ultra-wide picture. Run `phone ikernel sync-v54 --camera-only` to rewrite an installed
 profile.
 
+**A recording froze after 2 to 8 seconds on the S24 Ultra (24C69, 2026-12-31).** With Video open, the preview and the
+recording stopped together, Stop did nothing and the movie stayed unfinished in `DCIM/.MISC/Incoming`. iOS logged
+`VTEncoderSessionEmitEncodedFrame failed with error -12894 ... 0 bytes`. A compressed picture goes to the guest in
+16 KiB parts through a 256 KiB queue. The first picture of a recording and pictures with a lot of motion can be larger
+than that, and a full queue dropped the rest of the picture. iOS joined the next picture to the half it had, refused
+both, and the recorder waited for them. The encoder worker (`runtime/ikernel/src/codec.rs`, `enqueue_guest`) now waits
+until the guest has made room. The host test sends 640 KiB to a slow reader. The error line must be absent on the phone.
+
 ### S24 Ultra Boot 32 Bluetooth and idle load
 
 Two bluetoothd threads together occupied most of a core. A one-second simpleperf sample
