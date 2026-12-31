@@ -864,6 +864,7 @@ fn main() {
         }
     }
     STARTED.store(true, Ordering::Release);
+    gpuhost::resident::keep_frame_code(say);
     #[cfg(target_os = "android")]
     if scanout {
         gpuhost::snapshot::start(Arc::clone(&host), say);

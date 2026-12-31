@@ -2592,7 +2592,7 @@ fn bench_swaps(log: &str) -> Option<String> {
         let (_, fields) = line.split_once(" publications, ")?;
         let (count, fields) = fields.split_once(" coalesced, queue ")?;
         let (wait, fields) = fields.split_once(" max-us, present ")?;
-        let (elapsed, _) = fields.split_once(" max-us, SwapEnd ")?;
+        let (elapsed, _) = fields.split_once(" max-us, ")?;
         Some((
             total.checked_add(count.parse().ok()?)?,
             queue.max(wait.parse().ok()?),
@@ -2605,6 +2605,13 @@ fn bench_swaps(log: &str) -> Option<String> {
             queue as f64 / 1000.,
             present as f64 / 1000.
         ));
+    }
+    let faults = complete.iter().try_fold(0u64, |total, line| {
+        let (before, _) = line.split_once(" major faults, ")?;
+        total.checked_add(before.rsplit(' ').next()?.parse().ok()?)
+    });
+    if let Some(faults) = faults {
+        summary.push_str(&format!("\nrender server: {faults} pages read back from flash"));
     }
     Some(summary)
 }
@@ -4957,6 +4964,11 @@ esac
         assert!(super::bench_swaps(&timed)
             .unwrap()
             .ends_with("swap worker: 6 coalesced, peak queue 1.200 ms, peak present 9.700 ms"));
+        // The line of today, with the page reads and the producer's waits between the two.
+        let paced = timed.replace("max-us, SwapEnd", "max-us, 7 major faults, SwapBegin 2 paced 0 timed out, SwapEnd");
+        let summary = super::bench_swaps(&paced).unwrap();
+        assert!(summary.contains("peak present 9.700 ms"), "{summary}");
+        assert!(summary.ends_with("render server: 14 pages read back from flash"), "{summary}");
         assert_eq!(super::bench_swaps(&timed.replacen("9700", "bad", 2)), super::bench_swaps(&log));
         assert_eq!(super::bench_swaps(&log.replace("45802", "unknown")), None);
         assert_eq!(super::bench_swaps(&"framebuffer: swaps parsed 42\n".repeat(4)), None);

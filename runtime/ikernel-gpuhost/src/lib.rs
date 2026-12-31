@@ -9,6 +9,7 @@ pub mod frame_hint;
 pub mod gpulink;
 pub mod host;
 pub mod ndk;
+pub mod resident;
 pub mod rgfx;
 pub mod rvg;
 pub mod scanout;

@@ -5482,6 +5482,8 @@ The swap worker line counts superseded frames in complete guest windows
 and reports peak queue time for selected swaps and peak GPU host present
 call duration. Coalescing happens before scanout. Neither time is a GPU
 execution timer.
+The render server line counts the pages `backboardd` had to read back from
+flash (major faults) in the same windows.
 
 For short transitions, use the matching native GPU host and xnuhost on
 the S24 Ultra. Start unlocked on Home with the intended icons visible.

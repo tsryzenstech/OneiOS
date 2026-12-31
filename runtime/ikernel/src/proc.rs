@@ -2526,6 +2526,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
     wait_pid_hold();
+    crate::loader::resident::keep_shell_code(path_cstr.to_bytes());
     // Suspension and backboard startup must not consume the launch budget.
     crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
     gpu::start_launch(path_cstr.to_bytes());
