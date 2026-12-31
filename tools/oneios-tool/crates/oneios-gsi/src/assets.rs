@@ -34,7 +34,7 @@ impl GsiEngine {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SeclabelMode {
-    /// Detect `su` domain in target rootfs SELinux policy; fall back to `u:r:init:s0` on stock AOSP/TrebleDroid.
+    /// Use `su` where the target policy makes it permissive (userdebug/eng); `u:r:init:s0` everywhere else.
     #[default]
     Auto,
     /// Force `seclabel u:r:su:s0` (LineageOS / rooted AOSP builds with `su` domain).
@@ -45,25 +45,20 @@ pub enum SeclabelMode {
     None,
 }
 
-/// Detect whether the target Android `/system` tree defines the `su` SELinux domain.
+/// Whether the `/system` tree's policy has a `su` domain a service can really run in.
+///
+/// A `user` build also declares the type (`(type su)`, seen on One UI 9 / Android 17) but grants it nothing: init
+/// cannot start a service there and the service could do nothing. Only `userdebug`/`eng` policies and the profiles
+/// that add their own rules make it permissive, which is what is checked.
 pub fn rootfs_has_su_sepolicy(sys_dir: &Path) -> bool {
-    let candidates = [
-        sys_dir.join("etc/selinux/plat_sepolicy.cil"),
-        sys_dir.join("etc/selinux/plat_file_contexts"),
-        sys_dir.join("system_ext/etc/selinux/system_ext_sepolicy.cil"),
-        sys_dir.join("product/etc/selinux/product_sepolicy.cil"),
-    ];
-    for path in candidates {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if text.contains("(type su)")
-                || text.contains("(typeattribute su)")
-                || text.contains("u:object_r:su_exec:s0")
-            {
-                return true;
-            }
-        }
-    }
-    false
+    [
+        "etc/selinux/plat_sepolicy.cil",
+        "system_ext/etc/selinux/system_ext_sepolicy.cil",
+        "product/etc/selinux/product_sepolicy.cil",
+    ]
+    .iter()
+    .filter_map(|rel| fs::read_to_string(sys_dir.join(rel)).ok())
+    .any(|text| text.lines().any(|line| line.trim() == "(typepermissive su)"))
 }
 
 /// Resolve the concrete `seclabel` value (or `None` to omit the line).

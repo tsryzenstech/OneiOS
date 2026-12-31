@@ -328,6 +328,9 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
   binds USB configfs ADB dynamically across non-`g1`/`b.1` gadgets, strips crash-looping `lmkd.rc` and Gunyah's
   `com.android.virt` APEX, and launches `xnuhost --mode ikernel` directly without hosted `image/manifest.json` or
   legacy `a64-table`.
+- **SELinux label of the init service (`--seclabel auto`)**: `u:r:su:s0` only where the base's policy makes `su`
+  permissive (`(typepermissive su)`, userdebug and eng builds), else `u:r:init:s0`. A `user` build declares the type
+  too but gives it no permission, so init could not have started the service there.
 - **Non-Adreno GPU & Stripped-GSI Support (`runtime/xnuhost/src/ikernel_host/`, `runtime/ikernel-gpuhost/src/ndk.rs`)**:
   gates Mesa Turnip (`libvulkan_freedreno.so`) + `TU_DEBUG=nocb` on `/dev/kgsl-3d0` (while permitting PanVK
   `libvulkan_panfrost.so` without `/dev/kgsl-3d0`) so Mali, Exynos Xclipse, MediaTek, and PowerVR Treble devices

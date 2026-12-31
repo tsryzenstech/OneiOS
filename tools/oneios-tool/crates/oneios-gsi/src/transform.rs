@@ -434,9 +434,10 @@ on boot
         .unwrap();
         fs::write(sys.join("build.prop"), "ro.build.type=userdebug\nro.debuggable=0\n").unwrap();
         if with_su_policy {
-            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type su)\n").unwrap();
+            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type su)\n(typepermissive su)\n").unwrap();
         } else {
-            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type init)\n").unwrap();
+            fs::write(sys.join("etc/selinux/plat_sepolicy.cil"), "(type init)\n(type su)\n(roletype object_r su)\n")
+                .unwrap();
         }
     }
 
