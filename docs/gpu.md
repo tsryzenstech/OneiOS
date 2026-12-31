@@ -3695,6 +3695,12 @@ With it on, the log has one `resident frames:` line from each of the three proce
 `framebuffer: swaps parsed` line counts the render server's major faults since the last line, and the GPU host's
 `delivery` line the pages it read back; `oneios-tool phone ikernel bench` sums the former.
 
+The same counters show threads that were ready and had no core: SpringBoard's main thread ran 126 s and waited 13 s,
+`m2v-complete` ran 27 s and waited 15 s. The hint session of iOS's threads (ADPF) was told only the time they ran, so
+a main thread that was late for want of a core looked early and the power HAL had no reason to speed up. With
+`ikernel-hint-run-delay=1` the report has both. A 30 or 60 fps video does not raise it: its threads sleep between
+frames. The default stays 0 until an A/B boot, which has to compare the `thermal:` lines too.
+
 What this does not explain: the completion thread (`m2v-complete`) was blocked in the kernel for 11.6 s in all, 110 ms
 at the longest, with only 29 ms of that for flash. The waits for a free core were at most 17 ms. What held it is open.
 This was read from the counters after the fact; the switch is host-tested, not booted.

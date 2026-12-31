@@ -16,16 +16,32 @@ pub(super) struct Work {
     preferred_until: i64,
     fd: Option<File>,
     previous: Option<(i64, i64, u64)>,
+    /// Count the time a thread waited for a core as well (`IKERNEL_HINT_RUN_DELAY=1`).
+    run_delay: bool,
 }
-fn runtime(tid: i32, file: &mut Option<File>) -> Option<u64> {
+/// A `schedstat`: the time on a core, and with `run_delay` the time spent ready for one.
+fn busy_ns(schedstat: &str, run_delay: bool) -> Option<u64> {
+    let mut fields = schedstat.split_ascii_whitespace().map(str::parse::<u64>);
+    let ran = fields.next()?.ok()?;
+    if run_delay {
+        ran.checked_add(fields.next()?.ok()?)
+    } else {
+        Some(ran)
+    }
+}
+fn busy(tid: i32, file: &mut Option<File>, run_delay: bool) -> Option<u64> {
     if file.is_none() {
         *file = File::open(format!("/proc/{tid}/schedstat")).ok();
     }
     let mut buf = [0; 96];
     let n = file.as_ref()?.read_at(&mut buf, 0).ok()?;
-    std::str::from_utf8(&buf[..n]).ok()?.split_ascii_whitespace().next()?.parse().ok()
+    busy_ns(std::str::from_utf8(&buf[..n]).ok()?, run_delay)
 }
 impl Work {
+    pub(super) fn new() -> Self {
+        let run_delay = std::env::var_os("IKERNEL_HINT_RUN_DELAY").as_deref() == Some("1".as_ref());
+        Self { run_delay, ..Self::default() }
+    }
     pub(super) fn members(&mut self, ids: Vec<i32>) {
         let resume = self
             .apps
@@ -80,7 +96,8 @@ impl Work {
         }
     }
     pub(super) fn sample(&mut self, now: i64, period: i64) -> i64 {
-        self.measure(now, period, runtime)
+        let run_delay = self.run_delay;
+        self.measure(now, period, |tid, file| busy(tid, file, run_delay))
     }
     fn measure(&mut self, now: i64, period: i64, mut read: impl FnMut(i32, &mut Option<File>) -> Option<u64>) -> i64 {
         if self.apps.is_empty() {
@@ -126,8 +143,30 @@ impl Work {
         if p != period || !(1..=50_000_000).contains(&period) || !(1..=50_000_000).contains(&gap) || gap >= 4 * period {
             return 0;
         }
-        ns.checked_sub(old).filter(|&d| d <= gap as u64).unwrap_or(0) as i64
+        // The clock is read before the counters, so a thread that never slept can show a little more than the gap.
+        let slack = if self.run_delay { 1_000_000 } else { 0 };
+        ns.checked_sub(old).filter(|&d| d <= (gap + slack) as u64).map_or(0, |d| gap.min(d as i64))
     }
+}
+#[test]
+fn waiting_for_a_core_counts_only_when_asked() {
+    let line = "125948427618 13293366906 192377\n";
+    assert_eq!(busy_ns(line, false), Some(125_948_427_618));
+    assert_eq!(busy_ns(line, true), Some(139_241_794_524));
+    assert_eq!((busy_ns("7", false), busy_ns("7", true), busy_ns("", false)), (Some(7), None, None));
+    // A main thread that ran or waited for all of a late frame reports the whole of it.
+    for (run_delay, expected) in [(true, 25_000_000), (false, 0)] {
+        let mut w = Work { run_delay, ..Work::default() };
+        w.members(vec![12]);
+        let mut measure = |t, n| w.measure(t, 8_333_333, |_, _| Some(n));
+        assert_eq!((measure(0, 0), measure(SCAN, 400_000_000)), (0, 0));
+        assert_eq!(measure(SCAN + 25_000_000, 425_200_000), expected);
+    }
+    // This thread has waited and run: the sum grows no faster than the clock.
+    let mut file = None;
+    let me = unsafe { libc::getpid() };
+    let (ran, all) = (busy(me, &mut file, false), busy(me, &mut file, true));
+    assert!(ran.zip(all).is_none_or(|(ran, all)| ran <= all));
 }
 #[test]
 fn launch_sampling_prioritizes_the_new_app_until_exit() {

@@ -3785,6 +3785,11 @@ that a memory shortage does not make them read it from flash again. It reads not
 advance and ends with the processes. See the
 [measurements](gpu.md#missed-frames-on-the-s24-ultra-31-december-2026).
 
+`ikernel-hint-run-delay=1` (default 0) lets the frame hint of iOS's threads count the time
+the drawing main thread waited for a free core, beside the time it ran
+(`IKERNEL_HINT_RUN_DELAY=1` in the GPU host). It has no effect with
+`ikernel-features=-frame-hint`.
+
 On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
 unless inherited, so the window's copy is queued behind the frame's
 submitted writers. `ikernel-features=-queued-present` sets it to `0`:

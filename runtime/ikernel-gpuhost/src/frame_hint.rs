@@ -543,7 +543,7 @@ impl Sessions {
             threads_at: -1,
             reporter: 0,
             ticks: HashMap::new(),
-            work: Default::default(),
+            work: guest::Work::new(),
             has_ticks: false,
             target_ns: 0,
             guests: Vec::new(),

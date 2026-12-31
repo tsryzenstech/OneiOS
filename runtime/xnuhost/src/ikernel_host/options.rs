@@ -309,6 +309,9 @@ pub struct Settings {
     /// ikernel-resident-frames=0|1 (0): pin the frame code `backboardd` and the GPU host have used
     /// (`IKERNEL_RESIDENT_FRAMES=1` in both)
     pub resident_frames: bool,
+    /// ikernel-hint-run-delay=0|1 (0): iOS's frame hint counts the time its main thread waited for a core
+    /// (`IKERNEL_HINT_RUN_DELAY=1` in `ikernel-gpuhost`)
+    pub hint_run_delay: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
     pub hdr: bool,
     /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
@@ -352,6 +355,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
     "ikernel-resident-frames",
+    "ikernel-hint-run-delay",
     "ikernel-hdr",
     "ikernel-jailbreak",
     "ikernel-tweaks",
@@ -390,6 +394,7 @@ impl Default for Settings {
             gpu_deadline_submit: true,
             scanout_ubwc: true,
             resident_frames: false,
+            hint_run_delay: false,
             hdr: false,
             jailbreak: false,
             tweaks: false,
@@ -512,6 +517,7 @@ impl Settings {
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-resident-frames" => self.resident_frames = parse_bool(value)?,
+            "ikernel-hint-run-delay" => self.hint_run_delay = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
             "ikernel-carplay" => self.carplay = parse_bool(value)?,
@@ -581,6 +587,7 @@ impl Settings {
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-resident-frames" => self.resident_frames = lower.resident_frames,
+                "ikernel-hint-run-delay" => self.hint_run_delay = lower.hint_run_delay,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
                 "ikernel-carplay" => self.carplay = lower.carplay,
@@ -1344,7 +1351,7 @@ mod tests {
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
-        assert!(!s.resident_frames);
+        assert!(!s.resident_frames && !s.hint_run_delay);
         assert!(!s.hdr);
         assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
@@ -1377,6 +1384,7 @@ mod tests {
         lower.set("ikernel-hdr", "1").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
         lower.set("ikernel-resident-frames", "1").unwrap();
+        lower.set("ikernel-hint-run-delay", "1").unwrap();
 
         s.merge_under(&lower);
         assert!(!s.vsync, "higher layer vsync=0 wins");
@@ -1387,7 +1395,7 @@ mod tests {
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
-        assert!(s.resident_frames, "the lower layer sets what the higher one does not");
+        assert!(s.resident_frames && s.hint_run_delay, "the lower layer sets what the higher one does not");
 
         let mut adapt_hi = Settings::default();
         let mut adapt_lo = Settings::default();
