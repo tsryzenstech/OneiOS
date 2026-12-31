@@ -862,15 +862,17 @@ const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
 const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
 const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
 const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
+const kHeadsetDylibPath: &CStr = c"/usr/local/lib/liboneios-headset.dylib";
 const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
-// SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
-const kServiceDylibSlots: usize = 4;
+// SpringBoard can load Ultra Island, the startup guard, the passcode and Face ID shims and the headset shim together.
+const kServiceDylibSlots: usize = 5;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
 static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
+static HAVE_HEADSET: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -1348,6 +1350,17 @@ fn wants_passcode_dylib(path: &[u8], installed: bool) -> Option<&'static [u8]> {
     .then_some(kPasscodeDylibPath.to_bytes())
 }
 
+/// The headset library works in three system processes and nowhere else (userland/headset/README.md).
+fn wants_headset_dylib(path: &[u8], installed: bool) -> bool {
+    installed
+        && matches!(
+            strip_cryptex_prefix(path),
+            crate::home_cores::kSpringBoard
+                | b"/Applications/Preferences.app/Preferences"
+                | b"/usr/libexec/audioaccessoryd"
+        )
+}
+
 fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
     program == crate::home_cores::kSpringBoard
         && build == c"24C69"
@@ -1390,6 +1403,10 @@ fn image_dylibs(
                 n += 1;
             }
         }
+    }
+    if n < out.len() && wants_headset_dylib(path, HAVE_HEADSET.load(Ordering::Relaxed)) {
+        out[n] = kHeadsetDylibPath.to_bytes();
+        n += 1;
     }
     n
 }
@@ -1650,6 +1667,14 @@ pub fn init_first(pid: i32) {
         HAVE_PASSCODE.load(Ordering::Relaxed)
             && guest_regular_file_exists(kFaceIdDylibPath)
             && guest_regular_file_exists(c"/usr/libexec/oneios-faceunlockd"),
+        Ordering::Relaxed,
+    );
+    // It checks every class and method it uses, on the iOS 27.3 names.
+    HAVE_HEADSET.store(
+        pid == 1
+            && identity::phone()
+            && identity::get().os_version().to_bytes().starts_with(b"27.")
+            && guest_regular_file_exists(kHeadsetDylibPath),
         Ordering::Relaxed,
     );
     crate::bsd_fs::revision::init();
@@ -6343,6 +6368,26 @@ pub(crate) mod tests {
                 [b"/usr/lib/libfixture.dylib".as_slice(), kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]
             );
             free_strings(envp);
+        }
+
+        // The headset library joins the others in its three processes, and all five fit in SpringBoard.
+        assert!(!HAVE_HEADSET.load(Ordering::Relaxed));
+        HAVE_HEADSET.store(true, Ordering::Relaxed);
+        HAVE_FACE_ID.store(true, Ordering::Relaxed);
+        std::fs::write(base.join(kUltraIslandDylibPath.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        // SAFETY: init_first installed the table in this isolated test process.
+        unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 5);
+        assert_eq!(
+            slots,
+            [kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath, kFaceIdDylibPath, kHeadsetDylibPath]
+                .map(CStr::to_bytes)
+        );
+        let count = image_dylibs(c"/usr/libexec/audioaccessoryd", &[], &[], &mut slots);
+        assert_eq!(&slots[..count], &[kAppleIdDylibPath, kHeadsetDylibPath].map(CStr::to_bytes));
+        for other in [c"/usr/sbin/bluetoothd", c"/usr/sbin/audiomxd", c"/private/var/containers/Bundle/SpringBoard"] {
+            let count = image_dylibs(other, &[], &[], &mut slots);
+            assert!(!slots[..count].contains(&kHeadsetDylibPath.to_bytes()));
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
