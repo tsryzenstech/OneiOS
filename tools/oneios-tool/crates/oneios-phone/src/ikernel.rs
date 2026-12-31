@@ -2589,7 +2589,7 @@ fn bench_swaps(log: &str) -> Option<String> {
         let (_, fields) = line.split_once(" publications, ")?;
         let (count, fields) = fields.split_once(" coalesced, queue ")?;
         let (wait, fields) = fields.split_once(" max-us, present ")?;
-        let (elapsed, _) = fields.split_once(" max-us, SwapEnd ")?;
+        let (elapsed, _) = fields.split_once(" max-us, ")?;
         Some((
             total.checked_add(count.parse().ok()?)?,
             queue.max(wait.parse().ok()?),
@@ -4920,6 +4920,9 @@ esac
         assert!(super::bench_swaps(&timed)
             .unwrap()
             .ends_with("swap worker: 6 coalesced, peak queue 1.200 ms, peak present 9.700 ms"));
+        // The line of today, with the producer's waits between the two.
+        let paced = timed.replace("max-us, SwapEnd", "max-us, SwapBegin 2 paced 0 timed out, SwapEnd");
+        assert_eq!(super::bench_swaps(&paced), super::bench_swaps(&timed));
         assert_eq!(super::bench_swaps(&timed.replacen("9700", "bad", 2)), super::bench_swaps(&log));
         assert_eq!(super::bench_swaps(&log.replace("45802", "unknown")), None);
         assert_eq!(super::bench_swaps(&"framebuffer: swaps parsed 42\n".repeat(4)), None);
