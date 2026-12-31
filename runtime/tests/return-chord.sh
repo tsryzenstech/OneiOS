@@ -161,6 +161,7 @@ run stale-native no "$S/runtime/bin/xnuhost"
 run split yes "$S/runtime/bin/xnuhost"
 
 # --feed ends a leftover OneOS watchdog feeder only when its script file is gone.
+# (Never tr on the cmdline itself: toybox's does not end on a failed read, and --feed would kick no more.)
 stray() { # <name> <script exists: yes|no> <ended: yes|no>
     script="$T/$1/oneos_wdog_feeder.sh"
     mkdir -p "$T/$1"
@@ -168,13 +169,15 @@ stray() { # <name> <script exists: yes|no> <ended: yes|no>
     sleep 30 & stray_pid=$!
     mkdir -p "$T/proc/$stray_pid"
     printf 'busybox\0sh\0%s\0' "$script" > "$T/proc/$stray_pid/cmdline"
-    printf '#!/bin/sh\necho %s\n' "$stray_pid" > "$T/bin/pgrep"
-    chmod 700 "$T/bin/pgrep"
+    printf '#!/bin/sh\necho 999999999 %s\n' "$stray_pid" > "$T/bin/pgrep"
+    printf '#!/bin/sh\n[ -p /dev/stdin ] || : > "%s/tr-on-a-file"\nPATH=/usr/bin:/bin exec tr "$@"\n' "$T" > "$T/bin/tr"
+    chmod 700 "$T/bin/pgrep" "$T/bin/tr"
     out=$(PATH="$T/bin:$PATH" sh "$SW" --stray-feeders)
     case "$out" in *"(pid $stray_pid)"*) ended=yes ;; *) ended=no ;; esac
     kill "$stray_pid" 2>/dev/null && alive=yes || alive=no
     wait "$stray_pid" 2>/dev/null || true
-    rm -f "$T/bin/pgrep"
+    rm -f "$T/bin/pgrep" "$T/bin/tr"
+    [ ! -e "$T/tr-on-a-file" ] || { echo "return-chord: stray feeder $1: tr reads a cmdline itself"; exit 1; }
     [ "$ended" = "$3" ] || { echo "return-chord: stray feeder $1: ended=$ended, want $3"; exit 1; }
     [ "$3" = yes ] || [ "$alive" = yes ] || { echo "return-chord: stray feeder $1: was ended"; exit 1; }
     echo "return-chord: OK: stray feeder $1"

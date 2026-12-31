@@ -156,7 +156,9 @@ pause() { # <seconds>
 # 2026-12-31: 9 % of a core for hours). Ends the ones whose script file is gone; a feeder with its script is a guest's.
 end_stray_feeders() {
     for sf in $(pgrep -f oneos_wdog_feeder.sh 2>/dev/null); do
-        sfs=$(tr "\0" "\n" 2>/dev/null < "$P/$sf/cmdline" | grep "^/.*/oneos_wdog_feeder\.sh$")
+        # (cat, then tr: toybox's tr never ends on a failed read, and one of the feeder's own short-lived children is
+        # in this list too. end_display.)
+        sfs=$(cat "$P/$sf/cmdline" 2>/dev/null | tr '\0' '\n' | grep "^/.*/oneos_wdog_feeder\.sh$")
         [ -n "$sfs" ] && [ ! -e "$sfs" ] && kill "$sf" 2>/dev/null &&
             echo "$(date +%T) ended a leftover OneOS watchdog feeder (pid $sf): its script is gone"
     done
@@ -2838,10 +2840,10 @@ case "$MODE" in
                 wd_kick "$d" kicked
             done
             [ "$now" = "$was" ] || { echo "$(date +%T)$now" >> "$L"; was=$now; }
-            # Only once every kick of ours went through.
+            # Only once every kick of ours went through; beside the loop, because a kick must never wait for it.
             case "$stray$now" in
                 1*refused*) ;;
-                1*written*) stray=0; end_stray_feeders >> "$L" ;;
+                1*written*) stray=0; end_stray_feeders >> "$L" 2>/dev/null & ;;
             esac
             pause 2
         done

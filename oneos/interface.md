@@ -347,7 +347,8 @@ whole session, screen off included (docs/s24-ultra-performance-validation.md, "H
 still reads xnuhost's namespace name every tenth second, and at once when the short comparison fails.
 
 `--feed` also ends a leftover OneOS watchdog feeder (`oneos_wdog_feeder.sh`), once its own writes to the watchdog went
-through: only one whose script file is gone, so whose Android guest is gone too. `control/watchdog_feeder.log` says so.
+through: only one whose script file is gone, so whose Android guest is gone too. The search runs beside the loop, so a kick
+never waits for it. `control/watchdog_feeder.log` says so.
 
 **The stop loop, both modes** (stage 2a, takeover-stages 2026-11-23). `oneios_switch.sh --stop-loop XNUHOST` keeps
 zygote, zygote_secondary, `bootanim` and every name of `control/base/stopped` stopped. It runs `XNUHOST --prop-wait 60
@@ -586,11 +587,11 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
    different. The watcher reads single-line kernel attributes with shell builtins and shares each full sample
    with that tick's repair checks. Unplugging immediately suspends writes. It takes two consecutive online
-   While a host has the gadget configured on One UI's controller and the last repair check found nothing, only the
-   30 s sample reads the properties, so a lost property is seen within 30 s there and within 3 s otherwise.
    samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. On a
    debounced reconnect, the watcher cycles the gadget and stops `adbd` so init creates fresh FunctionFS endpoints.
    It also detects a configured UDC losing its host while VBUS remains online. The existing repair opt-out applies.
+   While a host has the gadget configured on One UI's controller and the last repair check found nothing, only the
+   30 s sample reads the properties, so a lost property is seen within 30 s there and within 3 s otherwise.
    A configured UDC or USB `present` also counts as a connection when the charging supply reports offline.
    Online,
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
