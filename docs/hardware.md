@@ -6847,6 +6847,47 @@ then compare `frame:`, `touch:` and `thermal:` lines. The S23 boot or GPU issue 
   motion + barometer (`CMAltimeter`), `backboardd` proximity near/far dimming, `CoreBrightness` SPU ALS lines, auto-
   brightness following a hand over the front sensor, and autorotation.
 
+## 7j. Fingerprint sensor (2026-12-31; host side only, not run on a phone)
+
+The S24 Ultra's ultrasonic sensor (`QFS4008`, Qualcomm, under the display) is reached through the vendor's AIDL HAL
+`android.hardware.biometrics.fingerprint.IFingerprint/default`, version 3. The HAL (`vendor.fingerprint-default`) alone
+holds `/dev/qbt2000_fd`, `/dev/qbt2000_ipc` and the link to the trusted application. Seen on the SM-S928B during a native
+session: the HAL keeps running and stays registered, and so does the gatekeeper HAL, while system_server, the only
+client Android has for it, is gone.
+
+`runtime/bridges/hal/fingerprint.rs` is the client, `fingerctl` its tool (root):
+
+| Command | Does |
+|---|---|
+| `fingerctl [status]` | the sensor's properties. No session, so it can run beside One UI |
+| `fingerctl enroll [S]` | enrolls a finger within S seconds (90) |
+| `fingerctl match [S]` | waits S seconds (20) for an enrolled finger; exit status 0 only for a match |
+| `fingerctl list`, `fingerctl remove` | how many of our fingers the sensor has; removes them |
+
+How One UI's fingerprints stay out of it:
+
+- Our fingers belong to a user of their own (20727) that no Android has. The HAL keeps templates per user.
+- Before every enrollment, match and removal the session must list only fingers from our own record. One foreign
+  finger, and the sensor is left alone. Only numbers are listed: templates never leave the trusted application.
+- Everything but `status` refuses while system_server runs.
+- An enrollment needs a token from the gatekeeper HAL. It is made for a random password of user 20727. The
+  gatekeeper's delete calls would take One UI's screen lock record with them, so the client does not have them.
+- An error, a lockout, an unknown finger or a dead HAL is never a match. Closing the session, or the death of the
+  process, frees the sensor for One UI.
+
+The record and the password are in `/data/local/tmp/oneios/config/fingerprint`, readable by root only.
+
+Tested on the host: the parcels, the callback object, and the rules above against a scripted sensor (`cargo test -p
+onehal`). `tests/finger_binder.rs` runs `fingerctl` against a fake HAL on a real binder and needs the binderfs kernel of
+`runtime/host-tests.sh`; it was skipped so far.
+
+What only the phone can answer [U]: whether Samsung's HAL makes a session for a user without `/data/vendor_de/20727`,
+whether it checks the caller, whether it finds the finger without the screen's touches (`fingerctl` sends none), and
+whether the touch controller needs `fod_enable` once system_server is gone.
+
+**Not built: Touch ID in iOS.** Nothing in iOS uses the sensor yet: no link from xnuhost to the guest, no Settings pane
+and no circle on the lock screen. That is the next step once `enroll` and `match` work on the phone.
+
 ## 8. Sources
 
 | What | Repository and commit |

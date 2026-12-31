@@ -11,7 +11,7 @@ use std::process::Command;
 const TARGET: &str = "aarch64-linux-android";
 const NDK_REVISION: &str = "28.2.13676358";
 const STATIC: &[&str] =
-    &["xnuhost", "gpuctl", "bridgectl", "wifictl", "brightctl", "batteryctl", "thermalctl", "sensorctl"];
+    &["xnuhost", "gpuctl", "bridgectl", "wifictl", "brightctl", "batteryctl", "thermalctl", "sensorctl", "fingerctl"];
 const DYNAMIC: &[&str] = &["oneios-audio", "oneios-camera", "camctl", "oneios-encoder", "encctl", "oneios-drm-blit"];
 const USAGE: &str =
     "usage: oneios-tool build runtime [--with-gunyah] [--with-ikernel] STAGE | display OUT | gunyah [OUT] | --test";

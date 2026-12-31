@@ -471,7 +471,7 @@ runtime/tests/host.sh             # what CI runs for the runtime: cargo test, fm
 
 `runtime/build.sh STAGE` runs `cargo build --release --locked --target aarch64-linux-android` twice: the static programs
 (`crt-static`; target dir `runtime/target/android-static`: `xnuhost` and `gpuctl` of the `xnuhost` crate; `bridgectl`,
-`wifictl`, `brightctl`, `batteryctl`, `thermalctl`, `sensorctl` of `onebridges`) and the dynamic ones that call Android's libraries
+`wifictl`, `brightctl`, `batteryctl`, `thermalctl`, `sensorctl`, `fingerctl` of `onebridges`) and the dynamic ones that call Android's libraries
 (`runtime/target/android`: `oneios-audio` of `onebridges`, `oneios-camera` and `camctl` of `onecamera`,
 `oneios-encoder` and `encctl` of `oneencoder`), then `oneios-tool build runtime display` (`oneios-display`,
 `displayctl`, `liboneios-display.so`, `oneios-display.dex`) and copies `runtime/bridges/net/oneios-net.sh`; every

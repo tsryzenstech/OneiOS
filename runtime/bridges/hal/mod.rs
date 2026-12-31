@@ -21,12 +21,13 @@ pub mod aidl;
 pub mod binder;
 pub mod binderfs;
 pub mod fake;
+pub mod fingerprint;
 pub mod hidl;
 pub mod power;
 #[doc(hidden)]
 pub mod test_c;
 
-pub use aidl::{CallError, Parcel, Reader};
+pub use aidl::{CallError, Object, Parcel, Reader};
 
 pub const SERVICE_MANAGER: &str = "android.os.IServiceManager";
 pub const SM_GET_SERVICE: u32 = 1; // IServiceManager.getService(String): IBinder
@@ -100,7 +101,18 @@ impl Hal {
         descriptor: &str,
         death: Option<Box<aidl::DeathFn>>,
     ) -> Result<Hal, String> {
-        let conn = aidl::Connection::open(device, None, death).map_err(|e| {
+        Hal::open_serving(device, instance, descriptor, None, death)
+    }
+
+    /// As [`Hal::open_with`], with what answers the calls into the objects we hand the HAL.
+    fn open_serving(
+        device: Option<&str>,
+        instance: &str,
+        descriptor: &str,
+        incoming: Option<Box<aidl::IncomingFn>>,
+        death: Option<Box<aidl::DeathFn>>,
+    ) -> Result<Hal, String> {
+        let conn = aidl::Connection::open(device, incoming, death).map_err(|e| {
             let path = device.map_or_else(aidl::default_device, str::to_owned);
             format!("{instance}: no binder device ({path}: {})", binder::strerror(e.errno()))
         })?;
