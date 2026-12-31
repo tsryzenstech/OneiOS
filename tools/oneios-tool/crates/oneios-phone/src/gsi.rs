@@ -136,8 +136,8 @@ pub enum Command {
     },
     /// Wait once for a named root ADB device and stop only its verified OneiOS GSI service
     Recover {
-        /// Expected running slot, checked before requesting a stop
-        #[arg(long, value_parser = ["a", "b"], default_value = "b")]
+        /// Expected running slot, checked before requesting a stop ("none": a phone without slots)
+        #[arg(long, value_parser = ["a", "b", "none"], default_value = "b")]
         slot: String,
         /// Save the previous boot's pstore console to a new private host file if present
         #[arg(long, value_name = "FILE")]

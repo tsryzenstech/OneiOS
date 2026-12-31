@@ -51,6 +51,7 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   and requests a service stop on the expected slot only. It requires an active OneiOS GSI service
   definition and checks its init rc entry if the standalone property is still missing at early boot.
   A connected device is handled immediately. Confirm the stop using `gsi service status`.
+  Use `--slot none` on a phone without slots.
   The optional previous console capture writes up to 4 MiB to a new private host file.
 - After a `GSI held after TZ-xpu-uio reset` message, `oneios-tool phone pull-log OUT --native --stopped`
   uses the previous native launch window from Treble init. It refuses missing or inconsistent

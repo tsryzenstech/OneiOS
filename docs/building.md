@@ -1788,6 +1788,7 @@ reset can still trigger the bootloader's normal fallback to the other slot.
 
 For a reboot loop use `$T phone -s SERIAL gsi recover --slot b --pstore out/console.log`.
 The command waits once for the named root ADB device, or acts immediately if online.
+Use `--slot none` on a phone without slots.
 It checks the running slot and the `oneios_treble` service before requesting a stop.
 If the standalone property is still absent during early init, recovery also requires
 the exact service entry in `/system/etc/init/oneios-treble.rc`. It reports uptime,
