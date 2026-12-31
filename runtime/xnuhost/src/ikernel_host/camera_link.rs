@@ -646,6 +646,29 @@ fn nominal_zoom_tenths(role: u32) -> i32 {
     }
 }
 
+/// A lens change that waits for the photo already on its way on the current lens.
+struct ParkedLens {
+    role: u32,
+    /// The zoom asked for on that lens. The current one never sees it.
+    zoom: Option<f32>,
+    deadline: Instant,
+}
+
+impl ParkedLens {
+    /// Takes the change once no photo is pending. Past the deadline the photo is given up, or the change would wait
+    /// for ever behind a still that the HAL never returned.
+    fn resume(parked: &mut Option<Self>, stills: &mut VecDeque<u32>, now: Instant) -> Option<Self> {
+        if !stills.is_empty() {
+            if now < parked.as_ref()?.deadline {
+                return None;
+            }
+            logi!("ikernel: camera: no photo from the current lens in time; changing lens without it");
+            stills.clear();
+        }
+        parked.take()
+    }
+}
+
 /// `ikernel-camera-zoom=fused` leaves the separate rear sensors out, so every rear lens becomes a zoom ratio of the
 /// logical camera (`zoom_scale`). Android then changes the sensor under one running stream, with no camera closed.
 fn zoom_inventory(cameras: &[OcCamera], fused: bool) -> Vec<OcCamera> {
@@ -1582,6 +1605,9 @@ fn first_frame_choice(read_valid: bool, has_candidate: bool, deadline_expired: b
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
 /// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
+/// The longest a lens change waits for a photo already requested on the old lens (a flash still measures first).
+const LENS_CHANGE_AFTER_STILL: Duration = Duration::from_secs(4);
+
 const S26_STILL_WIDTH: u32 = 4000;
 const S26_STILL_HEIGHT: u32 = 3000;
 
@@ -1886,6 +1912,7 @@ fn stream_peer(
     let mut pending_still_tags: VecDeque<u32> = VecDeque::new();
     let mut start_deadline = Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
     let mut cmds = Vec::new();
+    let mut parked: Option<ParkedLens> = None;
 
     const MAX_PENDING_STILLS: usize = 16;
     let enqueue_still = |camera: &Camera,
@@ -1990,6 +2017,7 @@ fn stream_peer(
             }
             continue;
         }
+        let resumed = ParkedLens::resume(&mut parked, &mut pending_still_tags, now);
         let mut poll_timeout_ms = if !stream_started {
             start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
         } else if header_sent {
@@ -2008,6 +2036,12 @@ fn stream_peer(
             }
             let tx_rem = tx.remaining_ms(timeouts.write_stall_ms).max(1);
             poll_timeout_ms = if poll_timeout_ms < 0 { tx_rem } else { poll_timeout_ms.min(tx_rem) };
+        }
+        if resumed.is_some() {
+            poll_timeout_ms = 0;
+        } else if let Some(waiting) = &parked {
+            let left = waiting.deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
+            poll_timeout_ms = if poll_timeout_ms < 0 { left } else { poll_timeout_ms.min(left) };
         }
         let peer_events = libc::POLLIN | libc::POLLHUP | if tx.is_busy() { libc::POLLOUT } else { 0 };
         let mut fds = [
@@ -2030,7 +2064,7 @@ fn stream_peer(
             }
             break;
         }
-        if r == 0 {
+        if r == 0 && resumed.is_none() {
             if tx.timed_out(timeouts.write_stall_ms) {
                 loge!(
                     "ikernel: camera: role {} peer write stalled for {} ms; closing stream",
@@ -2056,11 +2090,18 @@ fn stream_peer(
         if fds[1].revents & libc::POLLIN != 0 {
             incoming.accept();
         }
-        if fds[0].revents != 0 {
+        if fds[0].revents != 0 || resumed.is_some() {
             let mut peer_closed = (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
             cmds.clear();
             if fds[0].revents & libc::POLLIN != 0 && !parser.read_batch(peer.as_raw_fd(), &mut cmds) {
                 break;
+            }
+            if let Some(lens) = resumed {
+                // A newer choice in this batch replaces the one that waited.
+                if !cmds.iter().any(|c| matches!(c, GuestCommand::SelectRole(_))) {
+                    let zoom = lens.zoom.map(|z| GuestCommand::Control(CameraControl::ZoomRatio(z)));
+                    cmds.splice(..0, std::iter::once(GuestCommand::SelectRole(lens.role)).chain(zoom));
+                }
             }
             coalesce_lens_bursts(&mut cmds, &cameras);
             for cmd in cmds.drain(..) {
@@ -2086,6 +2127,10 @@ fn stream_peer(
                         }
                     }
                     GuestCommand::Control(ctrl) => {
+                        if let (Some(waiting), CameraControl::ZoomRatio(z)) = (&mut parked, ctrl) {
+                            waiting.zoom = Some(z);
+                            continue;
+                        }
                         let ctrl = routed_control(ctrl, zoom_factor);
                         forward_control(&session.camera, &mut active_controls, ctrl, active_rotation);
                         if zoom_factor != 1.0 && ctrl == CameraControl::Reset {
@@ -2171,12 +2216,20 @@ fn stream_peer(
                         let _ = session.camera.set_torch(role, lvl);
                     }
                     GuestCommand::SelectRole(wanted_role) => {
+                        let waited = parked.take();
                         if wanted_role == requested_role {
                             continue;
                         }
                         if let Some((new_role, new_w, new_h, new_orient)) =
                             select_camera_for_role(wanted_role, &cameras)
                         {
+                            if new_role != role && !pending_still_tags.is_empty() {
+                                // Closing the lens now would lose the photo the shutter just asked for.
+                                let deadline =
+                                    waited.map_or_else(|| Instant::now() + LENS_CHANGE_AFTER_STILL, |w| w.deadline);
+                                parked = Some(ParkedLens { role: wanted_role, zoom: None, deadline });
+                                continue;
+                            }
                             requested_role = wanted_role;
                             let same_lens = new_role == role;
                             if new_role != role {
@@ -2879,6 +2932,42 @@ mod tests {
         assert!(controls.contains(&(OC_ROLE_WIDE, CameraControl::ZoomRatio(3.0))), "{controls:?}");
         assert!(controls.iter().all(|&(role, _)| role == OC_ROLE_WIDE), "no other camera opened: {controls:?}");
         assert_eq!(seen.iter().filter(|&&s| s == 0).count(), 1, "{seen:?}");
+    }
+
+    #[test]
+    fn a_parked_lens_change_gives_up_on_a_photo_that_never_comes() {
+        let t0 = Instant::now();
+        let park = |zoom| Some(ParkedLens { role: OC_ROLE_TELE3, zoom, deadline: t0 + LENS_CHANGE_AFTER_STILL });
+        let mut stills = VecDeque::from([7u32]);
+        let mut parked = park(Some(1.2));
+        assert!(ParkedLens::resume(&mut parked, &mut stills, t0).is_none());
+        assert!(parked.is_some() && stills.len() == 1);
+        let lens = ParkedLens::resume(&mut parked, &mut stills, t0 + LENS_CHANGE_AFTER_STILL).unwrap();
+        assert_eq!((lens.role, lens.zoom), (OC_ROLE_TELE3, Some(1.2)));
+        assert!(stills.is_empty() && parked.is_none(), "it cannot park again behind the same photo");
+        // The photo arrived: no waiting for the deadline. With nothing parked a pending photo is left alone.
+        parked = park(None);
+        assert!(ParkedLens::resume(&mut parked, &mut stills, t0).is_some());
+        stills.push_back(8);
+        assert!(ParkedLens::resume(&mut parked, &mut stills, t0 + LENS_CHANGE_AFTER_STILL * 2).is_none());
+        assert_eq!(stills, [8]);
+    }
+
+    #[test]
+    fn a_lens_change_behind_a_shutter_waits_for_the_photo() {
+        let mut select = Vec::new();
+        push_ext(&mut select, OP_SELECT_ROLE, &[OC_ROLE_TELE3 as u8]);
+        push_ext(&mut select, OP_ZOOM, &1000u32.to_le_bytes());
+        let (seen, _) = shutter_then("park", false, &select, OC_ROLE_TELE3, 400);
+        assert_eq!(seen.last(), Some(&OC_ROLE_TELE3), "the lens change still happens");
+        assert_eq!(seen.iter().filter(|&&s| s == 0).count(), 1, "one shutter, one photo: {seen:?}");
+        // Changing back before the photo is done leaves the lens alone.
+        push_ext(&mut select, OP_SELECT_ROLE, &[OC_ROLE_WIDE as u8]);
+        push_ext(&mut select, OP_AF_TRIGGER, &[1]);
+        push_ext(&mut select, OP_SELECT_ROLE, &[OC_ROLE_ULTRAWIDE as u8]);
+        let (seen, _) = shutter_then("park-latest", false, &select, OC_ROLE_ULTRAWIDE, 400);
+        assert!(!seen.contains(&OC_ROLE_TELE3), "only the last choice opens: {seen:?}");
+        assert_eq!(seen.iter().filter(|&&s| s == 0).count(), 1);
     }
 
     #[test]

@@ -3708,6 +3708,9 @@ vImage, 2 means it used software and 0 signals a render failure. The
 host accepts one acknowledgement per RAW frame. Check the resulting
 photo in Photos separately.
 
+A lens change that arrives while a photo is on its way waits for that photo, for 4 s at most.
+Closing the camera at once lost the shot. Only the last lens asked for is opened.
+
 `ikernel-camera-zoom=fused` keeps the logical rear camera open for every rear lens and turns
 each lens request into its zoom ratio, so Android changes the sensor under a running stream.
 The helper reports the lens a frame's own ratio stands for in bits 12 to 14 of the feedback
