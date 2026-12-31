@@ -262,7 +262,8 @@ Camera app to the end of SpringBoard's log, 88 minutes later, also after the dot
 No host has the controller, so iKernel drops the node when it loads `registry.bin` (existing installs need only
 the runtime update) and `fwprep` leaves it out of a new registry. SpringBoard then follows its path for a phone
 without the policy: the steady and minimum on times are 0 and no timer starts. The dot is still turned on and off
-by the sensor activity list, with the same layer. Host-tested only; not booted yet.
+by the sensor activity list, with the same layer. The 3 s minimum is gone too: after a very short use the dot goes
+as soon as the activity leaves that list. Host-tested only; not booted yet.
 
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
