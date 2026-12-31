@@ -44,8 +44,9 @@ The shared rear output can be larger than the input without adding detail.
 
 ## Engineering follow-up
 
-- [ ] Move RAW development off the preview reader and bound the number of
-  in-flight photos. Prevent a later frame from overwriting an unread still.
+- [x] Move RAW development off the preview reader and bound the number of
+  in-flight photos (host-tested, not booted).
+- [ ] Prevent a later frame from overwriting an unread still.
 - [ ] Store zoom with the submitted capture, distinguish failed focus from a
   successful lock in guest feedback and handle worker creation failures
   without publishing a partial frame or terminating the helper.

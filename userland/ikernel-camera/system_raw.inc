@@ -47,3 +47,24 @@ static uint8_t oneios_system_render(NSData *dng, const uint8_t *metadata,
     }
   }
 }
+
+// A RAW photo into the graph's pixel buffer: Apple's decoder, else our own developer.
+static uint8_t oneios_develop(NSData *mosaic, bool dng, const uint8_t *metadata, unsigned width, unsigned height,
+                              CVPixelBufferRef pixel) {
+  uint8_t rendered = dng ? oneios_system_render(mosaic, metadata, pixel) : 0;
+  if (!rendered && CVPixelBufferGetPlaneCount(pixel) == 2 && CVPixelBufferLockBaseAddress(pixel, 0) == 0) {
+    rendered = oneios_raw_render(metadata, (const uint8_t *)mosaic.bytes + 4096, width, height, pixel);
+    CVPixelBufferUnlockBaseAddress(pixel, 0);
+  }
+  return rendered;
+}
+
+static void oneios_tag_color(CVPixelBufferRef pixel) {
+  if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_32BGRA)
+    CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                          kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixel, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixel, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+}

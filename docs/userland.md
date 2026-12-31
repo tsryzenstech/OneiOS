@@ -2055,6 +2055,11 @@ CPU strips with vImage or software conversion if Apple cannot render
 the DNG. These are distinct results in the host log. Devices without a
 compatible RAW configuration retain the Android YUV still path.
 
+RAW development runs on the still queue, apart from the thread that reads the preview, so the
+viewfinder and a recording continue during it. Up to two photos wait there, each with its
+24 MB mosaic. A further one is developed on the reader, which holds the stream back. A photo
+whose session ended is dropped. Not booted on a phone yet.
+
 The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,
 implement an Apple sensor driver or enable Apple Neural Engine processing.
