@@ -536,6 +536,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         mag_cal: true,
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
+        batch_to_rate: enabled("oneios-motion-batch"),
         ..onebridges::sensors::Options::default()
     })
 }
@@ -1769,8 +1770,12 @@ mod tests {
         let options = sensor_hub_options(&config).unwrap();
         assert!(options.light && options.motion && options.pressure);
         assert!(!options.proximity);
+        assert!(!options.batch_to_rate);
         assert_eq!(options.hz, 25);
         assert_eq!(options.light_index, Some(1));
+
+        config.boot_args = "oneios-motion-batch=1".into();
+        assert!(sensor_hub_options(&config).unwrap().batch_to_rate);
 
         config.sensors = crate::config::Sensors::Off;
         assert!(sensor_hub_options(&config).is_none());

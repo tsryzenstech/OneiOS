@@ -339,6 +339,17 @@ and, far higher, shuts the phone down, but caps no CPU), so the cap keeps only t
 reached and under the usual 60 C discharge limit of a Li-ion cell [a guess: Samsung's own battery limits were not read
 on the phone].
 
+**The session's loops start no process** (2026-12-31). `--watch`, `--keys`, `--feed`, `--usb-watch` and `--cpu-cap` run for
+the whole session. Each turn waits in the shell (`pause`: a `read -t` on a FIFO without a name; `sleep` when that
+answers anything but its time limit) and compares namespaces and device nodes with the shell's `-ef`. Before, every turn
+started a `sleep` and one to four of `readlink`, `stat`, `printf` and `getprop`: on the S24 Ultra 23 % of a core for the
+whole session, screen off included (docs/s24-ultra-performance-validation.md, "Host CPU of a session"). The watcher
+still reads xnuhost's namespace name every tenth second, and at once when the short comparison fails.
+
+`--feed` also ends a leftover OneOS watchdog feeder (`oneos_wdog_feeder.sh`), once its own writes to the watchdog went
+through: only one whose script file is gone, so whose Android guest is gone too. The search runs beside the loop, so a kick
+never waits for it. `control/watchdog_feeder.log` says so.
+
 **The stop loop, both modes** (stage 2a, takeover-stages 2026-11-23). `oneios_switch.sh --stop-loop XNUHOST` keeps
 zygote, zygote_secondary, `bootanim` and every name of `control/base/stopped` stopped. It runs `XNUHOST --prop-wait 60
 init.svc.NAME=running ...` ([docs/booter.md](../docs/booter.md) 2.9d), which sleeps on init's property area until one
@@ -579,6 +590,8 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. On a
    debounced reconnect, the watcher cycles the gadget and stops `adbd` so init creates fresh FunctionFS endpoints.
    It also detects a configured UDC losing its host while VBUS remains online. The existing repair opt-out applies.
+   While a host has the gadget configured on One UI's controller and the last repair check found nothing, only the
+   30 s sample reads the properties, so a lost property is seen within 30 s there and within 3 s otherwise.
    A configured UDC or USB `present` also counts as a connection when the charging supply reports offline.
    Online,
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects

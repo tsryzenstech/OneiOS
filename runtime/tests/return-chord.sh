@@ -27,6 +27,7 @@ if [ "$1" = "-lq" ]; then
     case "$SCENARIO" in
         key-healthy) printf '0001 KEY_VOLUMEUP DOWN\n'; exit 0 ;;
         key-removed) while :; do :; done ;;
+        key-paused) printf '0001 KEY_VOLUMEUP DOWN\n'; exec sleep 3 ;;
         *) exit 2 ;;
     esac
 fi
@@ -66,6 +67,11 @@ SH
 cat > "$T/bin/sleep" <<'SH'
 #!/bin/sh
 set -eu
+if [ "$SCENARIO" = key-paused ]; then
+    [ "$1" != 3 ] || { PATH=/usr/bin:/bin; exec sleep 3; }  # the stand-in getevent's life
+    echo "sleep $1" >> "$TEST_STAGE/slept"
+    exit 0
+fi
 if [ "$1" = 1 ] && [ "$SCENARIO" = key-removed ]; then
     n=$(($(cat "$TEST_STAGE/remove-count" 2>/dev/null || echo 0) + 1))
     echo "$n" > "$TEST_STAGE/remove-count"
@@ -106,8 +112,9 @@ run_key_reader() {
     : > "$T/dev/input/event2"
     echo test > "$S/control/keys/session"
     rm -f "$S/control/keys/up" "$S/session/return.request" "$S/getevent.pid" "$S/remove-count"
-    sh "$SW" --keys /dev/input/event2 test
+    ${2:-sh} "$SW" --keys /dev/input/event2 test
     case "$SCENARIO" in
+        key-paused) [ "$(cat "$S/control/keys/up")" = DOWN ] && [ ! -e "$S/slept" ] && [ -z "$(ls -A "$S/control" | grep pause)" ] ;;
         key-healthy) [ "$(cat "$S/control/keys/up")" = DOWN ] ;;
         key-removed)
             ge=$(cat "$S/getevent.pid")
@@ -118,6 +125,15 @@ run_key_reader() {
 }
 run_key_reader key-healthy
 run_key_reader key-removed
+# The session's loops wait in the shell (pause), with no sleep process. It takes a shell whose read -t says a time
+# limit apart from an end of file: Android's mksh, or a bash from 4.0 on.
+for PAUSE_SH in mksh bash; do
+    command -v "$PAUSE_SH" >/dev/null 2>&1 || continue
+    [ "$PAUSE_SH" = mksh ] || "$PAUSE_SH" -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' || { echo "return-chord: key-paused skipped (bash before 4.0)"; continue; }
+    ONEIOS_TEST_PAUSE=1; export ONEIOS_TEST_PAUSE
+    run_key_reader key-paused "$PAUSE_SH"
+    unset ONEIOS_TEST_PAUSE
+done
 
 run released no
 run one-sided no
@@ -143,3 +159,28 @@ chmod 700 "$S/runtime/bin/xnuhost"
 run native yes "$S/runtime/bin/xnuhost"
 run stale-native no "$S/runtime/bin/xnuhost"
 run split yes "$S/runtime/bin/xnuhost"
+
+# --feed ends a leftover OneOS watchdog feeder only when its script file is gone.
+# (Never tr on the cmdline itself: toybox's does not end on a failed read, and --feed would kick no more.)
+stray() { # <name> <script exists: yes|no> <ended: yes|no>
+    script="$T/$1/oneos_wdog_feeder.sh"
+    mkdir -p "$T/$1"
+    [ "$2" = no ] || : > "$script"
+    sleep 30 & stray_pid=$!
+    mkdir -p "$T/proc/$stray_pid"
+    printf 'busybox\0sh\0%s\0' "$script" > "$T/proc/$stray_pid/cmdline"
+    printf '#!/bin/sh\necho 999999999 %s\n' "$stray_pid" > "$T/bin/pgrep"
+    printf '#!/bin/sh\n[ -p /dev/stdin ] || : > "%s/tr-on-a-file"\nPATH=/usr/bin:/bin exec tr "$@"\n' "$T" > "$T/bin/tr"
+    chmod 700 "$T/bin/pgrep" "$T/bin/tr"
+    out=$(PATH="$T/bin:$PATH" sh "$SW" --stray-feeders)
+    case "$out" in *"(pid $stray_pid)"*) ended=yes ;; *) ended=no ;; esac
+    kill "$stray_pid" 2>/dev/null && alive=yes || alive=no
+    wait "$stray_pid" 2>/dev/null || true
+    rm -f "$T/bin/pgrep" "$T/bin/tr"
+    [ ! -e "$T/tr-on-a-file" ] || { echo "return-chord: stray feeder $1: tr reads a cmdline itself"; exit 1; }
+    [ "$ended" = "$3" ] || { echo "return-chord: stray feeder $1: ended=$ended, want $3"; exit 1; }
+    [ "$3" = yes ] || [ "$alive" = yes ] || { echo "return-chord: stray feeder $1: was ended"; exit 1; }
+    echo "return-chord: OK: stray feeder $1"
+}
+stray orphan no yes
+stray guest yes no

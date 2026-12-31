@@ -1929,7 +1929,14 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             }
         }
         B_chmod_extended => {
-            // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone. This call leaves the ACL alone.
+            // (path, uid, gid, mode, xsecurity): a mode of -1 and a null xsecurity are left alone.
+            let acl = match copy_in_xsecurity(a[4]) {
+                Ok(acl) => acl,
+                Err(e) => {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+            };
             let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
@@ -1939,6 +1946,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 Sys::fail(d::EROFS_)
             } else {
                 let r = if (a[3] as i32) != -1 { d::set_guest_mode(Some(cbuf(&hp)), -1, a[3] as u32, true) } else { 0 };
+                let r = match &acl {
+                    Some(acl) if r == 0 => set_acl(cbuf(&hp), -1, acl),
+                    _ => r,
+                };
                 if r != 0 {
                     Sys::fail(r)
                 } else {
@@ -1962,7 +1973,10 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
         }
         B_fchmod | B_fchmod_extended | B_fchown | B_fchflags | B_futimes | B_ftruncate
             if fd_write_denied(a[0] as c_int) => Sys::fail(d::EPERM_),
-        B_fchmod_extended => fchmod_extended(a[0] as c_int, a[1] as u32, a[2] as u32, a[3] as i32),
+        B_fchmod_extended => match copy_in_xsecurity(a[4]) {
+            Ok(acl) => fchmod_extended(a[0] as c_int, a[1] as u32, a[2] as u32, a[3] as i32, acl.as_deref()),
+            Err(e) => Sys::fail(e),
+        },
         B_fchmod => {
             let r = d::set_guest_mode(None, a[0] as c_int, a[1] as u32, true);
             if r != 0 {
@@ -3148,6 +3162,27 @@ mod tests {
         check(B_getattrlist, guest_value(*b"/private/var/plain/file\0"), &[]);
         check(B_getattrlist, copy, &empty);
         check(B_getattrlist, guest_value(*b"/private/var/copy/file\0"), &packed[8..]);
+        // acl_set_fd and acl_set_file: the ids are KAUTH_UID_NONE and KAUTH_GID_NONE, the mode is -1, 1 removes.
+        let none = u64::from(KAUTH_ID_NONE);
+        let keep = u64::from(u32::MAX);
+        let sec = guest_value(<[u8; d::kFilesecHeader + d::kAclEntrySize]>::try_from(&packed[8..]).unwrap());
+        let rw = std::fs::File::open(parent.join("dir/file")).unwrap();
+        let rw = std::os::fd::AsRawFd::as_raw_fd(&rw) as u64;
+        assert_eq!(d::set_owner(Some(&host), -1, 501, 501, true, false), 0);
+        unsafe { (*proc::cred()).euid = 501 };
+        for (op, target) in [(B_fchmod_extended, rw), (B_chmod_extended, file)] {
+            assert_eq!(call(op, &[target, none, none, keep, 1]), Sys::ok(0));
+            check(B_getattrlist, file, &[]);
+            assert_eq!(call(op, &[target, none, none, keep, sec]), Sys::ok(0));
+            check(B_getattrlist, file, &packed[8..]);
+            assert_eq!(call(op, &[target, none, none, keep, 0]), Sys::ok(0));
+            check(B_getattrlist, file, &packed[8..]);
+            unsafe { (*proc::cred()).euid = 12345 };
+            assert_eq!(call(op, &[target, none, none, keep, 1]), Sys::fail(d::EPERM_));
+            unsafe { (*proc::cred()).euid = 501 };
+        }
+        assert_eq!(call(B_fchmod_extended, &[rw, 502, none, keep, 0]), Sys::fail(d::EPERM_));
+        unsafe { (*proc::cred()).euid = prior.euid };
         // KAUTH_FILESEC_NOACL removes the attribute. Truncated stored entries are ignored.
         packed[4..8].copy_from_slice(&(d::kFilesecHeader as u32).to_ne_bytes());
         packed[44..48].copy_from_slice(&u32::MAX.to_ne_bytes());
@@ -4202,6 +4237,16 @@ fn copy_in_filesec(addr: u64) -> Result<Vec<u8>, c_int> {
     Ok(whole)
 }
 
+/// chmod_extended's and fchmod_extended's xsecurity: null leaves the ACL alone (None), 1 (`_FILESEC_REMOVE_ACL`)
+/// removes it, anything else is the new one.
+fn copy_in_xsecurity(addr: u64) -> Result<Option<Vec<u8>>, c_int> {
+    match addr {
+        0 => Ok(None),
+        1 => Ok(Some(Vec::new())),
+        _ => copy_in_filesec(addr).map(Some),
+    }
+}
+
 fn immutable_metadata_path(host: &CStr, fd: c_int) -> bool {
     let mut resolved = [0; path::kMax];
     let name = if fd >= 0 && fd_host_path(fd, &mut resolved) { cbuf(&resolved) } else { host };
@@ -4286,6 +4331,26 @@ fn store_acl(host: &CStr, held: c_int, data: &[u8]) -> c_int {
     }
 }
 
+/// store_acl for a caller's request, by setattrlist's rules: the owner or root only, not on an immutable or append-only
+/// file, and nothing kept for what is neither a file nor a directory.
+fn set_acl(host: &CStr, held: c_int, data: &[u8]) -> c_int {
+    // SAFETY: st is written by a successful stat, of a terminated name.
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::stat(host.as_ptr(), &mut st) } != 0 {
+        return d::err(errno());
+    }
+    d::apply_guest_mode(&mut st, Some(host), held, true, true, false);
+    let euid = proc::cred_copy().euid;
+    if (euid != 0 && st.st_uid != euid) || d::get_guest_flags(Some(host), held, true) & 0x60006 != 0 {
+        return d::EPERM_;
+    }
+    if matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+        store_acl(host, held, data)
+    } else {
+        0
+    }
+}
+
 #[inline(never)]
 fn clone_acl(src: &CStr, dst: &CStr) -> c_int {
     let mut acl = [0; ACL_MAX_SIZE];
@@ -4297,7 +4362,14 @@ fn clone_acl(src: &CStr, dst: &CStr) -> c_int {
     }
 }
 
-fn fchmod_extended(fd: c_int, uid: u32, gid: u32, mode: i32) -> Sys {
+/// `KAUTH_UID_NONE` and `KAUTH_GID_NONE` (sys/kauth.h): what libsystem passes for an id the caller did not set, as
+/// acl_set_fd does for both. Not -1: taken for an id, it was a change of owner, and `bird` (mobile) got EPERM for the
+/// ACL of its iCloud Drive folder, asserted, and was started again, all session long.
+const KAUTH_ID_NONE: u32 = u32::MAX - 100;
+
+fn fchmod_extended(fd: c_int, uid: u32, gid: u32, mode: i32, acl: Option<&[u8]>) -> Sys {
+    let given = |id: u32| if id == KAUTH_ID_NONE { u32::MAX } else { id };
+    let (uid, gid) = (given(uid), given(gid));
     let mut st = unsafe { zeroed::<libc::stat>() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Sys::fail(d::err(errno()));
@@ -4317,6 +4389,13 @@ fn fchmod_extended(fd: c_int, uid: u32, gid: u32, mode: i32) -> Sys {
     }
     if mode != -1 {
         let e = d::set_guest_mode(None, fd, mode as u32, true);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+    }
+    if let Some(acl) = acl {
+        let link = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).unwrap_or_default();
+        let e = set_acl(&link, fd, acl);
         if e != 0 {
             return Sys::fail(e);
         }

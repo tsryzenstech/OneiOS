@@ -45,6 +45,12 @@ SSC report, SUID, event and sample parsing walks protobuf fields directly. This 
 temporary field lists even for samples that are later coalesced. The decoder still validates the whole
 report before dispatching events, including reports that put the SUID last.
 
+`oneios-motion-batch=1` in `boot-args-add` (native iKernel engine, off by default, 2026-12-31) asks the hub to send each
+motion stream's samples in one report per period of its rate. The hub samples the S24 Ultra's accelerometer and
+gyroscope at 240 Hz whatever is asked and sends each sample alone, while iOS mostly asks for 5 to 60 a second: the
+`sensors` thread wakes 243 times and makes about 970 `recvfrom` calls a second, 2.4 % of a core. The price is up to
+one period of delay. A hub that refuses the period streams as before and says so in the log. Not booted yet.
+
 With coalescing selected by the host, one latest motion frame is kept for the guest.
 The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
 and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.

@@ -132,6 +132,9 @@ pub struct Options {
     /// The motion sensors' batch period in ms (0: none, a report a sample, as before): the hub sends a stream's samples
     /// in one report per period, capped at 1000 ms.
     pub batch_ms: u32,
+    /// Batch each motion stream by its own period instead (the hub samples at 240 Hz whatever is asked): one report a
+    /// delivered frame, at the cost of up to one period of delay. Overrides `batch_ms`.
+    pub batch_to_rate: bool,
     pub light: bool,
     pub pressure: bool,
     pub proximity: bool,
@@ -148,6 +151,7 @@ impl Default for Options {
             mag_cal: false,
             coalesce_motion: false,
             batch_ms: 0,
+            batch_to_rate: false,
             light: true,
             pressure: true,
             proximity: true,
@@ -570,6 +574,7 @@ pub struct Hub {
     target_hz: AtomicU32,
     coalesce_motion: bool,
     batch_us: Option<u32>,
+    batch_to_rate: bool,
     timeout: Duration,
     wake: OwnedFd,
     /// None means all streams are off. An empty motion request keeps environmental sensors on.
@@ -803,6 +808,7 @@ impl Hub {
             target_hz: AtomicU32::new(0),
             coalesce_motion: o.coalesce_motion,
             batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
+            batch_to_rate: o.batch_to_rate,
             timeout: o.timeout,
             wake,
             streams: Mutex::new(Some(MotionDemand::ALL)),
@@ -929,6 +935,14 @@ impl Hub {
         sns::pick_rate(sensor.attrs.as_ref(), target)
     }
 
+    /// The batch period of a motion stream asked for at `hz`.
+    fn batch_period_us(&self, hz: f32) -> Option<u32> {
+        if self.batch_to_rate && hz.is_finite() && hz > 0.0 {
+            return Some((1_000_000.0 / hz).min(1_000_000.0) as u32);
+        }
+        self.batch_us
+    }
+
     fn update_active_rates(&self, sensors: &mut [Sensor]) {
         let service = self.found.service;
         for s in sensors {
@@ -942,7 +956,7 @@ impl Hub {
             }
             self.counts.requested_rate[s.kind.index()].store(u64::from(hz.to_bits()), Relaxed);
             self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
-            if let Err(e) = s.start(&service, hz, self.batch_us, self.timeout) {
+            if let Err(e) = s.start(&service, hz, self.batch_period_us(hz), self.timeout) {
                 br_error!(
                     "sensors: {}: rate update to {:.1} Hz failed: {}",
                     s.kind.name(),
@@ -982,7 +996,7 @@ impl Hub {
                 self.counts.requested_rate[s.kind.index()]
                     .store(if s.on_change { 0 } else { u64::from(hz.to_bits()) }, Relaxed);
                 self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
-                match s.start(&service, hz, self.batch_us, self.timeout) {
+                match s.start(&service, hz, self.batch_period_us(hz), self.timeout) {
                     Ok(false) => (),
                     Ok(true) => {
                         br_info!("sensors: {}: batch request refused or timed out, streaming unbatched", s.kind.name());

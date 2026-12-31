@@ -169,3 +169,31 @@ and uses MTU-sized scratch for normal traffic; the jumbo control-frame filter re
 The adaptive spin calculation also keeps its kernel-turn timing local and stores the previous
 user-turn timing with its owning vCPU instead of using adjacent shared slots. This does not
 change spin thresholds, wakeups, or CPU placement.
+
+## Host CPU of a session (2026-12-31)
+
+SM-S928B, iOS 27.3 (24C69), runtime 0.1.129, a 44 minute native iKernel session. The `thermal: 30 s: host CPU` lines
+said 320 to 590 % of 800 in use (sys 142 to 395 %) and 80 to 95 % with the screen quiet (sys about 50 %). What took it,
+from `/proc/PID/stat` read over adb and `simpleperf stat` with `raw_syscalls:sys_enter` (nothing is written on the
+phone; `record` needs a file there):
+
+| What | Measured | State |
+|---|---|---|
+| The switch script's loops (`sh` and the processes they start) | about 620 s of CPU in 2670 s, 23 % of a core at all times; 1200 page faults a second for each one-second loop | Fixed: `pause` and `-ef` in the shell. On the phone 100 turns of the old watcher cost 5.4 s of CPU, of the new one 0.04 s |
+| A leftover OneOS watchdog feeder (`oneos_wdog_feeder.sh`, its script deleted, its Android guest gone) | 795 s in 8734 s, 9 % of a core; in the light use below 30 %, 285,000 page faults in 12.5 s: when the answer of `/dev/watchdog` changes it runs `ls` and `grep` on every process | Fixed: `--feed`, which does the same work, ends it |
+| `bird` (iCloud Drive) asserting and starting again, 11 times in 14 minutes, each with a 240 line `kev`/`knote` report | the reports are its crash reports, printed on a breakpoint or a segmentation fault only, about 35 ms each | Fixed: `fchmod_extended` takes `KAUTH_UID_NONE` for no owner |
+
+Not booted yet with these fixes. The proof on the next boot: the quiet `host CPU` line falls by about 20 points, and no
+`iCloudDriveCore.framework/bird` breakpoint line is in `xnuhost.log`.
+
+Light use (12.5 s, 170 % of 800 busy): the script's loops 4.3 s and the leftover feeder 3.8 s of 21.3 s of CPU,
+38 %, and 98 % of the page faults of the processes that lived through it; backboardd 3.9 s, the GPU host 1.3 s, xnuhost 1.1 s, SpringBoard 0.9 s.
+
+Smaller or open:
+
+- The `sensors` thread takes 2.4 % of a core: the hub sends 240 samples a second of each motion sensor where iOS asks
+  for 5 to 60. `oneios-motion-batch=1` in `boot-args-add` asks for one report a period (off by default; the A/B compares
+  the thread's CPU, auto-rotation and motion, `runtime/bridges/sensors/README.md`).
+- At rest `m2v-complete`, `xh-ik-kgsl`, the GPU host's window thread and backboardd's two busiest threads make no system
+  calls: the frame path has no busy loop. `xnuhost.log` grows by about ten lines a second in use, so logging is no cost.
+- The kernel time of the heavy stretches (sys 142 to 395 %) is not split by cause: only rest and light use were sampled.
