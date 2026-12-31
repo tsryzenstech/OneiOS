@@ -695,6 +695,52 @@ static void installSceneCorners(void)
     NSLog(@"oneios-corners: SpringBoard scene adapter installed");
 }
 
+static __unsafe_unretained id keptList;
+static void (*originalTodayRows)(id, SEL, id);
+static void (*originalSetRows)(id, SEL, NSRange);
+static NSRange (*visibleRows)(id, SEL);
+
+/* The Today view empties its list when it leaves the screen, so each swipe back to it makes every widget again inside
+ * one scroll event: 110-140 ms on this phone, a dozen lost frames. Keep a list that was already filled, as the Home
+ * pages keep theirs. SpringBoard still tells the widgets that they are hidden, before it gets here. */
+static void todayRows(id controller, SEL selector, id list)
+{
+    id before = keptList;
+    keptList = visibleRows(list, sel_registerName("visibleRowRange")).length ? list : nil;
+    originalTodayRows(controller, selector, list);
+    keptList = before;
+}
+
+static void setRows(id list, SEL selector, NSRange rows)
+{
+    if (rows.length || list != keptList) {
+        originalSetRows(list, selector, rows);
+        return;
+    }
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{ NSLog(@"oneios-today: widgets kept while the Today view is hidden"); });
+}
+
+static void installTodayView(void)
+{
+    Class today = objc_getClass("SBHTodayViewController"), list = objc_getClass("SBIconListView");
+    SEL update = sel_registerName("_updateVisibleRowRangeForListView:"), set = sel_registerName("setVisibleRowRange:");
+    Method rows = checkedMethod(today, update, @encode(void), @encode(id));
+    Method setter = checkedMethod(list, set, @encode(void), @encode(NSRange));
+    Method getter = checkedMethod(list, sel_registerName("visibleRowRange"), @encode(NSRange), NULL);
+    if (!rows || !setter || !getter) {
+        NSLog(@"oneios-today: stock Today view retained (update=%d set=%d get=%d)", rows != NULL, setter != NULL,
+            getter != NULL);
+        return;
+    }
+    visibleRows = (NSRange (*)(id, SEL))method_getImplementation(getter);
+    originalTodayRows = (void (*)(id, SEL, id))method_getImplementation(rows);
+    originalSetRows = (void (*)(id, SEL, NSRange))method_getImplementation(setter);
+    installMethod(list, set, setter, (IMP)setRows);
+    installMethod(today, update, rows, (IMP)todayRows);
+    NSLog(@"oneios-today: SpringBoard Today view adapter installed");
+}
+
 static void installHooks(void)
 {
     targets = islandTargets();
@@ -786,6 +832,7 @@ static void initialize(void)
         if (ultra_volume_enabled(model, getenv("ONEIOS_VOLUME_RIGHT")))
             installVolumeSlider();
         installSceneCorners();
+        installTodayView();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");
         if (gridOnly && !strcmp(gridOnly, "1"))
             return;

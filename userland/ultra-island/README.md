@@ -153,3 +153,16 @@ It showed two acquisition/cancellation pairs for the inactive content
 update. The mode was Punch Dot throughout. The host fixture covers
 fallbacks. Live Activity expansion, privacy indicators, Off, Standard
 and visual placement still need separate device checks.
+
+## Today view
+
+Stock SpringBoard empties the Today view's icon list when it leaves the screen and fills it again when the first
+pixel of it comes back, so every widget is made anew inside one scroll event. On the S24 Ultra that took 110-140 ms on
+the fastest core, a dozen lost frames at each swipe to it. The library wraps
+`-[SBHTodayViewController _updateVisibleRowRangeForListView:]` and ignores the empty row range for a list that is
+already filled, as SpringBoard itself keeps the Home pages' icons. The widgets are still told that they are hidden, so
+they do not draw. The first visit after a start still makes them.
+
+SpringBoard logs `oneios-today: SpringBoard Today view adapter installed`, then once
+`oneios-today: widgets kept while the Today view is hidden`. `stock Today view retained` means a class or signature
+differs. **Built, not booted yet.**
