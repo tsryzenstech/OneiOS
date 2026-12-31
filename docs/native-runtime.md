@@ -235,7 +235,11 @@ the default native guest root. Do not rely on this experimental build to secure 
 
 The opt-in `face-id` guest part builds a Settings/SpringBoard library and
 `oneios-faceunlockd`. It adapts ios-hyper's enrollment and lock-screen hooks
-and uses AVFoundation's front camera with Vision faceprints. The daemon runs
+and uses AVFoundation's front camera with Vision faceprints. During enrollment the
+pictures come from Settings: iOS gives the camera to one process at a time and
+Apple's enrollment screen holds it for its preview, so the library adds a second
+output to that session and the daemon asks for one picture at a time over its socket.
+The daemon runs
 only when both files are installed. Settings selects its pane from the
 `PearlIDCapability` answer in MobileGestalt's cache. A launchd job sets that
 answer at boot when the cache is already there, and the daemon sets it when

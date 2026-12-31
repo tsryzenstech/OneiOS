@@ -3831,7 +3831,7 @@ pub(crate) fn plan_units(
                         "faceid.m",
                         ui,
                         "org.oneios.FaceID",
-                        vec!["Foundation", "UIKit", "QuartzCore", "CoreGraphics"],
+                        vec!["Foundation", "UIKit", "QuartzCore", "CoreGraphics", "CoreMedia", "CoreVideo"],
                         true,
                     ),
                     (

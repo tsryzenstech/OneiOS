@@ -42,6 +42,9 @@
  *   ENROLL      -> PROGRESS <n> <N> <yaw> <pitch> (each print taken) ... then ENROLLED <N> | ERROR <why>
  *   ENROLL APPEND  the same, the prints added to the ones there (Apple's second Face ID scan)
  *   ENROLL ... FACES  also FACE <found> <yaw> <pitch> <roll> <width> for every frame (Apple's screen)
+ *   ENROLL ... FRAMES the pictures come from the client: iOS gives the front camera to one process at a time, and Apple's
+ *                  enrolment screen holds it for its preview. For each one the daemon sends FRAME and the client answers
+ *                  with struct picture_head and its rows (BGRA, upright); a size of 0 = no picture
  *   RESET       -> OK
  *   STATUS      -> STATUS <enrolled prints> <threshold>
  * A client that closes its end cancels a SCAN or ENROLL (the camera goes down at once).
@@ -536,19 +539,87 @@ prints_usable(void)
 }
 
 // The single request worker owns the session and waits for new frames off the UI thread.
-struct camera { void *capture; uint64_t sequence; int frames; };
+struct camera { void *capture; uint64_t sequence; int frames; int client; };
+
+/* ENROLL ... FRAMES: one picture asked of the client (faceid.m sends the same head). */
+struct picture_head { uint32_t magic, width, height, stride; };
+#define PICTURE_MAGIC   0x5246494fu     /* "OIFR" */
+#define PICTURE_WAIT    8000            /* ms: the first one also waits for the sensor */
+
+static BOOL
+read_all(int s, uint8_t *to, size_t left)
+{
+	while (left) {
+		struct pollfd p = { .fd = s, .events = POLLIN };
+		if (poll(&p, 1, PICTURE_WAIT) <= 0) {
+			return NO;
+		}
+		ssize_t r = recv(s, to, left, 0);
+		if (r < 0 && errno == EINTR) {
+			continue;
+		}
+		if (r <= 0) {
+			return NO;
+		}
+		to += r;
+		left -= (size_t)r;
+	}
+	return YES;
+}
+
+static BOOL
+client_frame(struct camera *c)
+{
+	struct picture_head h;
+	if (send(c->client, "FRAME\n", 6, 0) != 6 || !read_all(c->client, (uint8_t *)&h, sizeof(h))) {
+		return NO;
+	}
+	if (h.magic != PICTURE_MAGIC || h.width < 64 || h.width > 1280 || h.height < 64 || h.height > 1280 ||
+	    h.stride != h.width * 4) {
+		say("camera: no picture from the enrolment screen (%u x %u)", h.width, h.height);
+		return NO;
+	}
+	CVPixelBufferRef pb = NULL;
+	NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+	if (CVPixelBufferCreate(NULL, h.width, h.height, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb) !=
+	    kCVReturnSuccess) {
+		return NO;
+	}
+	CVPixelBufferLockBaseAddress(pb, 0);
+	uint8_t *base = CVPixelBufferGetBaseAddress(pb);
+	size_t stride = CVPixelBufferGetBytesPerRow(pb);
+	BOOL ok = base != NULL;
+	for (uint32_t y = 0; ok && y < h.height; y++) {
+		ok = read_all(c->client, base + y * stride, h.stride);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, 0);
+	if (!ok) {
+		CVPixelBufferRelease(pb);
+		return NO;
+	}
+	if (visionFrame) {
+		CVPixelBufferRelease(visionFrame);
+	}
+	visionFrame = pb;
+	if (!c->frames++) {
+		say("camera: pictures from the enrolment screen, %u x %u", h.width, h.height);
+	}
+	return YES;
+}
+
 static void camera_close(struct camera *c)
 {
+    if (visionFrame) { CVPixelBufferRelease(visionFrame); visionFrame = NULL; }
     if (!c->capture) return;
     OIFaceCapture *capture = (__bridge_transfer OIFaceCapture *)c->capture;
     for (id observer in capture.observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
     [capture.session stopRunning];
     c->capture = NULL;
-    if (visionFrame) { CVPixelBufferRelease(visionFrame); visionFrame = NULL; }
 }
 static BOOL camera_open(struct camera *c)
 {
     memset(c, 0, sizeof(*c));
+    c->client = -1;
     AVCaptureDevice *device = nil;
     for (AVCaptureDevice *candidate in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
         if (candidate.position == AVCaptureDevicePositionFront) { device = candidate; break; }
@@ -591,6 +662,7 @@ static BOOL camera_open(struct camera *c)
 }
 static BOOL camera_frame(struct camera *c, uint8_t *unused)
 {
+    if (c->client >= 0) return client_frame(c);
     OIFaceCapture *capture = (__bridge OIFaceCapture *)c->capture;
     [capture.condition lock];
     /* the first frame also waits for the sensor to start */
@@ -725,9 +797,9 @@ do_scan(int s, int ms)
 #define ANGLE_WAIT      1500
 
 static void
-do_enroll(int s, BOOL append, BOOL faces)
+do_enroll(int s, BOOL append, BOOL faces, BOOL frames)
 {
-	say("enroll: request received (append %d)", append);
+	say("enroll: request received (append %d, pictures from the screen %d)", append, frames);
 	if (!faceprint_works()) {
 		reply(s, "ERROR no faceprint");
 		return;
@@ -735,8 +807,8 @@ do_enroll(int s, BOOL append, BOOL faces)
 	if (append && !prints_usable()) {
 		append = NO;    /* nothing to add to: a first scan */
 	}
-	struct camera c;
-	if (!camera_open(&c)) {
+	struct camera c = { .client = frames ? s : -1 };
+	if (!frames && !camera_open(&c)) {
 		say("enroll: front camera could not be opened");
 		reply(s, "ERROR camera");
 		return;
@@ -914,8 +986,8 @@ serve(int s)
 	if (sscanf(line, "SCAN %d", &ms) == 1) {
 		do_scan(s, ms);
 	} else if (strncmp(line, "ENROLL", 6) == 0 && (line[6] == 0 || line[6] == ' ')) {
-		/* ENROLL [APPEND] [FACES]: APPEND = Apple's second Face ID scan; FACES = every frame told */
-		do_enroll(s, strstr(line, " APPEND") != NULL, strstr(line, " FACES") != NULL);
+		/* ENROLL [APPEND] [FACES] [FRAMES]: APPEND = Apple's second Face ID scan; FACES = every frame told */
+		do_enroll(s, strstr(line, " APPEND") != NULL, strstr(line, " FACES") != NULL, strstr(line, " FRAMES") != NULL);
 	} else if (strcmp(line, "RESET") == 0) {
 		[prints removeAllObjects];
 		save_store();

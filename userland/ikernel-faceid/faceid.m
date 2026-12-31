@@ -32,6 +32,9 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>    /* (types only: its classes are looked up by name, SpringBoard does not need them) */
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/log.h>
@@ -1513,6 +1516,212 @@ op_finish(id me)
 	op_tell_number(me, sel_registerName("operation:finishedWithReason:"), 0);
 }
 
+/*
+ * The pictures for the engine. iOS gives the front camera to one process at a time and Apple's enrolment screen holds it
+ * for its preview, so faceunlockd's own session is interrupted (reason 3, in use by another client). The screen's session
+ * gets a second output here, and the engine asks for one picture at a time over the enrolment's socket.
+ */
+struct picture_head { uint32_t magic, width, height, stride; };        /* (faceunlockd.m has the same) */
+#define PICTURE_MAGIC   0x5246494fu
+#define PICTURE_WIDTH   480
+
+@interface OIFaceFrames : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property(nonatomic,strong) NSCondition *condition;
+@property(nonatomic) CVPixelBufferRef latest;
+@property(nonatomic) uint64_t sequence, sent;
+@property(nonatomic) BOOL wanted, attached;
+@end
+
+@implementation OIFaceFrames
+- (instancetype)init
+{
+	if ((self = [super init])) {
+		_condition = [NSCondition new];
+	}
+	return self;
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sample
+    fromConnection:(AVCaptureConnection *)connection
+{
+	CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
+	if (!frame) {
+		return;
+	}
+	[self.condition lock];
+	if (self.wanted) {
+		CVPixelBufferRelease(_latest);
+		_latest = CVPixelBufferRetain(frame);
+		_sequence++;
+		[self.condition signal];
+	}
+	[self.condition unlock];
+}
+
+/* only the newest picture is kept, and only while an enrolment runs: the camera's buffers are few */
+- (void)want:(BOOL)on
+{
+	[self.condition lock];
+	self.wanted = on;
+	if (!on) {
+		CVPixelBufferRelease(_latest);
+		_latest = NULL;
+	}
+	[self.condition unlock];
+}
+
+- (CVPixelBufferRef)copyNext
+{
+	NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:6];
+	[self.condition lock];
+	while (self.wanted && (!_latest || _sequence == _sent) && [self.condition waitUntilDate:deadline]) {
+	}
+	CVPixelBufferRef frame = _latest && _sequence != _sent ? CVPixelBufferRetain(_latest) : NULL;
+	_sent = _sequence;
+	[self.condition unlock];
+	return frame;
+}
+
+- (void)dealloc
+{
+	CVPixelBufferRelease(_latest);
+}
+@end
+
+static OIFaceFrames *frames_now;
+
+static uint8_t
+clamp8(int v)
+{
+	return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
+}
+
+/* an upright PICTURE_WIDTH wide BGRA copy of a full range 4:2:0 frame; each pixel is the mean of four of its cell */
+static NSData *
+frame_picture(CVPixelBufferRef frame)
+{
+	size_t w = CVPixelBufferGetWidth(frame), h = CVPixelBufferGetHeight(frame);
+	if (CVPixelBufferGetPlaneCount(frame) != 2 || w < 64 || h < 64) {
+		return nil;
+	}
+	size_t ow = w < PICTURE_WIDTH ? w : PICTURE_WIDTH, oh = h * ow / w;
+	if (oh > 1280 || oh < 64) {
+		return nil;
+	}
+	struct picture_head head = { PICTURE_MAGIC, (uint32_t)ow, (uint32_t)oh, (uint32_t)ow * 4 };
+	NSMutableData *data = [NSMutableData dataWithLength:sizeof(head) + ow * oh * 4];
+	memcpy(data.mutableBytes, &head, sizeof(head));
+	uint8_t *out = (uint8_t *)data.mutableBytes + sizeof(head);
+	if (CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return nil;
+	}
+	const uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(frame, 0), *chroma = CVPixelBufferGetBaseAddressOfPlane(frame, 1);
+	size_t ls = CVPixelBufferGetBytesPerRowOfPlane(frame, 0), cs = CVPixelBufferGetBytesPerRowOfPlane(frame, 1);
+	if (luma && chroma) {
+		dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
+			for (size_t y = oh * part / 4; y < oh * (part + 1) / 4; y++) {
+				size_t y0 = (y * 4 + 1) * h / (oh * 4), y1 = (y * 4 + 3) * h / (oh * 4);
+				const uint8_t *a = luma + y0 * ls, *b = luma + y1 * ls, *uv = chroma + (y0 / 2) * cs;
+				uint8_t *p = out + y * ow * 4;
+				for (size_t x = 0; x < ow; x++, p += 4) {
+					size_t x0 = (x * 4 + 1) * w / (ow * 4), x1 = (x * 4 + 3) * w / (ow * 4);
+					int l = (a[x0] + a[x1] + b[x0] + b[x1] + 2) >> 2;
+					int u = uv[x0 / 2 * 2] - 128, v = uv[x0 / 2 * 2 + 1] - 128;
+					/* BT.709, full range, 10 bit fixed point */
+					p[0] = clamp8(l + ((1900 * u) >> 10));
+					p[1] = clamp8(l - ((192 * u + 479 * v) >> 10));
+					p[2] = clamp8(l + ((1613 * v) >> 10));
+					p[3] = 255;
+				}
+			}
+		});
+	}
+	CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+	return luma && chroma ? data : nil;
+}
+
+static BOOL
+send_all(int s, const uint8_t *from, size_t left)
+{
+	while (left) {
+		ssize_t n = send(s, from, left, 0);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			return NO;
+		}
+		from += n;
+		left -= (size_t)n;
+	}
+	return YES;
+}
+
+/* the engine's FRAME: the next picture, or a head of size 0 when the camera gives none */
+static BOOL
+send_picture(int s, OIFaceFrames *frames)
+{
+	@autoreleasepool {
+		CVPixelBufferRef frame = [frames copyNext];
+		NSData *picture = frame ? frame_picture(frame) : nil;
+		if (frame && !picture) {
+			say("pearl: a %zu x %zu picture of format %08x is not used", CVPixelBufferGetWidth(frame),
+			    CVPixelBufferGetHeight(frame), (unsigned)CVPixelBufferGetPixelFormatType(frame));
+		}
+		CVPixelBufferRelease(frame);
+		struct picture_head none = { PICTURE_MAGIC, 0, 0, 0 };
+		return picture ? send_all(s, picture.bytes, picture.length) : send_all(s, (const uint8_t *)&none, sizeof(none));
+	}
+}
+
+static id
+ivar_of(id object, const char *name)
+{
+	Ivar v = object ? class_getInstanceVariable(object_getClass(object), name) : NULL;
+	return v ? object_getIvar(object, v) : nil;
+}
+
+/* -[BKUIPearlVideoCaptureSession _setupCaptureStack]: it makes the session at once and gives it the camera on its own
+ * queue; the output for the engine is added right after that, on the same queue */
+static void (*o_capture_stack)(id, SEL);
+
+static void
+my_capture_stack(id self, SEL _cmd)
+{
+	o_capture_stack(self, _cmd);
+	AVCaptureSession *session = ivar_of(self, "_captureSession");
+	dispatch_queue_t q = (dispatch_queue_t)ivar_of(self, "_captureQueue");
+	Class Output = NSClassFromString(@"AVCaptureVideoDataOutput");
+	if (!session || !q || !Output) {
+		say("pearl: the enrolment screen's camera session is not there: the engine opens the camera itself");
+		return;
+	}
+	OIFaceFrames *frames = [OIFaceFrames new];
+	frames_now = frames;
+	dispatch_async(q, ^{
+		AVCaptureVideoDataOutput *output = [Output new];
+		output.alwaysDiscardsLateVideoFrames = YES;
+		output.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) };
+		[output setSampleBufferDelegate:frames queue:dispatch_queue_create("org.oneios.face.frames", DISPATCH_QUEUE_SERIAL)];
+		[session beginConfiguration];
+		BOOL can = [session canAddOutput:output];
+		if (can) {
+			[session addOutput:output];
+			AVCaptureConnection *connection = output.connections.firstObject;
+			if (connection.isVideoOrientationSupported) {
+				connection.videoOrientation = AVCaptureVideoOrientationPortrait;
+			}
+			if (connection.isVideoMirroringSupported) {
+				connection.automaticallyAdjustsVideoMirroring = NO;
+				connection.videoMirrored = NO;
+			}
+		}
+		[session commitConfiguration];
+		frames.attached = can && output.connections.count > 0;
+		say("pearl: the engine's pictures from the enrolment screen's camera: %s", frames.attached ? "ready" : "refused");
+	});
+}
+
 static void
 op_run_pass(id me)
 {
@@ -1528,7 +1737,10 @@ op_run_pass(id me)
 	}
 	op_set_socket(me, s);
 	enrolling++;
-	const char *req = pass == 1 ? "ENROLL FACES\n" : "ENROLL APPEND FACES\n";
+	OIFaceFrames *frames = frames_now.attached ? frames_now : nil;
+	[frames want:YES];
+	const char *req = pass == 1 ? frames ? "ENROLL FACES FRAMES\n" : "ENROLL FACES\n" :
+	    frames ? "ENROLL APPEND FACES FRAMES\n" : "ENROLL APPEND FACES\n";
 	send(s, req, strlen(req), 0);
 	say("pearl: enrol pass %d started (%s)", pass, pass == 1 ? "ENROLL" : "ENROLL APPEND");
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1539,6 +1751,12 @@ op_run_pass(id me)
 			unsigned long k = 0, of = 0;
 			int found = 0;
 			double yaw = 0, pitch = 0, roll = 0, width = 0;
+			if ([line isEqualToString:@"FRAME"]) {
+				if (!send_picture(s, frames)) {
+					break;
+				}
+				continue;
+			}
 			if (sscanf(line.UTF8String, "FACE %d %lf %lf %lf %lf", &found, &yaw, &pitch, &roll, &width) == 5) {
 				/* Apple's "position your face within the frame" waits for these: BKFaceDetectStateInfo, the head's
 				 * angles in degrees, the distance guessed from the face's width (about 30 cm at 45 %) */
@@ -1614,6 +1832,7 @@ op_run_pass(id me)
 				break;
 			}
 		}
+		[frames want:NO];
 		close(s);
 		dispatch_async(dispatch_get_main_queue(), ^{
 			op_set_socket(me, -1);
@@ -1781,7 +2000,9 @@ hook_settings(void)
 		replace(vc, "setDarkBackground:", (IMP)my_vc_setdark, &o_vc_setdark);
 		replace(vc, "forceDarkBackground:animated:", (IMP)my_vc_forcedark, &o_vc_forcedark);
 		replace(vc, "viewDidLayoutSubviews", (IMP)my_vc_layout, &o_vc_layout);
-		say("BiometricKitUI: %d of %d hooked", hooks_done - before, jindo ? 21 : 19);
+		replace(objc_getClass("BKUIPearlVideoCaptureSession"), "_setupCaptureStack", (IMP)my_capture_stack,
+		    (IMP *)&o_capture_stack);
+		say("BiometricKitUI: %d of %d hooked", hooks_done - before, jindo ? 22 : 20);
 	}
 	Class bio = objc_getClass("PABSBiometricController"), pp = objc_getClass("PABSPearlPasscodeController");
 	if (!done_pabs && bio && pp) {
