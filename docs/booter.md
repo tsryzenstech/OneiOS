@@ -3219,6 +3219,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `uplink.state` fallback, letters, numbers, spaces, dots, hyphens and underscores
   can appear directly in `wifi_ssid`. Other names use `wifi_ssid_hex` with two
   hex digits per byte, up to 32 bytes. The uplink summary logs only the SSID length.
+  The socket serves up to 512 connections. An iOS process that asks about Wi-Fi keeps one, plus one for each
+  kernel-event socket. The earlier limit of 64 was reached while an app opened on the S24 Ultra (2026-12-31), and the
+  refused processes connected again 116 times in 4 s. The new limit is host-tested, not booted.
   A private eventfd interrupts the worker's DHCP receive wait on leave,
   power-off, replacement join, loss of the selected link or teardown.
   This covers discovery, renewal and rebinding. The next association

@@ -3694,8 +3694,10 @@ impl ScanCache {
     }
 }
 
-/// Maximum concurrent guest clients on `<scratch>/wifi.sock`.
-const MAX_CLIENTS: usize = 64;
+/// Maximum concurrent guest clients on `<scratch>/wifi.sock`. Each iOS process that asks about Wi-Fi keeps one
+/// connection, and one more for each kernel-event socket, so opening an app passed the earlier 64 and every refused
+/// process connected again at once. This only bounds a leak.
+const MAX_CLIENTS: usize = 512;
 
 struct Client {
     fd: OwnedFd,
@@ -7257,6 +7259,21 @@ unreachable default dev lo table 254 metric 4278198272\n";
             assert!(live.link == LINK_IDLE && live.assoc_result == 0 && live.ssid.is_empty());
         }
         assert_eq!(*log.lock().unwrap(), ["configure len=4", "lost", "configure len=4", "lost"]);
+    }
+
+    #[test]
+    fn control_serves_more_processes_than_one_app_launch_opens() {
+        let dir = std::env::temp_dir().join(format!("oneios-wifictl-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CTL_SOCK_NAME).to_string_lossy().into_owned();
+        let initial = LiveWifi::from_link(true, None, false, None, *b"IN");
+        let control = WifiControl::start(&path, Box::new(NoRadio), initial, Vec::new()).map_err(|(e, _)| e).unwrap();
+        let clients: Vec<_> = (0..200).map(|_| connect_ctl(&path)).collect();
+        for client in &clients {
+            assert_eq!(call(client, CTL_OP_GET_STATE, &[]).0, 0);
+        }
+        drop(control.stop());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
