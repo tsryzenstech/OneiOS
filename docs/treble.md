@@ -247,6 +247,9 @@ RAM, and GPU resources. All build, root preparation, flashing, and lifecycle com
 (`oneios-tool build gsi`, `oneios-tool phone gsi`) and desktop GUI (`tools/oneios-gui`), retiring the legacy
 `scripts/treble/build-gsi.sh` and `scripts/phone/treble-standalone.sh` shell scripts.
 
+The Galaxy S24 Ultra does not use this generic image: it has no slot b, and its own One UI `system` is the base. See
+[Galaxy S24 Ultra standalone image](port-handoff/s24u-standalone-rom.md).
+
 ### End-to-End iKernel 27.3 Treble GSI Workflow
 
 ```sh

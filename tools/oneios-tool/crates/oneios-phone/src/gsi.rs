@@ -238,7 +238,13 @@ fi
 echo 'gsi: requested oneios_treble start with one-shot Turnip @PRESET@'
 "#
         }
-        StandaloneAction::Start => "setprop ctl.start oneios_treble\necho 'gsi: requested oneios_treble start'",
+        StandaloneAction::Start => {
+            // The S24 Ultra image's service keeps running to watch the battery while iOS is off.
+            r#"act=start
+[ "$(getprop sys.oneios.standalone.held)" != 1 ] || act=restart
+setprop "ctl.$act" oneios_treble
+echo "gsi: requested oneios_treble $act""#
+        }
         StandaloneAction::Stop => "setprop ctl.stop oneios_treble\necho 'gsi: requested oneios_treble stop'",
         StandaloneAction::Status => "",
     };
@@ -474,6 +480,7 @@ fn flash(
         }
     }
     let vars = probe_fastboot(serial)?;
+    oneios_gsi::flash::check_device_image(image, &vars, delete_product)?;
     let plan = plan_flash(
         &vars,
         &FlashOptions {
@@ -1068,23 +1075,26 @@ mod tests {
 
     #[test]
     fn flashed_service_requires_gsi_and_only_controls_oneios_treble() {
-        let run = |action, prop: &str| {
+        let run_held = |action, prop: &str, held: &str| {
             let shell = r#"
 getprop() {
     case "$1" in
         ro.oneios.treble.standalone) echo "$GSI" ;;
         init.svc.oneios_treble) echo running ;;
         ro.boot.slot_suffix) echo _b ;;
+        sys.oneios.standalone.held) echo "$HELD" ;;
     esac
 }
 setprop() { echo "write $*"; }
 "#;
             ProcessCommand::new("sh")
                 .env("GSI", prop)
+                .env("HELD", held)
                 .args(["-c", &format!("{shell}{}", service_script(action, false, false).unwrap())])
                 .output()
                 .unwrap()
         };
+        let run = |action, prop: &str| run_held(action, prop, "");
         for (action, op) in [(StandaloneAction::Start, "start"), (StandaloneAction::Stop, "stop")] {
             let refused = run(action, "");
             assert!(!refused.status.success() && refused.stdout.is_empty());
@@ -1092,6 +1102,8 @@ setprop() { echo "write $*"; }
             assert!(allowed.status.success());
             assert!(String::from_utf8(allowed.stdout).unwrap().starts_with(&format!("write ctl.{op} oneios_treble\n")));
         }
+        // A service that only watches the battery is still running: a plain start would do nothing.
+        assert!(run_held(StandaloneAction::Start, "1", "1").stdout.starts_with(b"write ctl.restart oneios_treble\n"));
         let status = run(StandaloneAction::Status, "1");
         assert!(status.status.success());
         assert!(status.stdout.starts_with(b"gsi: oneios_treble=running slot=_b\ngsi: uptime_s="));

@@ -166,6 +166,24 @@ pub fn probe_fastboot(serial: Option<&str>) -> Result<FastbootVars> {
     })
 }
 
+/// An image built from one phone's own system (its `.json` names the device) goes to that phone only, whole.
+pub fn check_device_image(image: &Path, vars: &FastbootVars, delete_product: bool) -> Result<()> {
+    let sidecar = PathBuf::from(format!("{}.json", image.display()));
+    let Ok(text) = std::fs::read_to_string(&sidecar) else { return Ok(()) };
+    let report: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("read {}", sidecar.display()))?;
+    if report["device"].as_str() != Some("s24u") {
+        return Ok(());
+    }
+    if !vars.product.is_empty() && !vars.product.to_ascii_lowercase().starts_with("e3q") {
+        bail!("{} was built from a Galaxy S24 Ultra's system; this phone is {}", image.display(), vars.product);
+    }
+    if delete_product {
+        bail!("--delete-product: the S24 Ultra image uses the phone's product partition");
+    }
+    Ok(())
+}
+
 /// Build a safe, deterministic Fastboot / Fastbootd flash plan for an OneiOS iKernel GSI.
 pub fn plan_flash(vars: &FastbootVars, opts: &FlashOptions) -> Result<FlashPlan> {
     if opts.image.as_os_str().is_empty() {
@@ -335,6 +353,21 @@ mod tests {
             super_partition: Some("super".into()),
             unlocked: Some(true),
         }
+    }
+
+    #[test]
+    fn an_s24u_image_goes_to_that_phone_only() {
+        let dir = std::env::temp_dir().join(format!("oneios-flash-device-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("system.img");
+        let phone = |product: &str| FastbootVars { product: product.into(), ..FastbootVars::default() };
+        // A generic image names no device.
+        assert!(check_device_image(&image, &phone("panther"), true).is_ok());
+        std::fs::write(dir.join("system.img.json"), "{\"device\":\"s24u\"}").unwrap();
+        assert!(check_device_image(&image, &phone("e3q"), false).is_ok());
+        assert!(check_device_image(&image, &phone("e3q"), true).is_err());
+        assert!(check_device_image(&image, &phone("panther"), false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,39 @@
+# OneiOS standalone image for the Galaxy S24 Ultra (/system/etc/init/oneios-treble.rc).
+# Installed by `oneios-tool build gsi image --device s24u` into the phone's own system image without its apps, zygote
+# and SurfaceFlinger. The service has the name the generic Treble image uses, so `oneios-tool phone gsi service` and
+# `phone gsi recover` work here too. docs/port-handoff/s24u-standalone-rom.md
+#
+# Unlike the generic image this one keeps `class_start main` and `late_start`: the modem, the DSPs, Wi-Fi's cnss-daemon
+# and Qualcomm's thermal engine are in those classes. The service is in late_start, after all of them. In charger mode
+# init never gets there: Samsung's own `lpm` shows the charging screen and iOS does not start.
+
+on post-fs-data
+    mkdir /data/local/tmp/oneios 0755 root root
+    mkdir /data/local/tmp/oneios/logs 0755 root root
+    mkdir /data/local/tmp/oneios/session 0755 root root
+    mkdir /data/local/tmp/oneios/control 0755 root root
+    mkdir /data/local/tmp/oneios/config 0755 root root
+    mkdir /data/local/tmp/oneios/data 0755 root root
+    mkdir /data/local/tmp/oneios/disks 0755 root root
+
+service oneios_treble /system/bin/sh /system/bin/oneios-treble-init
+    class late_start
+    user root
+    group root
+    oom_score_adjust -1000
+    seclabel u:r:su:s0
+    oneshot
+
+# The composer would hold the display iOS draws on; wificond would drive the supplicant iOS drives. Both are defined
+# outside /system, so they are stopped as the One UI switch stops them instead of being left out.
+on property:init.svc.vendor.qti.hardware.display.composer=running
+    stop vendor.qti.hardware.display.composer
+
+on property:init.svc.vendor.qti.hardware.display.composer=restarting
+    stop vendor.qti.hardware.display.composer
+
+on property:init.svc.wificond=running
+    stop wificond
+
+on property:init.svc.wificond=restarting
+    stop wificond

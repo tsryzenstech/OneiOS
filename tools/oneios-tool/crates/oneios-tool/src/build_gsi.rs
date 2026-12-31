@@ -4,11 +4,15 @@
 //! interface supporting:
 //! - `oneios-tool build gsi transform <ROOTFS_DIR>`
 //! - `oneios-tool build gsi image --base <BASE.img> --out <OUT.img>`
+//! - `oneios-tool build gsi image --device s24u --base <system.img|super.img> --adb-key <KEY.pub> --out <OUT.img>`
+//! - `oneios-tool build gsi super --base <super.img> --image <system.img> --out <OUT.img>`
 //! - `oneios-tool build gsi assets --out <DIR>`
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use oneios_common::job;
-use oneios_gsi::assets::{render_treble_init, render_treble_rc, resolve_seclabel};
+use oneios_gsi::assets::{render_s24u_init, render_s24u_rc, render_treble_init, render_treble_rc, resolve_seclabel};
+use oneios_gsi::s24u::{self, S24uOptions};
+use oneios_gsi::superimg;
 use oneios_gsi::{
     build_gsi_image, transform_rootfs, GsiEngine, ImageBuildOptions, SeclabelMode, TransformOptions, DEFAULT_IOS_BUILD,
 };
@@ -20,6 +24,13 @@ use std::path::{Path, PathBuf};
 pub struct Args {
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// A phone whose image is built from its own system instead of a generic Treble base.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum Device {
+    /// Galaxy S24 Ultra (SM-S928) with One UI 9: docs/port-handoff/s24u-standalone-rom.md
+    S24u,
 }
 
 #[derive(Subcommand)]
@@ -40,7 +51,8 @@ pub enum Command {
     },
     /// Build a standalone flashable sparse (or --raw) OneiOS iKernel GSI image from a base Treble GSI
     Image {
-        /// Input base TrebleDroid/AOSP/LineageOS GSI image (sparse or raw ext4, or EROFS)
+        /// Base TrebleDroid/AOSP/LineageOS GSI image (sparse or raw ext4, or EROFS). With --device: the phone's own
+        /// system.img or super.img
         #[arg(long, value_name = "IMG")]
         base: PathBuf,
         /// Output OneiOS GSI image path
@@ -64,6 +76,27 @@ pub enum Command {
         /// SELinux label mode for the oneios_treble init service
         #[arg(long, value_enum, default_value = "auto")]
         seclabel: SeclabelMode,
+        /// Build for one phone from its own system image. The result holds the manufacturer's files: never share it
+        #[arg(long, value_enum)]
+        device: Option<Device>,
+        /// adb public key the image accepts (with --device; may be repeated)
+        #[arg(long, value_name = "FILE", requires = "device")]
+        adb_key: Vec<PathBuf>,
+    },
+    /// Put a system image into a copy of a stock super image, for phones flashed in download mode only
+    Super {
+        /// The phone's stock super.img (sparse or raw)
+        #[arg(long, value_name = "IMG")]
+        base: PathBuf,
+        /// The image that replaces the partition
+        #[arg(long, value_name = "IMG")]
+        image: PathBuf,
+        /// The logical partition to replace
+        #[arg(long, default_value = "system")]
+        partition: String,
+        /// Output super image (Android sparse)
+        #[arg(long, value_name = "IMG")]
+        out: PathBuf,
     },
     /// Emit rendered oneios-treble.rc and oneios-treble-init scripts into a directory
     Assets {
@@ -79,6 +112,9 @@ pub enum Command {
         /// SELinux label mode
         #[arg(long, value_enum, default_value = "auto")]
         seclabel: SeclabelMode,
+        /// Emit the scripts of one phone's own image instead
+        #[arg(long, value_enum)]
+        device: Option<Device>,
     },
 }
 
@@ -118,16 +154,32 @@ fn execute(cmd: Command) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Image { base, out, raw, size_mib, stage_runtime, engine, ios_build, seclabel } => {
+        Command::Image { base, out, raw, size_mib, stage_runtime, engine, ios_build, seclabel, device, adb_key } => {
             job::step(&format!("build iKernel {} Treble GSI from {}", ios_build, base.display()));
-            let report = build_gsi_image(&ImageBuildOptions {
-                base_image: base,
-                out_image: out,
-                raw_only: raw,
-                size_mib,
-                stage_runtime,
-                transform: TransformOptions { engine, ios_build, seclabel },
-            })
+            let report = match device {
+                Some(Device::S24u) => {
+                    if engine != GsiEngine::Ikernel || seclabel != SeclabelMode::Auto {
+                        return Err("--device s24u always uses the ikernel engine and its own SELinux domain".into());
+                    }
+                    s24u::build_image(&S24uOptions {
+                        base_image: base,
+                        out_image: out,
+                        raw_only: raw,
+                        size_mib,
+                        stage_runtime,
+                        adb_keys: adb_key,
+                        ios_build,
+                    })
+                }
+                None => build_gsi_image(&ImageBuildOptions {
+                    base_image: base,
+                    out_image: out,
+                    raw_only: raw,
+                    size_mib,
+                    stage_runtime,
+                    transform: TransformOptions { engine, ios_build, seclabel },
+                }),
+            }
             .map_err(|e| format!("{e:#}"))?;
             println!(
                 "build gsi: wrote {} ({} bytes, sparse={}, engine={}, ios_build={}, sha256={})",
@@ -138,14 +190,35 @@ fn execute(cmd: Command) -> Result<(), String> {
                 report.transform.ios_build,
                 report.sha256
             );
+            if !report.redistributable {
+                println!(
+                    "build gsi: this image holds the manufacturer's files ({}): for this phone only, never share it",
+                    report.base_build.as_deref().unwrap_or("unknown build")
+                );
+            }
             Ok(())
         }
-        Command::Assets { out, engine, ios_build, seclabel } => {
+        Command::Super { base, image, partition, out } => {
+            job::step(&format!("replace {partition} in {}", base.display()));
+            let layout = superimg::replace_partition(&base, &partition, &image, &out).map_err(|e| format!("{e:#}"))?;
+            println!(
+                "build gsi: wrote {} ({} partitions, only {partition} replaced; manufacturer's files: never share it)",
+                out.display(),
+                layout.partitions.len()
+            );
+            Ok(())
+        }
+        Command::Assets { out, engine, ios_build, seclabel, device } => {
             job::step("emit Treble GSI init assets");
             fs::create_dir_all(&out).map_err(|e| format!("create {}: {e}", out.display()))?;
-            let label = resolve_seclabel(seclabel, None);
-            let rc = render_treble_rc(engine, &ios_build, label).map_err(|e| format!("{e:#}"))?;
-            let init = render_treble_init(engine);
+            let (rc, init) = match device {
+                Some(Device::S24u) => (render_s24u_rc(), render_s24u_init()),
+                None => (
+                    render_treble_rc(engine, &ios_build, resolve_seclabel(seclabel, None))
+                        .map_err(|e| format!("{e:#}"))?,
+                    render_treble_init(engine),
+                ),
+            };
             fs::write(out.join("oneios-treble.rc"), rc).map_err(|e| format!("write oneios-treble.rc: {e}"))?;
             fs::write(out.join("oneios-treble-init"), init).map_err(|e| format!("write oneios-treble-init: {e}"))?;
             println!("build gsi: wrote Treble init assets to {}", out.display());
