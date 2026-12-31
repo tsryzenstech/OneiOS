@@ -76,6 +76,20 @@ from the next switch (`ONEIOS_VOLUME_RIGHT=0` in the SpringBoard job). `ikernel-
 library on this phone as long as the slider needs it. The key-press bulge SpringBoard draws at the screen's edge comes
 from the iPhone's button positions and is not moved. **Host-tested, not booted.**
 
+## App scene corners
+
+SpringBoard puts four corner radii in each app's scene settings. UIKit rounds the keyboard's bottom corners and other
+views concentric with the window by them. They come from a table by screen type, 62 points here, whatever MobileGestalt
+says about the panel. The library wraps
+`-[SBDeviceApplicationSceneHandle _sceneCornerRadiusConfigurationForLayoutWindowScene:displayIdentity:isPrimary:splitPIPContext:]`
+and lowers each radius to `-[UIScreen _displayCornerRadius]`, the radius ikernel put in the registry
+(`ikernel-corner-radius`, 2 on `SM-S928*`). With the iPhone's 62 there it changes nothing. It checks the method's and
+`BSCornerRadiusConfiguration`'s type encodings first, and also runs with `ONEIOS_HOME_GRID_ONLY=1`.
+
+SpringBoard logs `oneios-corners: SpringBoard scene adapter installed`, then once `oneios-corners: app scenes 62.0 -> 2.0`.
+`stock scene corners retained` means the adapter did not apply. With both `ikernel-home-grid=0` and
+`ikernel-volume-right=0` the library is not loaded and the keyboard keeps the iPhone's corners. **Host-tested, not booted.**
+
 ## Preferences
 
 Both OneiOS.app implementations atomically replace

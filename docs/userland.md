@@ -1100,9 +1100,14 @@ in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a chan
   AuthKit, AppleAccount, AppleMediaServices and MobileActivation have no reference to them either. CoreCDP (iCloud
   Keychain recovery) does, so a trusted-device entry there can carry the new name [I]. sapd's NAC identity has its own
   `product_name` and does not read the registry.
-- **Corners.** UIKit's `-[UIScreen _displayCornerRadius]` is MobileGestalt's `DisplayCornerRadius`, read once per
-  process. `UIKBBackdropView` rounds the keyboard's bottom corners with it and sheets round theirs, in every app's own
-  process. One UI's overlay for e3q (`framework-res__e3qxxx__auto_generated_rro_product.apk`) gives the S24 Ultra
+- **Corners** come from two places (24C69, by disassembly). `-[UIScreen _displayCornerRadius]` is MobileGestalt's
+  `DisplayCornerRadius`, read once per process. `UIKBBackdropView` rounds the keyboard's bottom corners with its window's
+  `_containerConcentricRadiusForCorner:`. A window's nearest source for that is its `UIWindowScene`, whose radii are the
+  scene settings' `cornerRadiusConfiguration`. SpringBoard fills those from `SBHDisplayCornerMetricsForScreenType`, a table
+  by screen type (62 here) that does not look at the registry. The keyboard's own scene copies its app's [I]. The
+  registry value alone would therefore leave the keyboard round [I], so on an S24 Ultra the
+  [Ultra helper](../userland/ultra-island/README.md#app-scene-corners) makes SpringBoard send the registry's radius.
+  One UI's overlay for e3q (`framework-res__e3qxxx__auto_generated_rro_product.apk`) gives the S24 Ultra
   `rounded_corner_radius_top` and `_bottom` 2 dp. The value is 2 and never 0: `SBGridLayoutSwitcherModifier`,
   `SBMixedGridSwitcherModifier` and `SBDeckSwitcherModifier` compare it with 0 and then use a home-button phone's card
   corners. The app switcher's own table (`SBHDisplayCornerMetricsForScreenType`) goes by the screen type and keeps the

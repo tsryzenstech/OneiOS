@@ -41,6 +41,9 @@ bool ultra_volume_enabled(const char *model, const char *enabled);
 bool ultra_volume_trailing(long orientation);
 /* The slider's center from the top, in points; `stock` on a screen that is not this panel in portrait. */
 double ultra_volume_center(double width, double height, double stock);
+/* A corner of an app scene: SpringBoard hands each app the iPhone's radius by screen type. `panel` is this phone's own radius
+ * from the registry; a smaller one wins. Without a usable one the stock radius stays. */
+double ultra_scene_corner(double stock, double panel);
 ultra_island_rect ultra_island_cutout(double width, double height);
 ultra_island_layout ultra_island_compute(double width, double height, ultra_island_rect stock,
     double alpha, bool active, ultra_island_preferences preferences);

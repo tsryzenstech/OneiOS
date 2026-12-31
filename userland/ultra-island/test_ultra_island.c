@@ -102,6 +102,16 @@ static void test_volume_slider(void)
     same(ultra_volume_center(NAN, 1040, 7), 7);
 }
 
+static void test_scene_corners(void)
+{
+    same(ultra_scene_corner(62, 2), 2);
+    same(ultra_scene_corner(0, 2), 0);
+    /* ikernel-corner-radius=iphone, and a radius that cannot be read. */
+    same(ultra_scene_corner(62, 62), 62);
+    same(ultra_scene_corner(62, 0), 62);
+    same(ultra_scene_corner(62, NAN), 62);
+}
+
 static void test_default_layout(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
@@ -194,11 +204,12 @@ int main(void)
     test_models();
     test_home_grid();
     test_volume_slider();
+    test_scene_corners();
     test_default_layout();
     test_tiers_and_clamps();
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 8 tests passed");
+    puts("ultra-island geometry: 9 tests passed");
     return 0;
 }

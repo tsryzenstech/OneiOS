@@ -41,6 +41,11 @@ double ultra_volume_center(double width, double height, double stock)
     return height * rocker;
 }
 
+double ultra_scene_corner(double stock, double panel)
+{
+    return panel >= 1 && stock > panel ? panel : stock;
+}
+
 double ultra_home_grid_expansion(double width, double height, unsigned long columns,
     unsigned long rows, double icon_width, double spacing, double left, double right)
 {
