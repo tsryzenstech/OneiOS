@@ -3609,14 +3609,25 @@ fn inject_island(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
 
 enum IslandInstall<'a> {
     Manual(&'a str),
-    Home { model: Option<&'a str>, installed: bool },
+    /// `grid`: ikernel-home-grid, `volume`: ikernel-volume-right
+    Home {
+        model: Option<&'a str>,
+        installed: bool,
+        grid: bool,
+        volume: bool,
+    },
 }
 
 fn home_grid_model(model: &str) -> bool {
     model.starts_with("SM-S928") || model == "Mi A3"
 }
 
-// A runtime may supply the same signed helper for the Home grid alone.
+/// The phones the managed helper changes something on, with what the settings leave on.
+fn layout_model(model: &str, grid: bool, volume: bool) -> bool {
+    (grid && home_grid_model(model)) || (volume && model.starts_with("SM-S928"))
+}
+
+// A runtime may supply the same signed helper for the Home grid and the volume slider's side alone.
 // Never take ownership of a user's separately installed Island or preferences.
 fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<Vec<u8>>> {
     use oneios_fwprep::plistx::{dict, marshal_binary, s, unmarshal};
@@ -3647,8 +3658,8 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
     let managed = env.get("ONEIOS_HOME_GRID_ONLY").and_then(|v| v.as_string()) == Some("1");
     let model = match install {
         IslandInstall::Manual(model) => Some(model),
-        IslandInstall::Home { model, installed } => {
-            let eligible = model.filter(|m| home_grid_model(m));
+        IslandInstall::Home { model, installed, grid, volume } => {
+            let eligible = model.filter(|m| layout_model(m, grid, volume));
             if !managed
                 && (eligible.is_none()
                     || installed
@@ -3677,9 +3688,16 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
     } else {
         env.remove("ONEIOS_ULTRA_MODEL");
     }
-    if matches!(install, IslandInstall::Home { .. }) {
+    if let IslandInstall::Home { grid, volume, .. } = install {
         env.insert("ONEIOS_HOME_GRID_ONLY".into(), s("1"));
-        env.insert("ONEIOS_HOME_GRID".into(), s(if model.is_some() { "1" } else { "0" }));
+        let grid = grid && model.is_some_and(home_grid_model);
+        env.insert("ONEIOS_HOME_GRID".into(), s(if grid { "1" } else { "0" }));
+        // The helper moves the slider unless told not to, so a manually installed one does too.
+        if volume {
+            env.remove("ONEIOS_VOLUME_RIGHT");
+        } else {
+            env.insert("ONEIOS_VOLUME_RIGHT".into(), s("0"));
+        }
     } else if managed {
         env.remove("ONEIOS_HOME_GRID_ONLY");
     }
@@ -5271,8 +5289,10 @@ esac
         let initial = dict([("KEEP", s("yes")), (key, s("/other"))]);
         let sb = dict([("Label", s("com.apple.SpringBoard")), ("EnvironmentVariables", initial)]);
         let original = marshal_binary(&dict([("LaunchDaemons", dict([("sb", sb)]))])).unwrap();
-        let home =
-            |bytes: &[u8], model, installed| configure_island(bytes, IslandInstall::Home { model, installed }).unwrap();
+        let with = |bytes: &[u8], model, installed, grid, volume| {
+            configure_island(bytes, IslandInstall::Home { model, installed, grid, volume }).unwrap()
+        };
+        let home = |bytes: &[u8], model, installed| with(bytes, model, installed, true, true);
         let model = Some("SM-S928B");
         assert!(home(&original, None, false).is_none());
         assert!(home(&original, Some("SM-S938B"), false).is_none());
@@ -5298,6 +5318,23 @@ esac
         let stock = home(&active, None, true).unwrap();
         check(&stock, "/other", "0");
         assert_eq!(home(&stock, model, true).unwrap(), active);
+        // The volume slider alone still needs the helper on an S24 Ultra. Each setting turns off only its own part.
+        let volume_env = |bytes: &[u8]| {
+            let plist = unmarshal(bytes).unwrap();
+            let jobs = plist.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap();
+            let env = jobs["sb"].as_dictionary().unwrap()["EnvironmentVariables"].as_dictionary().unwrap();
+            env.get("ONEIOS_VOLUME_RIGHT").cloned()
+        };
+        assert_eq!(volume_env(&active), None);
+        let slider = with(&active, model, true, false, true).unwrap();
+        check(&slider, &format!("/other:{ISLAND_LIB}"), "0");
+        assert_eq!(volume_env(&slider), None);
+        let left = with(&active, model, true, true, false).unwrap();
+        check(&left, &format!("/other:{ISLAND_LIB}"), "1");
+        assert_eq!(volume_env(&left), Some(s("0")));
+        check(&with(&left, model, true, false, false).unwrap(), "/other", "0");
+        assert_eq!(home(&left, model, true).unwrap(), active);
+        assert!(with(&original, Some("Mi A3"), false, false, true).is_none());
         assert!(session_flag("", "ikernel-home-grid", true).unwrap());
         assert!(session_flag("ikernel-home-grid=2", "ikernel-home-grid", true).is_err());
         assert!(!session_flag("ikernel-home-grid=1\nikernel-home-grid=0", "ikernel-home-grid", true).unwrap());

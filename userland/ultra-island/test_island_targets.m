@@ -7,6 +7,8 @@
 #include "ultra_island_geometry.h"
 
 typedef unsigned long NSUInteger;
+typedef long NSInteger;
+typedef double CGFloat;
 typedef struct CGSize { double width, height; } CGSize;
 typedef struct UIEdgeInsets { double top, left, bottom, right; } UIEdgeInsets;
 
@@ -168,6 +170,68 @@ static CGRect CGRectMake(double x, double y, double width, double height)
 @implementation WrongMetrics
 @end
 
+@interface VolumeSlider : IslandObject @end
+@implementation VolumeSlider
+- (BOOL)positionsAtTrailingEdgeForInterfaceOrientation:(NSInteger)orientation { (void)orientation; return NO; }
+- (CGFloat)majorAxisCenterWithButtons:(CGFloat)buttons forInterfaceOrientation:(NSInteger)orientation bounds:(CGRect)bounds
+{
+    (void)orientation;
+    (void)bounds;
+    return buttons;
+}
+@end
+/* A changed argument order must leave the slider alone. */
+@interface WrongSlider : VolumeSlider @end
+@implementation WrongSlider @end
+
+static void checkVolumeABI(void)
+{
+    Class slider = objc_getClass("VolumeSlider"), wrong = objc_getClass("WrongSlider");
+    SEL trailing = sel_registerName("positionsAtTrailingEdgeForInterfaceOrientation:");
+    assert(checkedMethod(slider, trailing, @encode(BOOL), @encode(NSInteger)));
+    assert(volumeCenterMethod(slider) && volumeCenterMethod(wrong));
+    assert(!volumeCenterMethod(Nil) && !volumeCenterMethod(objc_getClass("UIView")));
+    SEL center = sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:");
+    assert(class_addMethod(wrong, center, method_getImplementation(volumeCenterMethod(slider)), "dqd{?=dddd}"));
+    assert(!volumeCenterMethod(wrong) && volumeCenterMethod(slider));
+}
+
+@interface SceneCorners : IslandObject @end
+@implementation SceneCorners
+- (CGFloat)topLeft { return 0; }
+- (CGFloat)bottomLeft { return 0; }
+- (CGFloat)bottomRight { return 0; }
+- (CGFloat)topRight { return 0; }
+- (id)initWithTopLeft:(CGFloat)a bottomLeft:(CGFloat)b bottomRight:(CGFloat)c topRight:(CGFloat)d
+{
+    (void)a; (void)b; (void)c; (void)d;
+    return self;
+}
+@end
+@interface SceneHandle : IslandObject @end
+@implementation SceneHandle
+- (id)_sceneCornerRadiusConfigurationForLayoutWindowScene:(id)scene displayIdentity:(id)identity
+                                                isPrimary:(BOOL)primary splitPIPContext:(id)context
+{
+    (void)scene; (void)identity; (void)primary;
+    return context;
+}
+@end
+@interface WrongHandle : SceneHandle @end
+@implementation WrongHandle @end
+
+static void checkSceneCornersABI(void)
+{
+    Class handle = objc_getClass("SceneHandle"), wrong = objc_getClass("WrongHandle");
+    Class corners = objc_getClass("SceneCorners");
+    Method method = sceneCornersMethod(handle, corners);
+    assert(method && sceneCornersMethod(wrong, corners));
+    assert(!sceneCornersMethod(handle, Nil) && !sceneCornersMethod(Nil, corners));
+    assert(!sceneCornersMethod(handle, handle) && !sceneCornersMethod(corners, corners));
+    assert(class_addMethod(wrong, method_getName(method), method_getImplementation(method), "@@:@@@@"));
+    assert(!sceneCornersMethod(wrong, corners) && sceneCornersMethod(handle, corners));
+}
+
 static void checkGridABI(void)
 {
     Class list = objc_getClass("HomeList"), metrics = objc_getClass("HomeMetrics");
@@ -237,6 +301,8 @@ static void checkIdleTransition(UIView *view)
 int main(void)
 {
     checkGridABI();
+    checkVolumeABI();
+    checkSceneCornersABI();
     // Boot 39 created both windows about 2.7 s before the hook was installed.
     // No future viewWillLayoutSubviews or setFrame: is part of this fixture.
     SBSystemApertureViewController *owner = [SBSystemApertureViewController new];

@@ -596,6 +596,105 @@ static void installHomeGrid(void)
     NSLog(@"oneios-home: SpringBoard root layout adapter installed");
 }
 
+static CGFloat (*originalVolumeCenter)(id, SEL, CGFloat, NSInteger, CGRect);
+
+static BOOL volumeTrailing(id controller, SEL selector, NSInteger orientation)
+{
+    (void)controller;
+    (void)selector;
+    return ultra_volume_trailing(orientation);
+}
+
+static CGFloat volumeCenter(id controller, SEL selector, CGFloat buttons, NSInteger orientation, CGRect bounds)
+{
+    CGFloat stock = originalVolumeCenter(controller, selector, buttons, orientation, bounds);
+    if (!ultra_volume_trailing(orientation))
+        return stock;
+    CGFloat center = ultra_volume_center(bounds.size.width, bounds.size.height, stock);
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        NSLog(@"oneios-volume: slider at the right edge of %.0fx%.0f, center %.1f -> %.1f",
+            bounds.size.width, bounds.size.height, stock, center);
+    });
+    return center;
+}
+
+/* The base class answers both questions for every elastic slider (NO, and the iPhone keys' center). SpringBoard already
+ * lays out and slides in a trailing slider from the right. Only the volume slider's own class gets the overrides. */
+static void installVolumeSlider(void)
+{
+    Class slider = objc_getClass("SBElasticVolumeViewController");
+    SEL trailing = sel_registerName("positionsAtTrailingEdgeForInterfaceOrientation:");
+    SEL center = sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:");
+    Method edge = checkedMethod(slider, trailing, @encode(BOOL), @encode(NSInteger));
+    Method axis = volumeCenterMethod(slider);
+    if (!edge || !axis) {
+        NSLog(@"oneios-volume: stock slider retained (class=%d edge=%d center=%d)",
+            slider != Nil, edge != NULL, axis != NULL);
+        return;
+    }
+    originalVolumeCenter = (CGFloat (*)(id, SEL, CGFloat, NSInteger, CGRect))method_getImplementation(axis);
+    installMethod(slider, center, axis, (IMP)volumeCenter);
+    installMethod(slider, trailing, edge, (IMP)volumeTrailing);
+    NSLog(@"oneios-volume: SpringBoard slider adapter installed");
+}
+
+@protocol OneiOSSceneCorners
+@property(nonatomic, readonly) CGFloat topLeft, bottomLeft, bottomRight, topRight;
+- (instancetype)initWithTopLeft:(CGFloat)topLeft bottomLeft:(CGFloat)bottomLeft
+                    bottomRight:(CGFloat)bottomRight topRight:(CGFloat)topRight;
+@end
+
+static Class sceneCornersClass;
+static id (*originalSceneCorners)(id, SEL, id, id, BOOL, id);
+static CGFloat (*screenCornerRadius)(id, SEL);
+
+/* UIKit rounds the keyboard's bottom corners, and everything else concentric with the window, with the radii SpringBoard
+ * puts in the app's scene settings. Those come from a table by screen type (62 for this one), not from MobileGestalt.
+ * Send the panel's own radius instead, the one ikernel put in the registry (ikernel-corner-radius). */
+static id sceneCorners(id handle, SEL selector, id windowScene, id identity, BOOL primary, id splitContext)
+{
+    id result = originalSceneCorners(handle, selector, windowScene, identity, primary, splitContext);
+    if (![result isKindOfClass:sceneCornersClass])
+        return result;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIScreen *screen = UIScreen.mainScreen;
+#pragma clang diagnostic pop
+    CGFloat panel = screen ? screenCornerRadius(screen, sel_registerName("_displayCornerRadius")) : 0;
+    id<OneiOSSceneCorners> stock = result;
+    CGFloat topLeft = ultra_scene_corner(stock.topLeft, panel), topRight = ultra_scene_corner(stock.topRight, panel);
+    CGFloat bottomLeft = ultra_scene_corner(stock.bottomLeft, panel);
+    CGFloat bottomRight = ultra_scene_corner(stock.bottomRight, panel);
+    if (topLeft == stock.topLeft && topRight == stock.topRight && bottomLeft == stock.bottomLeft &&
+        bottomRight == stock.bottomRight)
+        return result;
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        NSLog(@"oneios-corners: app scenes %.1f -> %.1f", stock.bottomLeft, bottomLeft);
+    });
+    return [(id<OneiOSSceneCorners>)[sceneCornersClass alloc] initWithTopLeft:topLeft bottomLeft:bottomLeft
+                                                                  bottomRight:bottomRight topRight:topRight];
+}
+
+static void installSceneCorners(void)
+{
+    Class handle = objc_getClass("SBDeviceApplicationSceneHandle");
+    Class corners = objc_getClass("BSCornerRadiusConfiguration");
+    Method method = sceneCornersMethod(handle, corners);
+    Method radius = checkedMethod(UIScreen.class, sel_registerName("_displayCornerRadius"), @encode(CGFloat), NULL);
+    if (!method || !radius) {
+        NSLog(@"oneios-corners: stock scene corners retained (handle=%d corners=%d method=%d radius=%d)",
+            handle != Nil, corners != Nil, method != NULL, radius != NULL);
+        return;
+    }
+    sceneCornersClass = corners;
+    screenCornerRadius = (CGFloat (*)(id, SEL))method_getImplementation(radius);
+    originalSceneCorners = (id (*)(id, SEL, id, id, BOOL, id))method_getImplementation(method);
+    installMethod(handle, method_getName(method), method, (IMP)sceneCorners);
+    NSLog(@"oneios-corners: SpringBoard scene adapter installed");
+}
+
 static void installHooks(void)
 {
     targets = islandTargets();
@@ -684,6 +783,9 @@ static void initialize(void)
         }
         if (ultra_home_grid_enabled(model, getenv("ONEIOS_HOME_GRID")))
             installHomeGrid();
+        if (ultra_volume_enabled(model, getenv("ONEIOS_VOLUME_RIGHT")))
+            installVolumeSlider();
+        installSceneCorners();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");
         if (gridOnly && !strcmp(gridOnly, "1"))
             return;

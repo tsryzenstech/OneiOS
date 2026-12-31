@@ -25,6 +25,7 @@ use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::gpu_warmup;
+use super::host_look;
 use super::options::{self, GpuEngine, GuestOs, InputModeSetting, Panel, RefreshSource, Resources, Settings};
 use super::realtime::{self, Policy, Throttle};
 use super::supervisor::{self, End};
@@ -753,17 +754,18 @@ pub fn main(config: &Config) -> i32 {
     let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
     let s25_ultra = onebridges::thermal::is_s25_ultra(&facts);
     let model = facts.model;
-    let ultra = [("SM-S928", "Galaxy S24 Ultra"), ("SM-S938", "Galaxy S25 Ultra"), ("SM-S948", "Galaxy S26 Ultra")];
-    let s24_or_ultra = ultra.iter().any(|(prefix, _)| model.starts_with(*prefix));
+    let ultra_name = host_look::marketing_name(&model);
     let physical_mm = display::panel_physical_mm();
     if !is_macos {
-        plan.ppi = s.effective_ppi(panel, physical_mm, s24_or_ultra);
+        plan.ppi = s.effective_ppi(panel, physical_mm, ultra_name.is_some());
     }
-    let device = ultra
-        .iter()
-        .find(|(prefix, _)| model.starts_with(*prefix))
-        .map(|(_, name)| format!("{name} ({model})"))
-        .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
+    let device = ultra_name.map(|name| format!("{name} ({model})")).unwrap_or_else(|| {
+        if model.is_empty() {
+            config.host_device.clone()
+        } else {
+            model.clone()
+        }
+    });
     let return_hook = (!config.session.is_empty()).then(|| {
         let session = Path::new(&config.session).to_owned();
         ReturnHook(Arc::new(move || control_link::request_session_return(&session)))
@@ -949,6 +951,7 @@ pub fn main(config: &Config) -> i32 {
             scanout_mode: (width, height),
             gpu_engine: resolved_gpu.engine,
             sapd: sapd.is_some(),
+            model: model.clone(),
         },
         &bridge,
     );
@@ -1166,6 +1169,8 @@ struct ChildrenPlan {
     scanout_mode: (u32, u32),
     gpu_engine: GpuEngine,
     sapd: bool,
+    /// `ro.product.model`
+    model: String,
 }
 
 fn balanced_iphone_layout(profile: &str, resolution: crate::config::DisplayResolution) -> bool {
@@ -1184,7 +1189,7 @@ fn run_children(
     children: ChildrenPlan,
     bridge: &Arc<Bridge>,
 ) -> i32 {
-    let ChildrenPlan { guest_os, display: plan, scanout_mode, gpu_engine, sapd } = children;
+    let ChildrenPlan { guest_os, display: plan, scanout_mode, gpu_engine, sapd, model } = children;
     let panel = plan.panel;
     let turn = plan.scanout_turn;
     let b = Arc::clone(bridge);
@@ -1318,6 +1323,9 @@ fn run_children(
     }
     features_env(&mut ik_env, s);
     phone_ui_env(&mut ik_env, profile, s);
+    if guest_os == GuestOs::Ios {
+        host_look::env(&mut ik_env, &model, s);
+    }
     let boot_guard = springboard_startup_guard(profile, guest_os, &config.boot_args);
     set_env_var(&mut ik_env, "ONEIOS_S25_FE_BOOT_GUARD", if boot_guard { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
