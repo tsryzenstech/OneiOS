@@ -19,6 +19,9 @@ SELF=/system/bin/oneios-treble-init
 EMBEDDED=/system/etc/oneios/runtime
 TICK=5
 GRACE=20
+# iOS starts at 62 % of the CPU's top clock for this many looks (40 s), as after the switch: without it the chip went to
+# 95 C before the first frame (docs/port-handoff/ikernel-thermal-efficiency.md). standalone-boot-pace=0 turns it off.
+PACE_LOOKS=8
 # How often a held service looks at the battery before it ends; 0 is until the phone goes off.
 HOLD_LOOKS=0
 
@@ -92,7 +95,8 @@ else
 fi
 if [ -n "$base" ]; then
 	cd "$base" && mkdir -p "$base/data" "$base/session/tmp" && chmod 0700 "$base/data" "$base/session/tmp" || exit 70
-	# init may have put the service in a restricted group: iOS gets every core and no clamp.
+	# init may have put the service in a restricted group: iOS gets every core and no clamp. The cgroup v2 group stays
+	# init's: that is how init ends iOS with the service, and this kernel has no memory.swap.max for a group of our own.
 	echo $$ 2>/dev/null >/dev/cpuset/cgroup.procs
 	echo $$ 2>/dev/null >/dev/cpuctl/cgroup.procs
 	# This service is exempt from the OOM killer, iOS is what goes first.
@@ -149,7 +153,7 @@ level_of() { # <reading> <first> <second> <third threshold>
 	elif [ "$1" -ge "$2" ]; then echo 1
 	else echo 0; fi
 }
-bat_level=0 bat_low=0 case_level=0 case_low=0 cap_written=100
+bat_level=0 bat_low=0 case_level=0 case_low=0 cap_written=100 pace=0
 cpu_cap() { # <battery> <case>: both in tenths of a degree
 	new=$(level_of "$1" 500 520 $STOP_AT)
 	if [ "$new" -gt $bat_level ]; then bat_level=$new bat_low=0
@@ -166,14 +170,34 @@ cpu_cap() { # <battery> <case>: both in tenths of a degree
 	case $bat_level in 0) cap=100 ;; 1) cap=80 ;; *) cap=60 ;; esac
 	case $case_level in 0) case_cap=100 ;; 1) case_cap=80 ;; 2) case_cap=65 ;; *) case_cap=50 ;; esac
 	[ $case_cap -ge $cap ] || cap=$case_cap
+	why=""
+	if [ $pace -gt 0 ]; then
+		pace=$((pace - 1))
+		[ $cap -le 62 ] || cap=62 why=", iOS is starting"
+	fi
+	[ $cap != 100 ] || release_limit
 	[ $cap != $cap_written ] || return 0
 	for policy in "$SYS"/devices/system/cpu/cpufreq/policy*; do
 		top=$(read_node "$policy/cpuinfo_max_freq" 0)
 		[ "$top" -gt 0 ] || continue
 		echo $((top / 100 * cap)) 2>/dev/null >"$policy/scaling_max_freq"
 	done
-	say "CPU cap $cap % (battery $1, case $2, tenths of a degree)"
+	say "CPU cap $cap % (battery $1, case $2, tenths of a degree$why)"
 	cap_written=$cap
+}
+# Samsung's camera library can leave a ceiling for every core behind (1.8 GHz). One UI's framework lifts it, here nobody.
+release_limit() {
+	limit=$SYS/devices/system/cpu/cpufreq_limit/cpufreq_max_limit
+	ceiling=$(read_node "$limit" 0)
+	[ "$ceiling" -gt 0 ] || return 0
+	echo -1 2>/dev/null >"$limit" && say "Samsung's CPU ceiling $ceiling released"
+}
+# As after the switch: the lowest clock of each cluster is the hardware's, not what Android's boot scripts chose.
+lowest_clocks() {
+	for policy in "$SYS"/devices/system/cpu/cpufreq/policy*; do
+		low=$(read_node "$policy/cpuinfo_min_freq" 0)
+		[ "$low" = 0 ] || echo "$low" 2>/dev/null >"$policy/scaling_min_freq"
+	done
 }
 
 session_pid() { read_node "$SESSION/xnuhost.pid" 0; }
@@ -202,6 +226,31 @@ end_namespace() {
 		kill -KILL "${proc##*/}" 2>/dev/null
 	done
 	session_ns=""
+}
+# xnuhost undoes these when it ends by itself. After a SIGKILL nobody else does: a lit flash LED, which heats a phone
+# whose iOS was stopped for the heat, the hotspot's password file, and its firewall rules with forwarding left on
+# (hotspot_leftovers in oneios_return.sh).
+clean_up() {
+	for led in "$SYS"/class/leds/led:switch_*/brightness "$SYS/class/camera/flash/rear_flash"; do
+		[ "$(read_node "$led" 0)" = 0 ] || { echo 0 2>/dev/null >"$led" && say "flash LED turned off"; }
+	done
+	rm -rf "$STAGE/data/ikernel-scratch/hotspot"
+	iptables -w 5 -S oneios_hs_in >/dev/null 2>&1 || return 0 # made first and removed last
+	ip -4 rule del to 172.20.10.0/28 lookup 210 pref 16013 2>/dev/null
+	ip -4 rule del to 172.20.11.0/28 lookup 210 pref 16013 2>/dev/null
+	ip -4 route flush table 210 2>/dev/null
+	for rule in "filter INPUT in -i swlan0" "filter FORWARD fwd -i swlan0" "filter FORWARD fwd -o swlan0" \
+		"mangle FORWARD mss -i swlan0" "mangle FORWARD mss -o swlan0" "nat POSTROUTING nat"; do
+		# shellcheck disable=SC2086
+		set -- $rule
+		table=$1 chain=$2 own=oneios_hs_$3
+		shift 3
+		iptables -w 5 -t "$table" -D "$chain" "$@" -j "$own" 2>/dev/null
+		iptables -w 5 -t "$table" -F "$own" 2>/dev/null
+		iptables -w 5 -t "$table" -X "$own" 2>/dev/null
+	done
+	echo 0 2>/dev/null >"$PROC/sys/net/ipv4/ip_forward"
+	say "hotspot rules of a killed session removed"
 }
 
 trap 'stop_ios "the service was asked to stop"; exit 0' TERM
@@ -240,6 +289,8 @@ sync
 echo 3 2>/dev/null >$PROC/sys/vm/drop_caches
 echo 0 2>/dev/null >$PROC/sys/vm/swappiness
 echo advise 2>/dev/null >"$SYS/kernel/mm/transparent_hugepage/shmem_enabled"
+lowest_clocks
+clean_up
 
 # The end of a session wakes the loop below through this pipe, a $TICK second timeout does otherwise.
 rm -f "$CTL/standalone.end"
@@ -281,6 +332,8 @@ while :; do
 	[ ! -f "$XLOG" ] || mv -f "$XLOG" "$LOGS/xnuhost.prev.log"
 	record "launching xnuhost (engine=ikernel, standalone s24u, $how, runtime $runtime)"
 	say "starting iOS ($how, runtime $runtime, start $((failed + 1)))"
+	[ "$(conf_get standalone-boot-pace)" = 0 ] || pace=$PACE_LOOKS
+	cpu_cap "$(battery_temp)" "$(read_node "$BATTERY/lrp" 0)"
 	(
 		if [ $how = --inner ]; then unshare -m /system/bin/sh $SELF --inner "$runtime"
 		else /system/bin/sh $SELF --plain "$runtime"; fi </dev/null >"$XLOG" 2>&1 3>&-
@@ -314,6 +367,7 @@ while :; do
 	was_ready=0
 	[ ! -f "$SESSION/ready" ] || was_ready=1
 	end_namespace
+	clean_up
 	say "xnuhost ended with $rc (ready $was_ready, reason ${ended:-its own})"
 	record "xnuhost exited (engine=ikernel, rc=$rc)"
 
