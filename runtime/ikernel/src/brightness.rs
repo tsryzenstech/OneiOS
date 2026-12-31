@@ -1937,6 +1937,12 @@ pub fn current_als_millilux() -> u32 {
     current_snapshot().als_millilux
 }
 
+/// The panel's top luminance as xnuhost reports it.
+pub fn panel_max_nits() -> u32 {
+    ensure_synced();
+    current_snapshot().max_nits
+}
+
 /// Full atomic snapshot of the current brightness and ALS state.
 pub fn current_snapshot() -> Snapshot {
     let sh = shared_ptr();

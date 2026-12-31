@@ -5444,6 +5444,12 @@ host-tested only. Check the first visible frame and slider response on both phon
   panel's own luminance is in the display helper's `panel colour mode ...; HDR types ..., luminance max ...` line (not
   read yet); EDR keys for this service wait for that number and the half-float path
   (`kernel/patches/oneios-hosted/display/README.md`, "Colour, depth and the panel").
+- **iKernel promises no EDR either (24C69, 2026-12-31).** The prepared registry carries the iPhone's `EDRPotentialHeadroom`
+  8.0 and `edr-max-nits` 1600. CoreBrightness then engaged HDR (`HDR.State=Engaged`, headroom 1.2 at rest, up to 8 with
+  Camera open) and plain white was drawn that much darker, while the panel stayed at the plain level: the whole screen
+  went dark with Camera and for a while after it. `limit_edr_headroom` (`runtime/ikernel/src/iokit.rs`) now sets both on
+  `backlight` and `exbright` to what the 8-bit path does, 1.0 and the panel's nits. Seen on the S24 Ultra: white is full
+  white in Camera and on Home, and iOS logs no `EDRHeadroomRequest`.
 
 ## 7b. Touch screen and buttons (fable-hid, 2026-11-11)
 

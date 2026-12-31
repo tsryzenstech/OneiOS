@@ -2465,6 +2465,9 @@ fn build_registry() {
         add_compass_motion();
     }
     add_backlight();
+    if identity::phone() {
+        limit_edr_headroom(building_nodes(), crate::brightness::panel_max_nits());
+    }
     add_gnss();
     add_baseband();
     add_codec();
@@ -2475,6 +2478,20 @@ fn build_registry() {
         car_touch::add_slot();
     }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
+}
+
+/// The iPhone's panel promises 8 times the light of plain white for HDR. iOS then draws plain white darker by the headroom
+/// in use and expects the panel to make up for it. Ours stays at the plain level (`brightness.rs`) and the picture has 8
+/// bits, so the whole screen went dark whenever a page asked for HDR: Camera does, and it lasted after leaving it. Say
+/// what the panel path does, as `IOMFB_SEL_GET_BRIGHTNESS_CAPABILITIES` already answers: no headroom.
+fn limit_edr_headroom(nodes: &mut [Node], max_nits: u32) {
+    for n in nodes.iter_mut().filter(|n| n.name == b"backlight" || n.name == b"exbright") {
+        for (key, fixed16) in [(&b"EDRPotentialHeadroom"[..], 1u32 << 16), (b"edr-max-nits", max_nits << 16)] {
+            if n.props.dict.iter().any(|(k, _)| k == key) {
+                set_prop(&mut n.props, key, vbytes(&fixed16.to_le_bytes()));
+            }
+        }
+    }
 }
 
 fn read_backlight(props: &mut Value) {
@@ -9714,6 +9731,31 @@ mod tests {
             assert_eq!(core::slice::from_raw_parts(page.cast::<u8>(), expected.len()), expected);
             assert_eq!(libc::munmap(page, len), 0);
         }
+    }
+
+    #[test]
+    fn the_panel_promises_no_hdr_headroom() {
+        let node = |name: &[u8], keys: &[&[u8]]| {
+            let mut n = Node { name: name.to_vec(), ..Default::default() };
+            n.props.t = T::kDict;
+            for key in keys {
+                set_prop(&mut n.props, key, vbytes(&(8u32 << 16).to_le_bytes()));
+            }
+            n
+        };
+        let edr: &[&[u8]] = &[b"EDRPotentialHeadroom", b"edr-max-nits", b"EDRReferenceHeadroom"];
+        let mut nodes = [node(b"backlight", edr), node(b"exbright", &edr[..1]), node(b"disp0", edr)];
+        limit_edr_headroom(&mut nodes, 500);
+        let read = |n: &Node, key: &[u8]| {
+            n.props
+                .dict
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| u32::from_le_bytes(v.s[..].try_into().unwrap()) >> 16)
+        };
+        assert_eq!(edr.iter().map(|k| read(&nodes[0], k)).collect::<Vec<_>>(), [Some(1), Some(500), Some(8)]);
+        assert_eq!(edr.iter().map(|k| read(&nodes[1], k)).collect::<Vec<_>>(), [Some(1), None, None]);
+        assert_eq!(read(&nodes[2], edr[0]), Some(8), "another node keeps its own");
     }
 
     #[test]
