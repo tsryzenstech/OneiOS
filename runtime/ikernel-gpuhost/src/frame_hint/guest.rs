@@ -29,6 +29,16 @@ fn busy_ns(schedstat: &str, run_delay: bool) -> Option<u64> {
         Some(ran)
     }
 }
+/// `delta` of a counter over `dt`, or None if it cannot belong there. The kernel adds a wait for a core only when it
+/// ends, so with `run_delay` a wait that began before the last sample shows up whole in this one: it fills `dt`.
+fn within(delta: u64, dt: i64, run_delay: bool) -> Option<u64> {
+    let dt = u64::try_from(dt).ok()?;
+    if run_delay {
+        Some(delta.min(dt))
+    } else {
+        (delta <= dt).then_some(delta)
+    }
+}
 fn busy(tid: i32, file: &mut Option<File>, run_delay: bool) -> Option<u64> {
     if file.is_none() {
         *file = File::open(format!("/proc/{tid}/schedstat")).ok();
@@ -103,6 +113,7 @@ impl Work {
         if self.apps.is_empty() {
             return 0;
         }
+        let run_delay = self.run_delay;
         let i = self.cursor;
         self.cursor = (i + 1) % self.apps.len();
         let c = &mut self.apps[i];
@@ -116,8 +127,8 @@ impl Work {
                 .zip(sampled)
                 .and_then(|((at, old), ns)| {
                     let dt = now - at;
-                    let delta = ns.checked_sub(old)?;
-                    (dt <= STALE && delta <= dt as u64).then(|| 1024 * delta / dt as u64)
+                    let delta = within(ns.checked_sub(old)?, dt, run_delay)?;
+                    (dt <= STALE).then(|| 1024 * delta / dt as u64)
                 })
                 .unwrap_or(0);
             c.last = Some((now, sampled.unwrap_or(u64::MAX)));
@@ -143,9 +154,7 @@ impl Work {
         if p != period || !(1..=50_000_000).contains(&period) || !(1..=50_000_000).contains(&gap) || gap >= 4 * period {
             return 0;
         }
-        // The clock is read before the counters, so a thread that never slept can show a little more than the gap.
-        let slack = if self.run_delay { 1_000_000 } else { 0 };
-        ns.checked_sub(old).filter(|&d| d <= (gap + slack) as u64).map_or(0, |d| gap.min(d as i64))
+        ns.checked_sub(old).and_then(|d| within(d, gap, self.run_delay)).unwrap_or(0) as i64
     }
 }
 #[test]
@@ -161,6 +170,17 @@ fn waiting_for_a_core_counts_only_when_asked() {
         let mut measure = |t, n| w.measure(t, 8_333_333, |_, _| Some(n));
         assert_eq!((measure(0, 0), measure(SCAN, 400_000_000)), (0, 0));
         assert_eq!(measure(SCAN + 25_000_000, 425_200_000), expected);
+    }
+    // A wait of 30 ms that began 10 ms before the last sample is counted when it ends: the late frame still shows it,
+    // and a thread that is never idle keeps its place in the scan.
+    for (run_delay, expected, active) in [(true, 25_000_000, 12), (false, 0, 0)] {
+        let mut w = Work { run_delay, ..Work::default() };
+        w.members(vec![12]);
+        let mut measure = |t, n| w.measure(t, 8_333_333, |_, _| Some(n));
+        assert_eq!((measure(0, 0), measure(SCAN, SCAN as u64 - 10_000_000)), (0, 0));
+        assert_eq!(measure(SCAN + 25_000_000, SCAN as u64 + 21_000_000), expected);
+        measure(2 * SCAN, 2 * SCAN as u64 + 10_000_000);
+        assert_eq!(w.active(), active);
     }
     // This thread has waited and run: the sum grows no faster than the clock.
     let mut file = None;
