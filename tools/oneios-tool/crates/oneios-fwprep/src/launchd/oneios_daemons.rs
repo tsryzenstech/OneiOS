@@ -108,6 +108,38 @@ fn sapd_job() -> Value {
     ])
 }
 
+const MISD_LABEL: &str = "org.oneios.misd";
+const MISD_JOB: &str = "/System/Library/LaunchDaemons/org.oneios.misd.plist";
+const MISD_PROGRAM: &str = "/usr/libexec/oneios-misd";
+const MISD_BINARY: &str = "usr/libexec/oneios-misd";
+const MISD_LOG: &str = "/private/var/tmp/oneios-misd.log";
+const MISD_SERVICE: &str = "com.apple.MobileInternetSharing";
+
+/// iOS's Internet Sharing service for the host's hotspot (userland/ikernel-misd). Apple's own job of this Mach
+/// service stays pruned: it drives a kernel bridge, pf and bootpd, which iKernel does not have.
+fn misd_job() -> Value {
+    dict([
+        ("Label", s(MISD_LABEL)),
+        ("ProgramArguments", strs(&[MISD_PROGRAM])),
+        ("MachServices", dict([(MISD_SERVICE, b(true))])),
+        ("UserName", s("root")),
+        ("ProcessType", s("Adaptive")),
+        ("RunAtLoad", b(true)),
+        ("KeepAlive", b(true)),
+        ("ThrottleInterval", int(5)),
+        ("StandardErrorPath", s(MISD_LOG)),
+    ])
+}
+
+fn owns_service(daemons: &Dictionary, service: &str) -> bool {
+    daemons.values().any(|job| {
+        job.as_dictionary()
+            .and_then(|j| j.get("MachServices"))
+            .and_then(Value::as_dictionary)
+            .is_some_and(|s| s.contains_key(service))
+    })
+}
+
 fn has_label(daemons: &Dictionary, label: &str) -> bool {
     daemons
         .values()
@@ -188,6 +220,17 @@ pub(super) fn ensure(root: &Path, daemons: &mut Dictionary) -> bool {
         changed = true;
     }
 
+    // Personal Hotspot: present exactly when its binary is staged. A cache that already has an owner of the
+    // service (a user's customization that kept Apple's) is left alone.
+    if root.join(MISD_BINARY).is_file() {
+        if !has_label(daemons, MISD_LABEL) && !owns_service(daemons, MISD_SERVICE) {
+            daemons.insert(MISD_JOB.into(), misd_job());
+            changed = true;
+        }
+    } else if daemons.remove(MISD_JOB).is_some() {
+        changed = true;
+    }
+
     // sapd: mandatory and unconditional. Add it whenever its binary is staged;
     // never gate it on a disable override. Leave an existing job of this label
     // untouched (preserve customization) — its mere presence satisfies "on".
@@ -244,6 +287,27 @@ mod tests {
         std::fs::remove_file(root.join(ANISETTE_BINARY)).unwrap();
         assert!(ensure(root, &mut daemons));
         assert!(!daemons.contains_key(ANISETTE_JOB));
+    }
+
+    #[test]
+    fn misd_serves_internet_sharing_only_while_staged_and_alone() {
+        let tmp = TempDir::new();
+        let root = tmp.path();
+        let mut daemons = Dictionary::new();
+        stage(root, MISD_BINARY);
+        assert!(ensure(root, &mut daemons) && !ensure(root, &mut daemons));
+        let job = daemons[MISD_JOB].as_dictionary().unwrap();
+        assert_eq!(job["ProgramArguments"].as_array().unwrap()[0].as_string(), Some(MISD_PROGRAM));
+        assert_eq!(job["MachServices"].as_dictionary().unwrap()[MISD_SERVICE].as_boolean(), Some(true));
+
+        std::fs::remove_file(root.join(MISD_BINARY)).unwrap();
+        assert!(ensure(root, &mut daemons) && daemons.is_empty());
+
+        stage(root, MISD_BINARY);
+        let stock = "/System/Library/LaunchDaemons/com.apple.MobileInternetSharing.plist";
+        let services = dict([(MISD_SERVICE, b(true))]);
+        daemons.insert(stock.into(), dict([("Label", s(MISD_SERVICE)), ("MachServices", services)]));
+        assert!(!ensure(root, &mut daemons) && daemons.len() == 1, "a kept stock job stays the only owner");
     }
 
     #[test]
