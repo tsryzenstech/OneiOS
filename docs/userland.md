@@ -251,6 +251,19 @@ changes compact geometry and Standard restores the stock layout.
 [S24 Ultra boot 40](port-handoff/island-boot39.md#boot-40-on-s24-ultra) confirmed discovery of both
 covers and exposed repeated opacity updates after charging dismissal. The [Punch Dot follow-up](../userland/ultra-island/README.md#idle-container-and-the-frame-rate-assertion-loop) kept the idle primary at stock geometry when a compact sensor cover was attached. It reduced measured post-drag SpringBoard CPU on the S24 Ultra. Off remains host-tested only.
 
+### Camera and microphone dot on native iKernel
+
+The V54 device tree has `/arm-io/eic`, the exclave indicator controller, with `mil` and `cil` set. SensorAccess
+reads it as "the secure indicator policy is enforced". SpringBoard then asks the exclave for the dot's minimum on
+time (error 46 here, counted as 3 s) and the display pipe for its steady deadline (unknown here, asked again after
+0.1 s). In the S24 Ultra session of 2026-12-31 (24C69) that query ran ten times a second from the first use of the
+Camera app to the end of SpringBoard's log, 88 minutes later, also after the dot was turned off at 09:27:00.
+
+No host has the controller, so iKernel drops the node when it loads `registry.bin` (existing installs need only
+the runtime update) and `fwprep` leaves it out of a new registry. SpringBoard then follows its path for a phone
+without the policy: the steady and minimum on times are 0 and no timer starts. The dot is still turned on and off
+by the sensor activity list, with the same layer. Host-tested only; not booted yet.
+
 ## 4. Daemons: keep, idle, replace, disable (`userland/config/daemons.toml`)
 
 The file holds every label with its reason; `roottweak daemons` prints it. Summary:
