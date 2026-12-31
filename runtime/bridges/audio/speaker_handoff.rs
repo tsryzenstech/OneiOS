@@ -290,6 +290,19 @@ mod tests {
         let end = script.find("AUDIO_DEFERRED=0").unwrap();
         assert!(end < script.find("setprop ctl.start zygote").unwrap());
         let commands = &script[start..end];
+        // The block also waits for the restarted surfaceflinger (301 before, 302 after) and its boot animation.
+        let android = r#"
+            SF_OLD=301 sf_now=302 COMPOSER_SVC=composer
+            pidof() {
+                case "$1" in
+                    audioserver) echo "$svc_pid" ;;
+                    surfaceflinger) echo "$sf_now" ;;
+                esac
+            }
+            wait_found() { [ "$1" = SurfaceFlinger ]; }
+            say() { :; }
+            sleep() { :; }
+        "#;
         for (initial_state, initial_pid, expected_cmd) in
             [("running", "101", "ctl.restart"), ("stopped", "", "ctl.start")]
         {
@@ -303,10 +316,10 @@ mod tests {
                         init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                     esac
                 }}
-                pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
-                sleep() {{ :; }}
+                {android}
                 failsafe() {{ exit 9; }}
                 setprop() {{
+                    case "$1:$2" in service.bootanim.exit:0|ctl.start:bootanim) return ;; esac
                     [ "$2" = audioserver ] || exit 1
                     seen_cmd="$1"
                     case "$1:$svc_state:$live" in
@@ -325,8 +338,11 @@ mod tests {
             );
         }
         // If audioserver keeps its old PID instead of restarting, the script must failsafe before zygote.
-        let stuck_sim = format!(
-            r#"
+        // The same for a surfaceflinger that did not restart.
+        for (surfaceflinger, reason) in [(302, "audioserver did not restart"), (301, "surfaceflinger did not restart")]
+        {
+            let stuck_sim = format!(
+                r#"
             svc_state=running svc_pid=101
             getprop() {{
                 case "$1" in
@@ -334,18 +350,18 @@ mod tests {
                     init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
                 esac
             }}
-            pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
-            sleep() {{ :; }}
-            failsafe() {{ exit 42; }}
+            {android}
+            sf_now={surfaceflinger}
+            failsafe() {{ echo "$1"; exit 42; }}
             setprop() {{ :; }}
             {commands}
             exit 0
         "#
-        );
-        assert_eq!(
-            std::process::Command::new("sh").args(["-c", &stuck_sim]).env_clear().status().unwrap().code(),
-            Some(42)
-        );
+            );
+            let result = std::process::Command::new("sh").args(["-c", &stuck_sim]).env_clear().output().unwrap();
+            assert_eq!(result.status.code(), Some(42));
+            assert!(String::from_utf8(result.stdout).unwrap().contains(reason), "{reason}");
+        }
     }
     #[test]
     fn refuse_unconfirmed_muted_or_invalid_snapshots() {
