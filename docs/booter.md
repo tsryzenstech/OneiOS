@@ -3001,6 +3001,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
+| `ikernel-hotspot` | `auto` | `auto\|0\|1`: [Personal Hotspot](hardware.md#native-ikernel-personal-hotspot) on the phone's Wi-Fi chip. `auto` offers it on `SM-S928*` with an iOS guest; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |
 | `ikernel-log-only` | empty | ikernel's `--only PROG,PROG` list: the `ikernel-log` detail kinds (`trap`, `enter`, `vm`, `path`, `caller`, `mach`, `launch`, `memorystatus`) apply to these programs alone; every other program keeps only the always-on lines, so a single guest program (for example `fairplayd.H2`) can be traced without flooding the log |
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
@@ -3185,6 +3186,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   During [Bluetooth initialization](native-runtime.md#settings-and-bluetooth-power-changes-on-24c69),
   xnuhost watches the guest socket for hangup. Closing the session waits
   up to 250 ms for an outstanding Reset without sending a duplicate.
+- `wifi.sock` operations 21 to 24 are [Personal Hotspot](hardware.md#native-ikernel-personal-hotspot): state, start,
+  stop and hidden name. A host without it answers `-EOPNOTSUPP`, and iKernel then refuses `HOST_AP_MODE` as before.
 - Native network (`net_uplink.rs`) reports [Wi-Fi association](hardware.md#native-wi-fi-join-results)
   as soon as the supplicant completes the join. The worker checks the selection
   number on every queued callback. It also checks for a newer request when

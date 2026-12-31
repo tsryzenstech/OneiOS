@@ -205,7 +205,9 @@ pub struct BtConfig {
 #[derive(Debug, Default)]
 pub(super) struct RadioCoex {
     pub(super) infra: std::sync::atomic::AtomicU16,
-    pub(super) awdl_active: AtomicBool,
+    awdl_active: AtomicBool,
+    awdl_gate: Mutex<()>,
+    awdl_idle: std::sync::Condvar,
 }
 
 unsafe extern "C" {
@@ -213,6 +215,20 @@ unsafe extern "C" {
 }
 
 impl RadioCoex {
+    pub(super) fn set_awdl(&self, active: bool) {
+        let _gate = self.awdl_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.awdl_active.store(active, Ordering::Release);
+        self.awdl_idle.notify_all();
+    }
+
+    /// Waits until AWDL has left the radio; false when it has not in this long.
+    pub(super) fn wait_awdl_idle(&self, timeout: std::time::Duration) -> bool {
+        let gate = self.awdl_gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let busy = |_: &mut ()| self.awdl_active.load(Ordering::Acquire);
+        let waited = self.awdl_idle.wait_timeout_while(gate, timeout, busy);
+        !waited.unwrap_or_else(std::sync::PoisonError::into_inner).1.timed_out()
+    }
+
     fn shape(&self, packet: &mut [u8]) {
         let [lo, hi, length, params @ ..] = packet else { return };
         let opcode = u16::from_le_bytes([*lo, *hi]);
@@ -1361,7 +1377,7 @@ mod tests {
         let mut scan = command;
         coex.shape(&mut scan);
         assert_eq!(scan, command);
-        coex.awdl_active.store(true, Ordering::Release);
+        coex.set_awdl(true);
         coex.shape(&mut scan);
         assert_eq!(&scan[4..8], &[64, 0, 16, 0]);
         coex.infra.store(2437, Ordering::Release);
