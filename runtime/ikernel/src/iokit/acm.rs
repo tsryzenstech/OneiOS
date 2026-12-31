@@ -523,7 +523,7 @@ mod tests {
         use crate::{bsd_sysctl, ipc, shm, vm};
         use std::sync::atomic::Ordering;
 
-        let _registry = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -774,7 +774,7 @@ mod tests {
 
         // Pre-existing macOS AppleCredentialManager node (name == "AppleCredentialManager", !local)
         // must dispatch through ACM open + method handlers cleanly.
-        let _registry = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -855,7 +855,7 @@ mod tests {
         use crate::{bsd_sysctl, ipc, shm, vm};
         use std::sync::atomic::Ordering;
 
-        let _registry = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);

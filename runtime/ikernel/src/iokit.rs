@@ -9683,7 +9683,7 @@ mod tests {
 
     // Called by the isolated IOSurface fork fixture while its state page is live.
     pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         REGISTRY_READY.store(true, Ordering::Release);
         let node = g_nodes().len() as c_int;
         building_nodes().push(Node { cls: b"IOSurfaceRoot".to_vec(), ..Default::default() });
@@ -9760,7 +9760,7 @@ mod tests {
 
     #[test]
     fn the_compass_reports_its_motion_on_both_services() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         // SAFETY: the registry fixture serializes the users of both.
@@ -10001,7 +10001,7 @@ mod tests {
     #[test]
     fn bootuuid_matches_the_mac_system_volume_or_reports_absence() {
         use crate::trap::{Ctx, Sys};
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::mem::replace(building_registry(), Registry::empty());
         let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
         let name = b"kern.bootuuid";
@@ -10138,7 +10138,7 @@ mod tests {
 
     #[test]
     fn concurrent_readers_see_only_the_finished_registry() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::mem::replace(building_registry(), Registry::empty());
         let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
         let builds = AtomicUsize::new(0);
@@ -10198,7 +10198,7 @@ mod tests {
 
     #[test]
     fn partition_lookup_finds_only_the_iphone_boot_provider() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut tree = Registry::empty();
         tree.g_nodes = vec![
             Node { parent: -1, planes: 3, children: vec![1, 3], ..Node::default() },
@@ -10239,7 +10239,7 @@ mod tests {
             let bytes = std::fs::read(path).unwrap();
             let mut root = Value::default();
             assert!(BinParser::new(&bytes).parse(&mut root));
-            let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+            let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let saved = std::mem::replace(building_registry(), Registry::empty());
             add_node(&root, -1);
             std::mem::replace(building_registry(), saved).g_nodes
@@ -10283,7 +10283,7 @@ mod tests {
 
     #[test]
     fn concurrent_registry_replies_keep_their_own_bytes_until_ipc_copies_them() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut tree = Registry::empty();
         const READERS: usize = 4;
         for i in 0..READERS {
@@ -10330,7 +10330,7 @@ mod tests {
 
     #[test]
     fn concurrent_opens_keep_stable_connection_and_iterator_numbers() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -10521,7 +10521,7 @@ mod tests {
     #[test]
     fn baseband_pci_control_and_qmux_discovery_through_iokit() {
         use crate::baseband::{self, ServiceKind};
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -11067,7 +11067,7 @@ mod tests {
 
     #[test]
     fn serve_version_and_user_clients() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         REGISTRY_READY.store(true, Ordering::Release);
         // Build a synthetic registry + connections for deterministic host testing.
         let base = g_nodes().len() as c_int;
@@ -11633,7 +11633,7 @@ mod tests {
 
     #[test]
     fn iomfb_selector_72_vsync_register_unregister_and_relbuf_unsupported() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         REGISTRY_READY.store(true, Ordering::Release);
         let idx = g_nodes().len() as c_int;
         let mut disp = Node::default();
@@ -11844,7 +11844,7 @@ mod tests {
 
     #[test]
     fn prunes_unbacked_ext_display_subsystem_keeping_backed_disp0() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
         let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
@@ -11919,7 +11919,7 @@ mod tests {
 
     #[test]
     fn aod_runtime_update_restores_missing_product_and_power_defaults_only_on_supported_phones() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_root = reg().g_dt_root;
         let node = |name: &[u8], parent, children| Node {
             name: name.to_vec(),
@@ -11964,7 +11964,7 @@ mod tests {
 
     #[test]
     fn sanitize_audio_capture_strips_spatial_capture_from_product_only() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_root = reg().g_dt_root;
         let mut product = Node::default();
         product.name = b"product".to_vec();
@@ -11984,7 +11984,7 @@ mod tests {
 
     #[test]
     fn sanitize_display_services_strips_stale_primary_and_keeps_main_display_backed() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_nodes = reg().g_nodes.clone();
         let saved_dt_root = reg().g_dt_root;
         let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
@@ -12055,7 +12055,7 @@ mod tests {
 
     #[test]
     fn wifi_io80211_interface_matches_by_iointerfacename_and_serves_userclient_bind() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_nodes = reg().g_nodes.clone();
         let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
 
@@ -12129,7 +12129,7 @@ mod tests {
 
     #[test]
     fn iomfb_set_matrix_decodes_s31_32_and_dispatches_to_hostlink() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         hostlink::init();
@@ -12261,7 +12261,7 @@ mod tests {
 
     #[test]
     fn ambient_light_service_properties_report_interval_and_xyz_delivery() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         hostlink::init();
@@ -12384,7 +12384,7 @@ mod tests {
 
     #[test]
     fn gpu_parent_exposes_pci_ids_without_leaking_to_siblings() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -12546,7 +12546,7 @@ mod tests {
 
     #[test]
     fn nativemetal_publishes_agx_accelerator_on_ioacceleratores() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -12636,7 +12636,7 @@ mod tests {
 
     #[test]
     fn macos_display_timing_publishes_max_src_pixels_and_preserves_single_layer() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_pw = g_panel_width.swap(3120, Ordering::AcqRel);
         let saved_ph = g_panel_height.swap(1440, Ordering::AcqRel);
         let saved_ppi = g_panel_ppi.swap(227, Ordering::AcqRel);
@@ -12682,7 +12682,7 @@ mod tests {
 
     #[test]
     fn get_display_area_returns_height_and_width_in_inches() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
@@ -12793,7 +12793,7 @@ mod tests {
 
     #[test]
     fn macos_block_storage_driver_exposes_recorded_io_statistics() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
@@ -12837,7 +12837,7 @@ mod tests {
 
     #[test]
     fn inject_platform_identity_populates_platform_and_devicetree_properties() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
         let saved_reg = std::mem::replace(building_registry(), Registry::empty());
         // SAFETY: serialized under REGISTRY_TEST_LOCK.
@@ -12900,7 +12900,7 @@ mod tests {
 
     #[test]
     fn macos_scroll_wheel_trackpad_pointer_and_keyboard_routing() {
-        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);
