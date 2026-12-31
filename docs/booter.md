@@ -3000,6 +3000,7 @@ process exits. Explicit personas retain their assigned value.
 | `decoder-av1-seq` | 1 on `galaxy-s25-ultra`, 0 elsewhere | The native codec socket starts the same [AV1 helper](hardware.md#galaxy-s25-ultra-av1-playback) as hosted XNU. The setting leaves the advertised codecs unchanged. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
+| `ikernel-volume-right` | `1` | read by V54 guest preparation: the volume slider at the right edge on `SM-S928*` ([Ultra helper](../userland/ultra-island/README.md#volume-slider)). `0` keeps it at the left |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |
 | `ikernel-log-only` | empty | ikernel's `--only PROG,PROG` list: the `ikernel-log` detail kinds (`trap`, `enter`, `vm`, `path`, `caller`, `mach`, `launch`, `memorystatus`) apply to these programs alone; every other program keeps only the always-on lines, so a single guest program (for example `fairplayd.H2`) can be traced without flooding the log |

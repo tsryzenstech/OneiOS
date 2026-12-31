@@ -46,6 +46,26 @@ static BOOL homeGridMethods(Class list, Class metrics)
         checkedMethod(metrics, sel_registerName("setIconInsets:"), @encode(void), @encode(UIEdgeInsets));
 }
 
+/* majorAxisCenterWithButtons:forInterfaceOrientation:bounds: takes a struct and returns a double, so every type counts. */
+static Method volumeCenterMethod(Class slider)
+{
+    static const char *const arguments[] = {@encode(CGFloat), @encode(NSInteger), @encode(CGRect)};
+    Method method = slider ? class_getInstanceMethod(slider,
+        sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:")) : NULL;
+    if (!method || method_getNumberOfArguments(method) != 5)
+        return NULL;
+    char type[129] = {0};
+    method_getReturnType(method, type, sizeof type - 1);
+    if (!islandTypeMatches(type, @encode(CGFloat)))
+        return NULL;
+    for (unsigned i = 0; i < 3; ++i) {
+        method_getArgumentType(method, i + 2, type, sizeof type - 1);
+        if (!islandTypeMatches(type, arguments[i]))
+            return NULL;
+    }
+    return method;
+}
+
 /* On 24B156 the regular and super-high-level sensor covers belong to the same
  * controller. They need not share a window or have a primary container. */
 typedef struct {

@@ -56,6 +56,26 @@ To disable automatic layout at the next switch, run
 with `oneios-tool phone conf unset ikernel-home-grid`. The automatic update
 leaves a manually installed library in place.
 
+## Volume slider
+
+SpringBoard shows the volume slider at the left edge, beside an iPhone's volume keys. The S24 Ultra has its keys on the
+right. On `SM-S928*` the library overrides two methods on `SBElasticVolumeViewController` alone, after checking their
+type encodings, also with `ONEIOS_HOME_GRID_ONLY=1`:
+
+- `positionsAtTrailingEdgeForInterfaceOrientation:` answers YES in portrait. SpringBoard's own layout then puts the slider
+  10 points from the right edge and slides it in from there. In landscape it lies along the top edge, where the same
+  answer would mean the bottom, so the stock one stays. The base class and other elastic sliders are untouched.
+- `majorAxisCenterWithButtons:forInterfaceOrientation:bounds:` answers 27.3% of the height, 284 points of 1040. One UI's
+  overlay for the phone puts the side key's center at 1330 of 3120 pixels. The volume keys are taken to be 24 mm above
+  it. That distance is an estimate, not a measurement.
+
+SpringBoard logs `oneios-volume: SpringBoard slider adapter installed`, then once
+`oneios-volume: slider at the right edge of 480x1040, center A -> B`. With an unknown class or signature it logs `stock
+slider retained` and changes nothing. `oneios-tool phone conf set ikernel-volume-right=0` keeps the slider at the left
+from the next switch (`ONEIOS_VOLUME_RIGHT=0` in the SpringBoard job). `ikernel-home-grid=0` no longer removes the
+library on this phone as long as the slider needs it. The key-press bulge SpringBoard draws at the screen's edge comes
+from the iPhone's button positions and is not moved. **Host-tested, not booted.**
+
 ## Preferences
 
 Both OneiOS.app implementations atomically replace

@@ -350,6 +350,9 @@ impl Payload {
         if !super::super::session_flag(config, "ikernel-home-grid", true)? {
             stamp.push_str(":stock-grid");
         }
+        if !super::super::session_flag(config, "ikernel-volume-right", true)? {
+            stamp.push_str(":volume-left");
+        }
         if cellular_host == CellularHost::S25Ultra {
             // Migrate old roots once and refresh when the effective setting changes.
             stamp.push_str(if native_cellular { ":s25-cell-on" } else { ":s25-cell-off" });
@@ -598,18 +601,18 @@ impl Payload {
         launchd::ensure_own_jobs(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
         configure_bootstrap_jobs(&tmp.join(LAUNCHD), self.jailbreak, uicache_enabled(root, self.jailbreak)?)?;
         let grid = tmp.join(pack::IKERNEL_ISLAND);
-        let model = if grid.is_file() && super::super::session_flag(config, "ikernel-home-grid", true)? {
-            Some(android_model()?)
-        } else {
-            None
-        };
+        let flag = |key| super::super::session_flag(config, key, true);
+        let (home_grid, volume) = (flag("ikernel-home-grid")?, flag("ikernel-volume-right")?);
+        let model = if grid.is_file() && (home_grid || volume) { Some(android_model()?) } else { None };
         let job = tmp.join(LAUNCHD);
         let change = super::super::IslandInstall::Home {
             model: model.as_deref(),
             installed: optional(&root.join(pack::IKERNEL_ISLAND))?.is_some(),
+            grid: home_grid,
+            volume,
         };
         let layout = super::super::configure_island(&fs::read(&job)?, change)?;
-        if layout.is_none() || !model.as_deref().is_some_and(super::super::home_grid_model) {
+        if layout.is_none() || !model.as_deref().is_some_and(|m| super::super::layout_model(m, home_grid, volume)) {
             updates.retain(|(path, _)| *path != pack::IKERNEL_ISLAND);
         }
         if let Some(bytes) = layout {

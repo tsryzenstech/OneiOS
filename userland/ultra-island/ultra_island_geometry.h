@@ -34,6 +34,13 @@ bool ultra_home_grid_enabled(const char *model, const char *enabled);
  * Return the amount to move each outer column outwards, or zero for stock. */
 double ultra_home_grid_expansion(double width, double height, unsigned long columns,
     unsigned long rows, double icon_width, double spacing, double left, double right);
+/* The volume slider shown by the volume keys. SpringBoard puts it at the left edge, beside an iPhone's keys. The S24 Ultra
+ * has both keys on the right. Portrait alone: in landscape the slider lies along the top edge, where "trailing" would
+ * mean the bottom. */
+bool ultra_volume_enabled(const char *model, const char *enabled);
+bool ultra_volume_trailing(long orientation);
+/* The slider's center from the top, in points; `stock` on a screen that is not this panel in portrait. */
+double ultra_volume_center(double width, double height, double stock);
 ultra_island_rect ultra_island_cutout(double width, double height);
 ultra_island_layout ultra_island_compute(double width, double height, ultra_island_rect stock,
     double alpha, bool active, ultra_island_preferences preferences);

@@ -20,6 +20,27 @@ bool ultra_home_grid_enabled(const char *model, const char *enabled)
     return model && strncmp(model, "SM-S928", 7) == 0 && enabled && !strcmp(enabled, "1");
 }
 
+/* On unless the guest preparation says 0 (ikernel-volume-right=0). */
+bool ultra_volume_enabled(const char *model, const char *enabled)
+{
+    return model && strncmp(model, "SM-S928", 7) == 0 && !(enabled && !strcmp(enabled, "0"));
+}
+
+bool ultra_volume_trailing(long orientation)
+{
+    return orientation == 1; /* UIInterfaceOrientationPortrait */
+}
+
+double ultra_volume_center(double width, double height, double stock)
+{
+    /* One UI's own overlay for this phone (e3q) puts the side key's center 1330 pixels down the 3120 pixel panel. The
+     * volume rocker's center is 24 mm above it at 505 pixels an inch: an estimate, not a measurement. */
+    const double rocker = (1330.0 - 24.0 / 25.4 * 505.0) / 3120.0;
+    if (!(width > 0) || !(fabs(height / width - 3120.0 / 1440.0) < 0.01))
+        return stock;
+    return height * rocker;
+}
+
 double ultra_home_grid_expansion(double width, double height, unsigned long columns,
     unsigned long rows, double icon_width, double spacing, double left, double right)
 {

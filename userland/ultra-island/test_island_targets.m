@@ -7,6 +7,8 @@
 #include "ultra_island_geometry.h"
 
 typedef unsigned long NSUInteger;
+typedef long NSInteger;
+typedef double CGFloat;
 typedef struct CGSize { double width, height; } CGSize;
 typedef struct UIEdgeInsets { double top, left, bottom, right; } UIEdgeInsets;
 
@@ -168,6 +170,32 @@ static CGRect CGRectMake(double x, double y, double width, double height)
 @implementation WrongMetrics
 @end
 
+@interface VolumeSlider : IslandObject @end
+@implementation VolumeSlider
+- (BOOL)positionsAtTrailingEdgeForInterfaceOrientation:(NSInteger)orientation { (void)orientation; return NO; }
+- (CGFloat)majorAxisCenterWithButtons:(CGFloat)buttons forInterfaceOrientation:(NSInteger)orientation bounds:(CGRect)bounds
+{
+    (void)orientation;
+    (void)bounds;
+    return buttons;
+}
+@end
+/* A changed argument order must leave the slider alone. */
+@interface WrongSlider : VolumeSlider @end
+@implementation WrongSlider @end
+
+static void checkVolumeABI(void)
+{
+    Class slider = objc_getClass("VolumeSlider"), wrong = objc_getClass("WrongSlider");
+    SEL trailing = sel_registerName("positionsAtTrailingEdgeForInterfaceOrientation:");
+    assert(checkedMethod(slider, trailing, @encode(BOOL), @encode(NSInteger)));
+    assert(volumeCenterMethod(slider) && volumeCenterMethod(wrong));
+    assert(!volumeCenterMethod(Nil) && !volumeCenterMethod(objc_getClass("UIView")));
+    SEL center = sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:");
+    assert(class_addMethod(wrong, center, method_getImplementation(volumeCenterMethod(slider)), "dqd{?=dddd}"));
+    assert(!volumeCenterMethod(wrong) && volumeCenterMethod(slider));
+}
+
 static void checkGridABI(void)
 {
     Class list = objc_getClass("HomeList"), metrics = objc_getClass("HomeMetrics");
@@ -237,6 +265,7 @@ static void checkIdleTransition(UIView *view)
 int main(void)
 {
     checkGridABI();
+    checkVolumeABI();
     // Boot 39 created both windows about 2.7 s before the hook was installed.
     // No future viewWillLayoutSubviews or setFrame: is part of this fixture.
     SBSystemApertureViewController *owner = [SBSystemApertureViewController new];

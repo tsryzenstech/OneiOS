@@ -1540,6 +1540,9 @@ Run `oneios-tool phone conf set ikernel-home-grid=0` for the stock grid on the
 next switch, or `oneios-tool phone conf unset ikernel-home-grid` for automatic
 selection. The setting changes the guest update marker, so no image rebuild
 or icon state reset is needed. Use a matching host and phone tool.
+The same helper puts the [volume slider](../userland/ultra-island/README.md#volume-slider)
+at the right edge, beside the phone's keys. `ikernel-volume-right=0` keeps it
+at the left, separately from the grid setting.
 
 With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
 installed Ultra Island library SHA-256 and the saved mode, top offset, scale

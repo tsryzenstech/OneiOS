@@ -596,6 +596,49 @@ static void installHomeGrid(void)
     NSLog(@"oneios-home: SpringBoard root layout adapter installed");
 }
 
+static CGFloat (*originalVolumeCenter)(id, SEL, CGFloat, NSInteger, CGRect);
+
+static BOOL volumeTrailing(id controller, SEL selector, NSInteger orientation)
+{
+    (void)controller;
+    (void)selector;
+    return ultra_volume_trailing(orientation);
+}
+
+static CGFloat volumeCenter(id controller, SEL selector, CGFloat buttons, NSInteger orientation, CGRect bounds)
+{
+    CGFloat stock = originalVolumeCenter(controller, selector, buttons, orientation, bounds);
+    if (!ultra_volume_trailing(orientation))
+        return stock;
+    CGFloat center = ultra_volume_center(bounds.size.width, bounds.size.height, stock);
+    static dispatch_once_t logged;
+    dispatch_once(&logged, ^{
+        NSLog(@"oneios-volume: slider at the right edge of %.0fx%.0f, center %.1f -> %.1f",
+            bounds.size.width, bounds.size.height, stock, center);
+    });
+    return center;
+}
+
+/* The base class answers both questions for every elastic slider (NO, and the iPhone keys' center). SpringBoard already
+ * lays out and slides in a trailing slider from the right. Only the volume slider's own class gets the overrides. */
+static void installVolumeSlider(void)
+{
+    Class slider = objc_getClass("SBElasticVolumeViewController");
+    SEL trailing = sel_registerName("positionsAtTrailingEdgeForInterfaceOrientation:");
+    SEL center = sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:");
+    Method edge = checkedMethod(slider, trailing, @encode(BOOL), @encode(NSInteger));
+    Method axis = volumeCenterMethod(slider);
+    if (!edge || !axis) {
+        NSLog(@"oneios-volume: stock slider retained (class=%d edge=%d center=%d)",
+            slider != Nil, edge != NULL, axis != NULL);
+        return;
+    }
+    originalVolumeCenter = (CGFloat (*)(id, SEL, CGFloat, NSInteger, CGRect))method_getImplementation(axis);
+    installMethod(slider, center, axis, (IMP)volumeCenter);
+    installMethod(slider, trailing, edge, (IMP)volumeTrailing);
+    NSLog(@"oneios-volume: SpringBoard slider adapter installed");
+}
+
 static void installHooks(void)
 {
     targets = islandTargets();
@@ -684,6 +727,8 @@ static void initialize(void)
         }
         if (ultra_home_grid_enabled(model, getenv("ONEIOS_HOME_GRID")))
             installHomeGrid();
+        if (ultra_volume_enabled(model, getenv("ONEIOS_VOLUME_RIGHT")))
+            installVolumeSlider();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");
         if (gridOnly && !strcmp(gridOnly, "1"))
             return;

@@ -3041,6 +3041,8 @@ On SM-S928 the optional helper
 corrects the compact Home grid without changing Island preferences.
 Use `oneios-tool phone conf set ikernel-home-grid=0` to opt out or
 `oneios-tool phone conf unset ikernel-home-grid` to restore automatic selection.
+The helper also puts the volume slider at the right edge there, and
+`ikernel-volume-right=0` opts out of that alone. Either setting left on keeps the helper installed.
 The change takes effect at the next V54 switch. A separately installed Island
 library remains owner-managed.
 An older prebuilt with none of them requires the guest build tools. Manual
