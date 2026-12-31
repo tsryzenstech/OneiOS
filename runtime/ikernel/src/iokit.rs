@@ -10082,7 +10082,10 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("identity"), b"machine=iPhone18,2\nos_build=24C69\n").unwrap();
         let display = node(b"disp0", b"IOMobileFramebufferShim", 3, vec![]);
-        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display]);
+        let isp = node(b"isp", b"IOService", 6, vec![]);
+        let eic = node(b"eic", b"IOService", 7, vec![]);
+        let arm_io = node(b"arm-io", b"IOService", 5, vec![isp, eic]);
+        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display, arm_io]);
         let resources = node(b"IOResources", b"IOResources", 4, vec![]);
         let registry = node(b"Root", b"IORegistryEntry", 1, vec![platform, resources]);
         std::fs::write(cache.join("registry.bin"), serialize(&registry)).unwrap();
@@ -10110,6 +10113,9 @@ mod tests {
         assert!(REGISTRY_READY.load(Ordering::Acquire));
         let display = g_nodes().iter().find(|n| n.name == b"disp0").unwrap();
         assert!(display.props.get(b"IOMFBDisplayRefresh").is_some());
+        // Loading drops the exclave indicator controller, and only it.
+        assert!(from_path(b"IODeviceTree:/arm-io/isp") >= 0);
+        assert_eq!(from_path(b"IODeviceTree:/arm-io/eic"), -1);
         assert!(g_nodes().iter().any(fairplay::handles));
         assert_eq!(fairplay::open(0), Ok(()));
         eprintln!("boot smoke: registry ready");
