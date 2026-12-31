@@ -36,7 +36,7 @@ The shared rear output can be larger than the input without adding detail.
   after shutter release for an unintended crop.
 - [ ] **Check the zoom.** Drag the dial slowly from 1x past 3x and 5x and back
   to 0.5x. Count the `switching active role` lines per sweep (three on
-  2026-12-31) and the longest pause. Then compare `ikernel-camera-zoom=fused`.
+  2026-12-31 with `lens`) and the longest pause. `fused` is now the S24 Ultra default; compare `lens`.
 - [ ] **Check Live Photos** after `sync-v54 --live-photos`: one still and one
   movie with sound per shot, and no loss of the still without a microphone.
 - [ ] **Check repeated shots and video.** Count shutter requests, renders

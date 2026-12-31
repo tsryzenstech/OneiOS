@@ -320,9 +320,10 @@ pub struct Settings {
     pub hint_run_delay: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
     pub hdr: bool,
-    /// ikernel-camera-zoom=lens|fused (lens): `fused` keeps the logical rear camera open and moves its zoom
-    /// ratio, so Android changes the sensor under one running stream; stills are then YUV
-    pub camera_fused_zoom: bool,
+    /// ikernel-camera-zoom=auto|lens|fused (auto): `fused` keeps the logical rear camera open and moves its zoom
+    /// ratio, so Android changes the sensor under one running stream; stills are then YUV. `None` is auto
+    /// ([`Settings::camera_fused_zoom_on`])
+    pub camera_fused_zoom: Option<bool>,
     /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
     pub jailbreak: bool,
     /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
@@ -412,7 +413,7 @@ impl Default for Settings {
             resident_frames: false,
             hint_run_delay: false,
             hdr: false,
-            camera_fused_zoom: false,
+            camera_fused_zoom: None,
             jailbreak: false,
             tweaks: false,
             carplay: false,
@@ -541,8 +542,9 @@ impl Settings {
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-camera-zoom" => {
                 self.camera_fused_zoom = match value {
-                    "lens" => false,
-                    "fused" => true,
+                    "auto" => None,
+                    "lens" => Some(false),
+                    "fused" => Some(true),
                     _ => return Err(KeyError::Bad),
                 };
             }
@@ -728,6 +730,12 @@ impl Settings {
         } else {
             DEFAULT_PPI
         }
+    }
+
+    /// Whether rear zoom keeps one camera open. Auto does on the S24 Ultra, by its owner's choice of a zoom without
+    /// pauses over RAW stills (2026-12-31).
+    pub fn camera_fused_zoom_on(&self, model: &str) -> bool {
+        self.camera_fused_zoom.unwrap_or_else(|| model.starts_with("SM-S928"))
     }
 
     /// Whether `ikernel-features` leaves a feature on: the last word on it counts, and no word is on.
@@ -1392,6 +1400,7 @@ mod tests {
         assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-camera-zoom", "1"), Err(KeyError::Bad));
+        assert!(s.camera_fused_zoom_on("SM-S928B") && !s.camera_fused_zoom_on("SM-S938B"));
         assert_eq!(s.set("ikernel-gpu-adapt", "maybe"), Err(KeyError::Bad));
 
         // Invalid values are rejected without mutating defaults.
@@ -1434,6 +1443,12 @@ mod tests {
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
         assert!(!s.hdr);
+        assert!(s.camera_fused_zoom_on("SM-S938B"), "an explicit value beats the model");
+        let mut lens = Settings::default();
+        lens.set("ikernel-camera-zoom", "lens").unwrap();
+        assert!(!lens.camera_fused_zoom_on("SM-S928B"));
+        lens.set("ikernel-camera-zoom", "auto").unwrap();
+        assert!(lens.camera_fused_zoom_on("SM-S928B"));
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
         assert!(s.resident_frames && s.hint_run_delay, "the lower layer sets what the higher one does not");
 

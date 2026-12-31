@@ -3009,7 +3009,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
-| `ikernel-camera-zoom` | `lens` | `lens\|fused`: rear lens changes. `lens` opens each sensor as its own Android camera, `fused` moves the logical camera's zoom ratio instead and takes YUV stills. See [native camera stream changes](#native-camera-stream-changes); not booted |
+| `ikernel-camera-zoom` | `auto` | `auto\|lens\|fused`: rear lens changes. `auto` is `fused` on the S24 Ultra (SM-S928*) and `lens` elsewhere. `lens` opens each sensor as its own Android camera, `fused` moves the logical camera's zoom ratio instead and takes YUV stills. See [native camera stream changes](#native-camera-stream-changes); not booted |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
 
 For [iKernel video playback](hardware.md#ikernel-video-bursts), xnuhost requeues a decoder
@@ -3720,9 +3720,10 @@ delivery or acknowledgement. Only the last lens asked for is opened.
 each lens request into its zoom ratio, so Android changes the sensor under a running stream.
 The helper reports the lens a frame's own ratio stands for in bits 12 to 14 of the feedback
 word. The link sends it as the role byte and clears the bits. RAW stills are off in this mode,
-since a logical camera's Bayer output is expected to ignore the ratio (a guess, not measured). The default, `lens`, opens each rear
-sensor by itself. The line `ikernel: camera: listening on` names the mode. It is host-tested
-only and needs a phone comparison before any change of default.
+since a logical camera's Bayer output is expected to ignore the ratio (a guess, not measured). `lens` opens each rear
+sensor by itself, with RAW stills and a pause of about half a second at each lens change.
+The default, `auto`, is `fused` on the S24 Ultra by its owner's choice (2026-12-31) and `lens`
+on other phones. The line `ikernel: camera: listening on` names the mode.
 
 Host-tested with `cargo test -p xnuhost --lib ikernel_host::camera_link::`
 in `runtime/`. For phone validation check `switching active role` and

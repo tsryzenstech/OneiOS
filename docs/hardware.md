@@ -7112,8 +7112,8 @@ switches. A standalone physical port can still open its own connection.
 The ISP supplies the centre crop from the current frame size and zoom.
 The HAL continues to own autofocus and exposure convergence.
 The provider [changes lens once the zoom rests](userland.md#v54-rear-camera-on-boot-48).
-`ikernel-camera-zoom=fused` is the [untested alternative](booter.md#native-camera-stream-changes)
-that keeps one camera open. `sync-v54 --live-photos` [offers Live Photos](building.md#updating-native-v54-camera-support).
+With `ikernel-camera-zoom=fused`, the [S24 Ultra default](booter.md#native-camera-stream-changes),
+one camera stays open for every lens. `sync-v54 --live-photos` [offers Live Photos](building.md#updating-native-v54-camera-support).
 
 **Video did not open on the S24 Ultra (24C69, 2026-12-31).** Photo worked, but every Video request ended with
 `BWMultiStreamCameraSourceNode.m:1781` and -12780, and Camera tried again about 40 times a second. The Video

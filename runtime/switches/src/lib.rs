@@ -666,10 +666,10 @@ pub const SWITCHES: &[Switch] = &[
         part: "ikernel",
         line: false,
         ..text(
-            conf("ikernel-camera-zoom", Kind::Choice(&["lens", "fused"]), "lens", None),
+            conf("ikernel-camera-zoom", Kind::Choice(&["auto", "lens", "fused"]), "auto", None),
             "iKernel",
             "Rear camera zoom",
-            "lens: each rear lens is its own Android camera, and changing lens closes one and opens the next (about half \
+            "auto: fused on the S24 Ultra, lens elsewhere. lens: each rear lens is its own Android camera, and changing lens closes one and opens the next (about half \
              a second without a new picture). fused: keep the logical rear camera open and move its zoom ratio, so \
              Android changes the sensor under a running picture; photos are then YUV, not RAW.",
         )

@@ -1239,7 +1239,7 @@ fn bad_setting_message(prefix: &str, key: &str) -> String {
         "ikernel-os" => format!("{prefix} (expected one of: auto, ios, macos)"),
         "ikernel-panel" => format!("{prefix} (expected auto or WxH in 320..=7680 x 240..=4320)"),
         "ikernel-input" => format!("{prefix} (expected one of: auto, trackpad, touch-mouse)"),
-        "ikernel-camera-zoom" => format!("{prefix} (expected one of: lens, fused)"),
+        "ikernel-camera-zoom" => format!("{prefix} (expected one of: auto, lens, fused)"),
         _ => prefix.to_owned(),
     }
 }
@@ -4236,7 +4236,9 @@ impl Config {
             "ikernel-features" => self.ikernel.features.clone(),
             "ikernel-realtime" => on(self.ikernel.realtime),
             "ikernel-hdr" => on(self.ikernel.hdr),
-            "ikernel-camera-zoom" => if self.ikernel.camera_fused_zoom { "fused" } else { "lens" }.to_string(),
+            "ikernel-camera-zoom" => {
+                self.ikernel.camera_fused_zoom.map_or("auto", |fused| if fused { "fused" } else { "lens" }).to_string()
+            }
             "native-cellular" => on(self.native_cellular.unwrap_or(false)),
             "s26-cellular" => on(self.s26_cellular),
             "ikernel-gpu-engine" => self.ikernel.gpu_engine.as_str().to_string(),
