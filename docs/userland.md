@@ -2020,6 +2020,14 @@ from the host. Later scaler writes cannot override that choice. Standalone
 streams and unfamiliar selector signatures retain their original path.
 See the [phone measurements](port-handoff/rear-hal.md).
 
+Changing lens closes one Android camera and opens the next, so [the lens choice](../userland/ikernel-camera/lens.inc)
+follows the zoom only once it rests. While the running lens covers the view, the picture is
+cropped and the lens changes after 200 ms without movement, straight to the final one. When the
+zoom leaves its field, the change comes after 80 ms at rest or 200 ms at most. In the session of
+2026-12-31 a sweep of the dial opened three lenses in a row, about half a second each. The
+ultrawide's own base is its 35 mm equivalent over the wide's, so 0.5x to 0.95x crops its field
+as the longer lenses do. Host-tested only.
+
 When available, HAL feedback supplies the measured lens position, focus
 scan and exposure search state. The ISP uses the measured compensation
 in EV for EXIF. Before that reading it converts the requested Fig gain
@@ -2047,6 +2055,11 @@ The [guest fallback](../userland/ikernel-camera/raw.inc) uses parallel
 CPU strips with vImage or software conversion if Apple cannot render
 the DNG. These are distinct results in the host log. Devices without a
 compatible RAW configuration retain the Android YUV still path.
+
+RAW development runs on the still queue, apart from the thread that reads the preview, so the
+viewfinder and a recording continue during it. Up to two photos wait there, each with its
+24 MB mosaic. A further one is developed on the reader, which holds the stream back. A photo
+whose session ended is dropped. Not booted on a phone yet.
 
 The system Camera app still receives a processed still from the ISP and
 controls the encoded photo. This does not publish an Apple ProRAW format,

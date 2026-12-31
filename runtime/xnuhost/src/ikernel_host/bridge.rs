@@ -88,6 +88,8 @@ pub struct Paths {
     pub mic_headroom_db: f32,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
     pub camera_socket: String,
+    /// One logical rear camera for every zoom (`ikernel-camera-zoom=fused`)
+    pub camera_fused_zoom: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
     pub bt_socket: String,
     /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`, empty to disable in tests)
@@ -162,6 +164,7 @@ impl Default for Paths {
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
+            camera_fused_zoom: false,
             bt_socket: String::new(),
             brightness_socket: String::new(),
             gnss_socket: String::new(),
@@ -574,7 +577,7 @@ impl Bridge {
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
             *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
-                CameraServer::start(self.paths.camera_socket.clone(), helper);
+                CameraServer::start(self.paths.camera_socket.clone(), helper, self.paths.camera_fused_zoom);
         }
         if let Some(control) = &self.control {
             let state_of = |configured: bool, running: bool| {

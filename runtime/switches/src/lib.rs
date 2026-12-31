@@ -665,6 +665,19 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         part: "ikernel",
         line: false,
+        ..text(
+            conf("ikernel-camera-zoom", Kind::Choice(&["lens", "fused"]), "lens", None),
+            "iKernel",
+            "Rear camera zoom",
+            "lens: each rear lens is its own Android camera, and changing lens closes one and opens the next (about half \
+             a second without a new picture). fused: keep the logical rear camera open and move its zoom ratio, so \
+             Android changes the sensor under a running picture; photos are then YUV, not RAW.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
         warning: Some(
             "Experimental opt-in for Adreno 740/750 (SM8550/SM8650) only; unsupported GPUs or a missing \
              UniXNU/NativeMetal bundle fall back to Reims/metal2vulkan.",

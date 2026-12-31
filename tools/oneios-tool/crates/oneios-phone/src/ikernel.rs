@@ -554,6 +554,9 @@ pub enum Command {
         /// Source for the V54 lens map. No sensor is opened for capture.
         #[arg(long, value_enum, default_value_t = CameraLenses::Auto)]
         camera_lenses: CameraLenses,
+        /// Offer Live Photos on the Photo format (off: not booted yet; Camera then uses them for every photo)
+        #[arg(long, requires = "camera_provider")]
+        live_photos: bool,
         /// Optional local ikernel-gpsd binary to stage into ikernel-root/usr/libexec/ikernel-gpsd
         #[arg(long)]
         gpsd: Option<PathBuf>,
@@ -3135,6 +3138,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             camera_provider,
             camera_only,
             camera_lenses,
+            live_photos,
             gpsd,
             dns,
             ultra_island,
@@ -3147,6 +3151,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 camera_provider: camera_provider.as_deref(),
                 camera_only,
                 camera_lenses,
+                live_photos,
                 gpsd: gpsd.as_deref(),
                 dns: dns.as_deref(),
                 ultra_island: ultra_island.as_deref(),
@@ -3703,6 +3708,7 @@ struct V54Input<'a> {
     audio_driver: Option<&'a Path>,
     camera_provider: Option<&'a Path>,
     camera_lenses: CameraLenses,
+    live_photos: bool,
     gpsd: Option<&'a Path>,
     dns: Option<&'a Path>,
     ultra_island: Option<&'a Path>,
@@ -3783,6 +3789,7 @@ fn camera_profile_item(
     adb: &Adb,
     audio: Option<&Path>,
     camera_lenses: CameraLenses,
+    live_photos: bool,
     source: &[u8],
     work: &Path,
 ) -> Result<UpdateItem> {
@@ -3805,8 +3812,12 @@ fn camera_profile_item(
             adb.root(&format!("test \"$ONEIOS_IKERNEL_MIC\" != 0 && grep -aq {CAMERA_MIC_FIFO} {STAGE}/ikernel-root/{CAMERA_AUDIO_DRIVER}"))?.ok()
         };
     let input = oneios_fwprep::camera::CameraMicrophone::idroid_pcm(microphone);
-    let patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
+    let mut patched = oneios_fwprep::camera::configure_camera_profile_with_input(source, &lenses, model.trim(), input)
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
+    if live_photos {
+        patched = oneios_fwprep::camera::enable_live_photos(&patched).map_err(|e| anyhow!("--live-photos: {e}"))?;
+        eprintln!("sync-v54 camera: Live Photos offered (--live-photos)");
+    }
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;
     Ok(UpdateItem { local: cam_out, rel: V54_CAMERA.into(), sha256: String::new(), mode: "0644", in_root: true })
@@ -3820,6 +3831,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         camera_provider,
         camera_only,
         camera_lenses,
+        live_photos,
         gpsd,
         dns,
         ultra_island,
@@ -3871,7 +3883,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
             bail!("--camera-only requires the original V54 profile saved by a full sync");
         }
         let mut items = extra_items;
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &original.stdout, &work)?);
+        items.push(camera_profile_item(adb, audio_driver, camera_lenses, live_photos, &original.stdout, &work)?);
         for item in &mut items {
             item.sha256 = sha256_file_local(&item.local)?;
         }
@@ -4278,7 +4290,14 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
         }
     }
     if has_v54_cam {
-        items.push(camera_profile_item(adb, audio_driver, camera_lenses, &fs::read(&cam_orig_local)?, &work)?);
+        items.push(camera_profile_item(
+            adb,
+            audio_driver,
+            camera_lenses,
+            live_photos,
+            &fs::read(&cam_orig_local)?,
+            &work,
+        )?);
     }
     items.extend(oneios_app_items);
     for (name, local) in pulled_sb_icons {
@@ -5724,6 +5743,7 @@ esac
                 camera_provider,
                 camera_only: false,
                 camera_lenses,
+                live_photos: false,
                 gpsd,
                 dns,
                 ultra_island,

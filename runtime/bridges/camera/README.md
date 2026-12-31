@@ -421,6 +421,9 @@ system_server (also surfaceflinger, audioserver and netd: the screen goes dark; 
 On a format restart or a RAW fallback, the camera link restores the active
 lens's zoom before replaying tap focus and exposure. A failed send leaves
 the command eligible for retry. Host tests cover 1080p30, 4K30 and 4K60.
+With `ikernel-camera-zoom=fused` the helper streams the logical rear camera alone, and bits 12 to 14
+of its preview feedback carry the lens role that the delivered zoom ratio stands for, 0 between two
+of them. See [the native link](../../../docs/booter.md#native-camera-stream-changes).
 The link combines consecutive zoom updates across partial writes, flushing
 the latest ratio before other controls. Both the HAL and NDK retain the
 existing V54 lens calibration.

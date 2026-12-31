@@ -187,6 +187,11 @@ pub struct OcFrame {
     pub reserved: [u32; 2],
 }
 
+/// The preview feedback word's lens code: the `OC_ROLE_*` whose view a rear frame's zoom ratio shows, 0 between two of
+/// them. Between the helper and xnuhost only; the guest gets it as the role byte.
+pub const PREVIEW_LENS_SHIFT: u32 = 12;
+pub const PREVIEW_LENS_MASK: u32 = 7;
+
 impl OcFrame {
     /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
     /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.

@@ -1757,6 +1757,9 @@ impl ResultAe {
     /// inverse of the manual position mapping. A missing reading must not
     /// turn into a claim that the lens is at infinity.
     pub fn preview_feedback(&self, caps: &ControlCaps) -> u32 {
+        use crate::proto::{
+            OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE, PREVIEW_LENS_MASK, PREVIEW_LENS_SHIFT,
+        };
         let mut word = 0;
         if let (Some(distance), Some(max)) = (self.focus_distance, caps.min_focus_distance) {
             if max.is_finite() && max > 0.0 && distance.is_finite() && distance >= 0.0 {
@@ -1769,6 +1772,14 @@ impl ResultAe {
         if matches!(self.ae_state, 1 | 5) {
             word |= 0x400; // searching or precapture
         }
+        let lens = match self.zoom_ratio {
+            z if z > 0.0 && z < 0.95 => OC_ROLE_ULTRAWIDE,
+            z if (z - 1.0).abs() < 0.02 => OC_ROLE_WIDE,
+            z if (z - 3.0).abs() < 0.05 => OC_ROLE_TELE3,
+            z if (z - 5.0).abs() < 0.08 => OC_ROLE_TELE5,
+            _ => 0,
+        };
+        word |= (lens & PREVIEW_LENS_MASK) << PREVIEW_LENS_SHIFT;
         let (n, d) = caps.ae_comp_step;
         if self.has_ae_comp && n > 0 && d > 0 {
             let milli = (1000.0 * self.ae_comp as f64 * n as f64 / d as f64).round() as i16;
@@ -3578,6 +3589,11 @@ pub(crate) mod tests {
         let word = live.preview_feedback(&caps);
         assert_eq!(word & 0xffff, 0xf80);
         assert_eq!((word >> 16) as i16, -400);
+        // The view each zoom ratio of a logical camera shows; none while the ratio still travels.
+        for (ratio, lens) in [(0.6, 3), (1.0, 1), (2.0, 0), (2.98, 4), (3.0, 4), (4.2, 0), (5.0, 5), (10.0, 0)] {
+            live.zoom_ratio = ratio;
+            assert_eq!((live.preview_feedback(&caps) >> 12) & 0xf, lens, "{ratio}");
+        }
         let fixed = ControlCaps { min_focus_distance: Some(0.0), ..caps };
         assert_eq!(live.preview_feedback(&fixed) & 0x1ff, 0);
     }

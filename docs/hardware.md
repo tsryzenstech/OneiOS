@@ -7048,6 +7048,9 @@ the wide connection for grouped requests and uses role changes for optical
 switches. A standalone physical port can still open its own connection.
 The ISP supplies the centre crop from the current frame size and zoom.
 The HAL continues to own autofocus and exposure convergence.
+The provider [changes lens once the zoom rests](userland.md#v54-rear-camera-on-boot-48).
+`ikernel-camera-zoom=fused` is the [untested alternative](booter.md#native-camera-stream-changes)
+that keeps one camera open. `sync-v54 --live-photos` [offers Live Photos](building.md#updating-native-v54-camera-support).
 
 ### S24 Ultra Boot 32 Bluetooth and idle load
 

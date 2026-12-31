@@ -762,6 +762,40 @@ impl CameraMicrophone {
     }
 }
 
+/// Offers Live Photos: Apple's V54 profile marks its Photo format `IrisSupported` (AVFoundation's
+/// `livePhotoCaptureSupported`), and the format rebuilt for the phone's sensor leaves the key out. Camera turns
+/// Live Photo on by itself once it is offered, so every photo then also needs the video encoder and the microphone.
+pub fn enable_live_photos(profile: &[u8]) -> Result<Vec<u8>> {
+    let mut root =
+        unmarshal(profile)?.into_dictionary().ok_or_else(|| errorf!("camera profile is not a dictionary"))?;
+    let mut offered = 0;
+    let devices = root.get_mut("AVCaptureDevices").and_then(PlistValue::as_array_mut);
+    for device in devices.into_iter().flatten().filter_map(PlistValue::as_dictionary_mut) {
+        let Some(streams) = device.get_mut("MultiStream").and_then(PlistValue::as_dictionary_mut) else { continue };
+        let photo = streams
+            .get("AVCaptureSessionPresets")
+            .and_then(PlistValue::as_dictionary)
+            .and_then(|presets| presets.get("AVCaptureSessionPresetPhoto"))
+            .and_then(PlistValue::as_dictionary)
+            .and_then(|preset| preset.get("DeviceFormat"))
+            .and_then(PlistValue::as_string)
+            .map(str::to_owned);
+        let format = photo.and_then(|name| {
+            streams.get_mut("AVCaptureDeviceFormats")?.as_dictionary_mut()?.get_mut(&name)?.as_dictionary_mut()
+        });
+        if let Some(format) = format {
+            format.insert("IrisSupported".into(), b(true));
+            // The provider has no gyro-stabilised output for the movie half.
+            format.insert("IrisVideoStabilizationSupported".into(), b(false));
+            offered += 1;
+        }
+    }
+    if offered == 0 {
+        return Err(errorf!("camera profile has no Photo format for Live Photos"));
+    }
+    marshal_binary(&PlistValue::Dictionary(root))
+}
+
 /// Keep the firmware audio presets only when the installed guest has microphone input.
 pub fn configure_camera_profile_with_input(
     source: &[u8],
@@ -2740,6 +2774,35 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn live_photos_are_offered_on_the_photo_format_alone() {
+    let source = marshal_binary(&dict([(
+        "AVCaptureDevices",
+        PlistValue::Array(vec![dict([("uniqueName", s("Back Camera"))]), dict([("uniqueName", s("Front Camera"))])]),
+    )]))
+    .unwrap();
+    let mut lenses = s24_ultra_default_lenses();
+    lenses.retain(|name, _| name == "Back Camera" || name == "Front Camera");
+    let profile = configure_camera_profile(&source, &lenses, "SM-S928B").unwrap();
+    assert!(!String::from_utf8_lossy(&profile).contains("IrisSupported"));
+    let offered = unmarshal(&enable_live_photos(&profile).unwrap()).unwrap().into_dictionary().unwrap();
+    let devices = offered["AVCaptureDevices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    for device in devices {
+        let streams = device.as_dictionary().unwrap()["MultiStream"].as_dictionary().unwrap();
+        let photo = streams["AVCaptureSessionPresets"].as_dictionary().unwrap()["AVCaptureSessionPresetPhoto"]
+            .as_dictionary()
+            .unwrap()["DeviceFormat"]
+            .as_string()
+            .unwrap();
+        for (name, format) in streams["AVCaptureDeviceFormats"].as_dictionary().unwrap() {
+            let iris = format.as_dictionary().unwrap().get("IrisSupported").and_then(PlistValue::as_boolean);
+            assert_eq!(iris, (name == photo).then_some(true), "{name}");
+        }
+    }
+    assert!(enable_live_photos(&source).is_err());
 }
 
 #[test]

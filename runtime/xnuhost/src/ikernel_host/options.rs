@@ -308,6 +308,9 @@ pub struct Settings {
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
     pub hdr: bool,
+    /// ikernel-camera-zoom=lens|fused (lens): `fused` keeps the logical rear camera open and moves its zoom
+    /// ratio, so Android changes the sensor under one running stream; stills are then YUV
+    pub camera_fused_zoom: bool,
     /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
     pub jailbreak: bool,
     /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
@@ -349,6 +352,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-deadline-submit",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
+    "ikernel-camera-zoom",
     "ikernel-jailbreak",
     "ikernel-tweaks",
     "ikernel-carplay",
@@ -386,6 +390,7 @@ impl Default for Settings {
             gpu_deadline_submit: true,
             scanout_ubwc: true,
             hdr: false,
+            camera_fused_zoom: false,
             jailbreak: false,
             tweaks: false,
             carplay: false,
@@ -505,6 +510,13 @@ impl Settings {
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
+            "ikernel-camera-zoom" => {
+                self.camera_fused_zoom = match value {
+                    "lens" => false,
+                    "fused" => true,
+                    _ => return Err(KeyError::Bad),
+                };
+            }
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
@@ -573,6 +585,7 @@ impl Settings {
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-hdr" => self.hdr = lower.hdr,
+                "ikernel-camera-zoom" => self.camera_fused_zoom = lower.camera_fused_zoom,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
@@ -1340,6 +1353,7 @@ mod tests {
         assert!(!s.hdr);
         assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-camera-zoom", "1"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-adapt", "maybe"), Err(KeyError::Bad));
 
         // Invalid values are rejected without mutating defaults.
@@ -1366,6 +1380,7 @@ mod tests {
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
         lower.set("ikernel-hdr", "1").unwrap();
+        lower.set("ikernel-camera-zoom", "fused").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
 
         s.merge_under(&lower);

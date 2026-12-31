@@ -1681,6 +1681,12 @@ Only an SM-S928 without inventory support falls back to the recorded S24 Ultra m
 An enumeration failure or incomplete record stops the update. To select the recorded
 SM-S928 map explicitly, use `--camera-lenses s24`. Enumeration does not open a capture stream.
 
+Add `--live-photos` to a sync with a camera provider to mark the Photo format of each camera as
+able to take Live Photos (`IrisSupported`), as Apple's own V54 profile does. Without it Camera
+shows no Live Photo control. It is off by default and not booted: Camera then records video and
+sound around each photo, so it needs the encoder and microphone bridges. Run the sync again
+without the flag to take it out. A `prepare-v54` refresh also rebuilds the profile without it.
+
 The SM-S928B inventory on 2026-12-16 reported a 4080×3060 wide mode and a 4000×3000
 front mode with a 3.3 mm f/2.2 lens. The recorded profile now matches those values.
 V54 has one telephoto port. When both telephotos exist, the profile supplies the

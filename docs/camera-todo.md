@@ -34,6 +34,11 @@ The shared rear output can be larger than the input without adding detail.
   directions, lock and release AE/AF, then switch lenses. Compare the
   requested bias, HAL compensation and EXIF. Check a zoom change immediately
   after shutter release for an unintended crop.
+- [ ] **Check the zoom.** Drag the dial slowly from 1x past 3x and 5x and back
+  to 0.5x. Count the `switching active role` lines per sweep (three on
+  2026-12-31) and the longest pause. Then compare `ikernel-camera-zoom=fused`.
+- [ ] **Check Live Photos** after `sync-v54 --live-photos`: one still and one
+  movie with sound per shot, and no loss of the still without a microphone.
 - [ ] **Check repeated shots and video.** Count shutter requests, renders
   and saved files during rapid taps. Measure preview pauses, recording
   resolution and cadence, focus tracking, audio sync and thermal pressure.
@@ -41,8 +46,9 @@ The shared rear output can be larger than the input without adding detail.
 
 ## Engineering follow-up
 
-- [ ] Move RAW development off the preview reader and bound the number of
-  in-flight photos. Prevent a later frame from overwriting an unread still.
+- [x] Move RAW development off the preview reader and bound the number of
+  in-flight photos (host-tested, not booted).
+- [ ] Prevent a later frame from overwriting an unread still.
 - [ ] Store zoom with the submitted capture, distinguish failed focus from a
   successful lock in guest feedback and handle worker creation failures
   without publishing a partial frame or terminating the helper.
