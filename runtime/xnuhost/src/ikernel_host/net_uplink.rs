@@ -77,6 +77,9 @@ const PDN_DNS_STATE_NAME: &str = "pdn-dns.state";
 
 // Generic netlink / nl80211 constants (<linux/netlink.h>, <linux/genetlink.h>, <linux/nl80211.h>).
 const NETLINK_GENERIC: i32 = 16;
+/// `linux/rtnetlink.h`: the route socket's groups for IPv6 address and route changes.
+const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+const RTMGRP_IPV6_ROUTE: u32 = 0x400;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 pub(super) const NLM_F_ACK: u16 = 4;
@@ -440,6 +443,7 @@ impl NetUplink {
             root_parent: root_parent.filter(|p| !p.is_empty()).map(str::to_owned),
             extra_dns,
             wifi_ipv6: WifiIpv6Route::default(),
+            ipv6_watch: Ipv6Watch::open(),
             lease: None,
             acquiring: None,
             plan,
@@ -1910,10 +1914,85 @@ fn query_iface_gateway(ifname: &str) -> Option<Ipv4Addr> {
     parse_ip_route_gateway(&out, ifname)
 }
 
-fn query_iface_ipv6_route(ifname: &str) -> WifiIpv6Route {
+fn read_iface_ipv6_route(ifname: &str) -> Option<WifiIpv6Route> {
     run_cmd_stdout("ip", &["-6", "route", "show", "table", "all", "dev", ifname])
         .map(|out| parse_ip6_routes(&out, ifname))
-        .unwrap_or_default()
+}
+
+fn query_iface_ipv6_route(ifname: &str) -> WifiIpv6Route {
+    read_iface_ipv6_route(ifname).unwrap_or_default()
+}
+
+/// Says when the interface's IPv6 routes are worth reading again. A read forks xnuhost and runs `ip`, which took the
+/// radio thread about 290 page faults and 540 system calls a second when it was done on every check; the kernel
+/// tells of each change itself.
+struct Ipv6Watch {
+    /// A route netlink socket in the IPv6 route and address groups; None: every check reads.
+    events: Option<OwnedFd>,
+    /// When the routes were last read with nothing left to apply.
+    settled: Option<Instant>,
+}
+
+impl Ipv6Watch {
+    fn open() -> Self {
+        let events = Self::subscribe();
+        if events.is_none() {
+            loge!("ikernel: net uplink: no IPv6 route events; reading the routes on every check");
+        }
+        Self { events, settled: None }
+    }
+
+    fn subscribe() -> Option<OwnedFd> {
+        let fd = open_sock(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::NETLINK_ROUTE).ok()?;
+        // SAFETY: a zeroed sockaddr_nl with its family and groups, bound to our own socket.
+        let bound = unsafe {
+            let mut local: libc::sockaddr_nl = std::mem::zeroed();
+            local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            local.nl_groups = RTMGRP_IPV6_ROUTE | RTMGRP_IPV6_IFADDR;
+            libc::bind(
+                fd.as_raw_fd(),
+                (&raw const local).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        (bound == 0).then_some(fd)
+    }
+
+    /// Whether to read the routes now: something changed since they settled, or they were last read long ago. Takes
+    /// the events first, so a change during the read counts for the next check.
+    fn due(&mut self, now: Instant) -> bool {
+        let Some(events) = &self.events else { return true };
+        let mut buf = [0u8; 4096];
+        loop {
+            // SAFETY: reads one event (its content is not needed) into `buf`.
+            let n = unsafe { libc::recv(events.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+            if n > 0 {
+                self.settled = None;
+                continue;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) if n < 0 => {}
+                Some(libc::EAGAIN) if n < 0 => break,
+                // Events were lost: read, and go on listening.
+                Some(libc::ENOBUFS) if n < 0 => self.settled = None,
+                _ => {
+                    self.events = None;
+                    return true;
+                }
+            }
+        }
+        self.settled.is_none_or(|t| now.saturating_duration_since(t) >= IPV6_RECHECK)
+    }
+
+    /// The routes read at `now` are the ones in place.
+    fn settle(&mut self, now: Instant) {
+        self.settled = Some(now);
+    }
+
+    /// The plan changed: the next check reads.
+    fn unsettle(&mut self) {
+        self.settled = None;
+    }
 }
 
 fn assign_ipv4(ifname: &str, ip: Ipv4Addr, prefix: u8) -> bool {
@@ -3176,6 +3255,8 @@ const SIGNAL_PERIOD: Duration = Duration::from_secs(3);
 const RSSI_STEP_DB: i32 = 3;
 /// Check for modem bearer changes even when Wi-Fi is idle.
 const PDN_CHECK_PERIOD: Duration = Duration::from_secs(2);
+/// The longest iOS's IPv6 route goes unread while the kernel reports no change ([`Ipv6Watch`]).
+const IPV6_RECHECK: Duration = Duration::from_secs(60);
 
 fn put_u16(b: &mut Vec<u8>, v: u16) {
     b.extend_from_slice(&v.to_le_bytes());
@@ -5076,6 +5157,7 @@ struct RealRadio {
     extra_dns: Option<(String, Ipv4Addr, Vec<Ipv4Addr>)>,
     // Last Wi-Fi global IPv6 route state installed into table 208 (refreshed non-disruptively as RAs arrive).
     wifi_ipv6: WifiIpv6Route,
+    ipv6_watch: Ipv6Watch,
     // Desired live interfaces (used for lease renewal/cleanup); only installed routes are published.
     plan: RoutePlan,
     lease: Option<LeaseTimer>,
@@ -5152,6 +5234,7 @@ impl RealRadio {
             (self.installed.clone(), true) // only a generated file failed/was replaced
         };
         if plan.wifi.is_some() {
+            self.ipv6_watch.unsettle();
             let ipv6 = query_iface_ipv6_route(&self.ifname);
             if ((!dns_only && self.plan.wifi != plan.wifi) || self.wifi_ipv6 != ipv6 || !self.restore.installed_rule_v6)
                 && apply_ip6_route_plan(&plan, Some(&ipv6))
@@ -5251,8 +5334,19 @@ impl Radio for RealRadio {
         } else if self.plan.wifi.is_some() {
             // SLAAC Router Advertisements often arrive after DHCPv4 succeeds; mirror global IPv6 routes into
             // table 208 without flushing IPv4 routes or interrupting active IPv4 sockets.
-            let ipv6 = query_iface_ipv6_route(&self.ifname);
-            if ipv6 != self.wifi_ipv6 && apply_ip6_route_plan(&self.plan, Some(&ipv6)) {
+            let now = Instant::now();
+            if !self.ipv6_watch.due(now) {
+                return;
+            }
+            let read = read_iface_ipv6_route(&self.ifname);
+            let settled = read.is_some();
+            let ipv6 = read.unwrap_or_default();
+            if ipv6 == self.wifi_ipv6 {
+                if settled {
+                    self.ipv6_watch.settle(now);
+                }
+            } else if apply_ip6_route_plan(&self.plan, Some(&ipv6)) {
+                // Not settled: the next check reads back what this change made of the routes.
                 self.wifi_ipv6 = ipv6;
                 self.restore.installed_rule_v6 = true;
             }
@@ -5990,6 +6084,43 @@ unreachable default dev lo table 254 metric 4278198272\n";
         assert_eq!(lease.router, Some(Ipv4Addr::new(192, 168, 1, 1)));
         assert_eq!(lease.dns, vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(1, 1, 1, 1)]);
         assert!(dhcp_parse_reply(&reply, xid + 1, mac).is_none(), "wrong xid rejected");
+    }
+
+    #[test]
+    fn ipv6_routes_are_read_after_a_change_and_not_on_every_check() {
+        let (kernel, events) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut watch = Ipv6Watch { events: Some(events.into()), settled: None };
+        let t0 = Instant::now();
+        assert!(watch.due(t0), "the first check reads");
+        assert!(watch.due(t0), "a read that failed or changed the routes is followed by another");
+        watch.settle(t0);
+        // A minute of checks, with nothing changed: 30 forks of xnuhost before, none now.
+        let reads = (1..30).filter(|i| watch.due(t0 + PDN_CHECK_PERIOD * *i)).count();
+        assert_eq!(reads, 0);
+        kernel.send(b"route").unwrap();
+        kernel.send(b"address").unwrap();
+        assert!(watch.due(t0 + PDN_CHECK_PERIOD));
+        watch.settle(t0 + PDN_CHECK_PERIOD);
+        assert!(!watch.due(t0 + PDN_CHECK_PERIOD * 2), "both events were for the one read");
+        assert!(watch.due(t0 + PDN_CHECK_PERIOD + IPV6_RECHECK), "read again though nothing was told");
+        watch.settle(t0);
+        watch.unsettle();
+        assert!(watch.due(t0));
+        watch.settle(t0);
+        drop(kernel);
+        let mut deaf = Ipv6Watch { events: None, settled: None };
+        deaf.settle(t0);
+        assert!(deaf.due(t0), "without events every check reads, as before");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_route_socket_takes_the_ipv6_groups_and_is_quiet_without_a_change() {
+        let mut watch = Ipv6Watch::open();
+        assert!(watch.events.is_some());
+        let now = Instant::now();
+        assert!(watch.due(now));
+        assert!(watch.events.is_some(), "an empty socket is not an error");
     }
 
     #[test]

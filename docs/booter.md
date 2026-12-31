@@ -3246,7 +3246,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `net_uplink.rs` (`parse_ip6_routes`, `plan_ip6_commands_with_routes`) mirrors learned
   global/ULA IPv6 on-link prefixes and default routes on `wlan0` into table 208 alongside
   `fe80::/64` and `ff00::/8` (refreshed non-disruptively as SLAAC Router Advertisements
-  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged).
+  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged). The kernel's own IPv6 route and
+  address events (`Ipv6Watch`, a route netlink socket) say when to read them again, once a minute at the latest;
+  before 2026-12-31 every 2 s check ran `ip`. Without the socket (`no IPv6 route events` in `xnuhost.log`) it still does.
   `bsd_if.rs` (`NecpRoutes`, `net_necp_interfaces`, `netsrc_source`) and `bsd_net.rs`
   (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`, `COPY_INTERFACE`) align
   `HAS_IPV6` (`0x2c`), `NECP_INTERFACE_FLAG_IPV6_ROUTABLE` (`0x2000`), `netsrc_source`, and

@@ -189,6 +189,13 @@ Not booted yet with these fixes. The proof on the next boot: the quiet `host CPU
 Light use (12.5 s, 170 % of 800 busy): the script's loops 4.3 s and the leftover feeder 3.8 s of 21.3 s of CPU,
 38 %, and 98 % of the page faults of the processes that lived through it; backboardd 3.9 s, the GPU host 1.3 s, xnuhost 1.1 s, SpringBoard 0.9 s.
 
+More were read from the same captures (`simpleperf stat --per-thread`, 6 s with the screen quiet) and fixed after
+that boot. Host-tested only:
+
+| What | Measured | State |
+|---|---|---|
+| `wifi-ctl-radio` read `wlan0`'s IPv6 routes with `ip -6 route show table all` on each 2 s check: a fork of xnuhost and a new process each time | 3254 system calls and 1739 page faults in 6 s, 1.5 % of a core, without the `ip` process itself | Fixed: a route netlink socket tells of IPv6 route and address changes; the routes are read after one, after a new plan, and once a minute |
+
 Smaller or open:
 
 - The `sensors` thread takes 2.4 % of a core: the hub sends 240 samples a second of each motion sensor where iOS asks
