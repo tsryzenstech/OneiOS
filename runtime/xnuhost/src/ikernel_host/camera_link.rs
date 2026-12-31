@@ -31,7 +31,7 @@ use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
     OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX,
     OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
-    OC_ROLE_WIDE,
+    OC_ROLE_WIDE, PREVIEW_LENS_MASK, PREVIEW_LENS_SHIFT,
 };
 #[cfg(test)]
 use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
@@ -395,6 +395,7 @@ fn same_uid(fd: RawFd) -> bool {
 struct StreamTx {
     feedback: bool,
     raw_still: bool,
+    fused_zoom: bool,
     sending_raw: bool,
     pending_renders: u32,
     last_feedback: Option<(u32, u32)>,
@@ -413,6 +414,7 @@ impl StreamTx {
             prefix: Vec::with_capacity(16 + 6 + HEADER_LEN),
             feedback: false,
             raw_still: false,
+            fused_zoom: false,
             sending_raw: false,
             pending_renders: 0,
             last_feedback: None,
@@ -512,9 +514,10 @@ impl StreamTx {
         let used = (frame.bytes as usize).min(self.raw.len());
         let tight = frame.width as usize * frame.height as usize * 3 / 2;
         if tag == 0 && self.feedback {
-            let current = (frame.role, frame.reserved[1]);
+            let last = self.last_feedback.map(|(role, _)| role);
+            let current = delivered_lens(frame.role, frame.reserved[1], self.fused_zoom, last);
             if self.last_feedback != Some(current) {
-                self.prefix.extend_from_slice(&[2, frame.role as u8]);
+                self.prefix.extend_from_slice(&[2, current.0 as u8]);
                 self.prefix.extend_from_slice(&current.1.to_le_bytes());
                 self.last_feedback = Some(current);
             }
@@ -641,6 +644,28 @@ fn nominal_zoom_tenths(role: u32) -> i32 {
         OC_ROLE_TELE5 => 50,
         _ => 10,
     }
+}
+
+/// `ikernel-camera-zoom=fused` leaves the separate rear sensors out, so every rear lens becomes a zoom ratio of the
+/// logical camera (`zoom_scale`). Android then changes the sensor under one running stream, with no camera closed.
+fn zoom_inventory(cameras: &[OcCamera], fused: bool) -> Vec<OcCamera> {
+    let wide = cameras.iter().any(|c| c.role == OC_ROLE_WIDE && c.facing == OC_FACING_BACK as u32);
+    let sensor = |c: &OcCamera| matches!(c.role, OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5);
+    cameras.iter().filter(|c| !(fused && wide && sensor(c))).copied().collect()
+}
+
+/// Splits the lens code (`PREVIEW_LENS_SHIFT`) off a preview's feedback word. Under a fused zoom the wide camera's
+/// frames carry the lens their own zoom ratio stands for, so the guest crops each one from the field it really shows;
+/// a frame between two ratios keeps the last.
+fn delivered_lens(role: u32, word: u32, fused: bool, last: Option<u32>) -> (u32, u32) {
+    let lens = (word >> PREVIEW_LENS_SHIFT) & PREVIEW_LENS_MASK;
+    let word = word & !(PREVIEW_LENS_MASK << PREVIEW_LENS_SHIFT);
+    let role = match lens {
+        _ if !fused || role != OC_ROLE_WIDE => role,
+        OC_ROLE_WIDE | OC_ROLE_ULTRAWIDE | OC_ROLE_TELE3 | OC_ROLE_TELE5 => lens,
+        _ => last.unwrap_or(role),
+    };
+    (role, word)
 }
 
 fn zoom_scale(requested: u32, actual: u32, cameras: &[OcCamera]) -> f32 {
@@ -1150,18 +1175,21 @@ impl SharedCamera {
 }
 
 #[derive(Clone, Copy)]
-struct ServerTimeouts {
+struct ServerOptions {
     start_ack_ms: i32,
     stop_ack_ms: i32,
     write_stall_ms: i32,
+    /// `ikernel-camera-zoom=fused`
+    fused_zoom: bool,
 }
 
-impl Default for ServerTimeouts {
+impl Default for ServerOptions {
     fn default() -> Self {
         Self {
             start_ack_ms: START_ACK_TIMEOUT_MS,
             stop_ack_ms: STOP_ACK_TIMEOUT_MS,
             write_stall_ms: WRITE_STALL_TIMEOUT_MS,
+            fused_zoom: false,
         }
     }
 }
@@ -1176,19 +1204,25 @@ pub struct CameraServer {
 }
 
 impl CameraServer {
-    pub fn start(path: String, helper_path: String) -> Option<Self> {
+    pub fn start(path: String, helper_path: String, fused_zoom: bool) -> Option<Self> {
         if !std::path::Path::new(&helper_path).is_file() {
             logi!("ikernel: camera: helper {} not present (camera.sock disabled)", helper_path);
             return None;
         }
         let helper_for_log = helper_path.clone();
         let factory: HelperFactory = Box::new(move || Camera::helper(&helper_path, None));
-        let server = Self::start_with_factory(path.clone(), factory, ServerTimeouts::default())?;
-        logi!("ikernel: camera: listening on {} (helper {})", path, helper_for_log);
+        let server =
+            Self::start_with_factory(path.clone(), factory, ServerOptions { fused_zoom, ..Default::default() })?;
+        logi!(
+            "ikernel: camera: listening on {} (helper {}, zoom={})",
+            path,
+            helper_for_log,
+            if fused_zoom { "fused" } else { "lens" }
+        );
         Some(server)
     }
 
-    fn start_with_factory(path: String, factory: HelperFactory, timeouts: ServerTimeouts) -> Option<Self> {
+    fn start_with_factory(path: String, factory: HelperFactory, timeouts: ServerOptions) -> Option<Self> {
         let listener = match bind_stream(&path) {
             Ok(fd) => fd,
             Err(e) => {
@@ -1290,7 +1324,7 @@ fn serve_loop(
     stop: OwnedFd,
     stopped: Arc<AtomicBool>,
     source: SharedCamera,
-    timeouts: ServerTimeouts,
+    timeouts: ServerOptions,
     path: &str,
 ) {
     // Keep a single persistent `oneios-camera` helper across connections (it holds a camera HAL session only between
@@ -1703,7 +1737,7 @@ fn stream_peer(
     stop: &OwnedFd,
     stopped: &AtomicBool,
     source: &SharedCamera,
-    timeouts: ServerTimeouts,
+    timeouts: ServerOptions,
     helper: &mut Option<HelperSession>,
 ) {
     set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
@@ -1719,10 +1753,13 @@ fn stream_peer(
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
     let model = HOST_MODEL.as_deref();
     let yuv_default = model.is_some_and(yuv_still_model);
-    let mut raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
+    // The Bayer still of a logical camera ignores its zoom ratio: it is always the wide sensor's whole field.
+    let mut raw_allowed =
+        !timeouts.fused_zoom && raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
     let is_s26 = model.is_some_and(|model| model.starts_with("SM-S948"));
 
     let Some(mut session) = camera_session(helper, source) else { return };
+    let mut cameras = zoom_inventory(&session.cameras, timeouts.fused_zoom);
     // Drain any immediately-queued extended control packets (e.g. OP_SELECT_ROLE for Ultrawide/Telephoto or initial
     // AF/AE/Zoom overrides sent right after open("/dev/idroid-camera-stream")) before opening the HAL stream.
     let mut parser = ControlStreamParser::default();
@@ -1731,7 +1768,7 @@ fn stream_peer(
         return;
     }
     let Some(mut requested_role) = mode_role(mode) else { return };
-    let mut selected = select_camera(mode, &session.cameras);
+    let mut selected = select_camera(mode, &cameras);
     let mut requested_size: Option<(u32, u32)> = None;
     let mut requested_fps: Option<u32> = None;
     let mut initial_controls = Vec::new();
@@ -1742,7 +1779,7 @@ fn stream_peer(
     for cmd in initial_cmds {
         match cmd {
             GuestCommand::SelectRole(r) => {
-                if let Some(sel) = select_camera_for_role(r, &session.cameras) {
+                if let Some(sel) = select_camera_for_role(r, &cameras) {
                     if requested_role != r {
                         initial_controls.retain(|c| !matches!(c, CameraControl::ZoomRatio(_)));
                     }
@@ -1773,9 +1810,9 @@ fn stream_peer(
 
     let Some(mut notify) = listen_camera(session) else { return };
     let mut active_rotation = sensor_to_guest_rotation(default_orientation);
-    let mut zoom_factor = zoom_scale(requested_role, role, &session.cameras);
+    let mut zoom_factor = zoom_scale(requested_role, role, &cameras);
     let mut active_controls = ControlState::default();
-    let still_req = camera_still_request(is_s26 && !raw_still, role, &session.cameras);
+    let still_req = camera_still_request(is_s26 && !raw_still, role, &cameras);
     let (preview_w, preview_h) = camera_preview_request(is_s26, raw_still, role, requested_fps.is_some(), req_w, req_h);
     let preview_fps = requested_fps.unwrap_or_else(|| camera_preview_fps(is_s26, raw_still, role));
     logi!(
@@ -1825,6 +1862,7 @@ fn stream_peer(
     let mut tx = StreamTx::new();
     tx.feedback = feedback;
     tx.raw_still = raw_still;
+    tx.fused_zoom = timeouts.fused_zoom;
     let mut last_preview_ts_ns = 0u64;
     let mut last_still_ts_ns = 0u64;
     let mut header_sent = false;
@@ -1906,6 +1944,7 @@ fn stream_peer(
             // listener and sequence prevent a stale State or frame satisfying Start.
             let Some(fresh) = camera_session(helper, source) else { return };
             session = fresh;
+            cameras = zoom_inventory(&session.cameras, timeouts.fused_zoom);
             if stopped.load(Ordering::Acquire) || peer_already_closed(peer.as_raw_fd()) {
                 return;
             }
@@ -1929,7 +1968,7 @@ fn stream_peer(
                 false,
                 (req_w, req_h),
                 requested_fps,
-                &session.cameras,
+                &cameras,
                 &mut active_controls,
                 active_rotation,
                 timeouts.start_ack_ms,
@@ -2023,7 +2062,7 @@ fn stream_peer(
             if fds[0].revents & libc::POLLIN != 0 && !parser.read_batch(peer.as_raw_fd(), &mut cmds) {
                 break;
             }
-            coalesce_lens_bursts(&mut cmds, &session.cameras);
+            coalesce_lens_bursts(&mut cmds, &cameras);
             for cmd in cmds.drain(..) {
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
@@ -2061,8 +2100,8 @@ fn stream_peer(
                             requested_size = Some((sw, sh));
                             (req_w, req_h) = (sw, sh);
                             candidate_frame = None;
-                            started_raw = tx.raw_still
-                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
+                            started_raw =
+                                tx.raw_still && camera_still_request(is_s26 && !tx.raw_still, role, &cameras).is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2071,7 +2110,7 @@ fn stream_peer(
                                 tx.raw_still,
                                 (req_w, req_h),
                                 requested_fps,
-                                &session.cameras,
+                                &cameras,
                                 &mut active_controls,
                                 active_rotation,
                                 timeouts.start_ack_ms,
@@ -2097,8 +2136,8 @@ fn stream_peer(
                         if !header_sent && requested_fps != Some(fps) {
                             requested_fps = Some(fps);
                             candidate_frame = None;
-                            started_raw = tx.raw_still
-                                && camera_still_request(is_s26 && !tx.raw_still, role, &session.cameras).is_some();
+                            started_raw =
+                                tx.raw_still && camera_still_request(is_s26 && !tx.raw_still, role, &cameras).is_some();
                             if let Err(e) = restart_before_header(
                                 &session.camera,
                                 &notify,
@@ -2107,7 +2146,7 @@ fn stream_peer(
                                 tx.raw_still,
                                 (req_w, req_h),
                                 requested_fps,
-                                &session.cameras,
+                                &cameras,
                                 &mut active_controls,
                                 active_rotation,
                                 timeouts.start_ack_ms,
@@ -2136,7 +2175,7 @@ fn stream_peer(
                             continue;
                         }
                         if let Some((new_role, new_w, new_h, new_orient)) =
-                            select_camera_for_role(wanted_role, &session.cameras)
+                            select_camera_for_role(wanted_role, &cameras)
                         {
                             requested_role = wanted_role;
                             let same_lens = new_role == role;
@@ -2147,8 +2186,7 @@ fn stream_peer(
                                 // The wire header stays fixed for this connection. The sensor selection does
                                 // not. Capping a 4080x3060 lens at the previous lens's 4000x3000 can make
                                 // Camera3 choose a preview-sized source, then enlarge it to the wire dimensions.
-                                let target_still =
-                                    camera_still_request(is_s26 && !tx.raw_still, new_role, &session.cameras);
+                                let target_still = camera_still_request(is_s26 && !tx.raw_still, new_role, &cameras);
                                 let (preview_w, preview_h) = camera_preview_request(
                                     is_s26,
                                     tx.raw_still,
@@ -2212,7 +2250,7 @@ fn stream_peer(
                                 // Start stops the old lens and resets its controls before opening the new one.
                                 replay_controls_for_role(&session.camera, &active_controls, active_rotation);
                             }
-                            zoom_factor = zoom_scale(requested_role, role, &session.cameras);
+                            zoom_factor = zoom_scale(requested_role, role, &cameras);
                             if same_lens || zoom_factor != 1.0 {
                                 let zoom = routed_control(CameraControl::ZoomRatio(1.0), zoom_factor);
                                 forward_control(&session.camera, &mut active_controls, zoom, active_rotation);
@@ -2729,6 +2767,121 @@ mod tests {
     }
 
     #[test]
+    fn a_fused_zoom_keeps_one_rear_camera_and_reports_the_lens_of_each_frame() {
+        let cam = |role, facing: i32, equiv35_mm| OcCamera {
+            role,
+            facing: facing as u32,
+            equiv35_mm,
+            max_width: 4080,
+            max_height: 3060,
+            ..Default::default()
+        };
+        // SM-S928B's inventory.
+        let phone = [
+            cam(OC_ROLE_WIDE, OC_FACING_BACK, 22),
+            cam(OC_ROLE_FRONT, OC_FACING_FRONT, 25),
+            cam(OC_ROLE_ULTRAWIDE, OC_FACING_BACK, 14),
+            cam(OC_ROLE_TELE3, OC_FACING_BACK, 61),
+            cam(OC_ROLE_TELE5, OC_FACING_BACK, 113),
+        ];
+        assert_eq!(zoom_inventory(&phone, false), phone);
+        let fused = zoom_inventory(&phone, true);
+        assert_eq!(fused, phone[..2]);
+        for (wanted, ratio) in
+            [(OC_ROLE_ULTRAWIDE, 0.5), (OC_ROLE_WIDE, 1.0), (OC_ROLE_TELE3, 3.0), (OC_ROLE_TELE5, 5.0)]
+        {
+            assert_eq!(select_camera_for_role(wanted, &fused).unwrap().0, OC_ROLE_WIDE);
+            assert_eq!(zoom_scale(wanted, OC_ROLE_WIDE, &fused), ratio);
+        }
+        assert_eq!(select_camera_for_role(OC_ROLE_FRONT, &fused).unwrap().0, OC_ROLE_FRONT);
+        // Without a wide camera there is nothing to zoom.
+        assert_eq!(zoom_inventory(&phone[2..], true), phone[2..]);
+
+        let word = |lens: u32| 0xfe70_0b80 | (lens << PREVIEW_LENS_SHIFT);
+        let plain = 0xfe70_0b80;
+        assert_eq!(delivered_lens(OC_ROLE_WIDE, word(OC_ROLE_TELE3), true, None), (OC_ROLE_TELE3, plain));
+        assert_eq!(delivered_lens(OC_ROLE_WIDE, word(0), true, Some(OC_ROLE_TELE3)), (OC_ROLE_TELE3, plain));
+        assert_eq!(delivered_lens(OC_ROLE_WIDE, word(0), true, None), (OC_ROLE_WIDE, plain));
+        assert_eq!(delivered_lens(OC_ROLE_FRONT, word(OC_ROLE_WIDE), true, None), (OC_ROLE_FRONT, plain));
+        // A separate telephoto runs at ratio 1. Its own role stands.
+        assert_eq!(delivered_lens(OC_ROLE_TELE3, word(OC_ROLE_WIDE), false, None), (OC_ROLE_TELE3, plain));
+    }
+
+    /// Serves one rear stream: `after` goes out behind a shutter, in the same write. Returns the lens reported for
+    /// each preview up to `until` or `frames` of them, with 0 for the photo, and the controls that each lens got.
+    fn shutter_then(
+        name: &str,
+        fused_zoom: bool,
+        after: &[u8],
+        until: u32,
+        frames: usize,
+    ) -> (Vec<u32>, Vec<(u32, CameraControl)>) {
+        use std::io::{Read, Write};
+        let sock_path = format!("/tmp/oneios-cam-link-test-{}-{name}.sock", std::process::id());
+        let (spawns, live) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log: ControlLog = Default::default();
+        let (joins_f, log_f) = (joins.clone(), log.clone());
+        let mut server = CameraServer::start_with_factory(
+            sock_path.clone(),
+            Box::new(move || {
+                spawn_inproc_helper_with_log(
+                    false,
+                    spawns.clone(),
+                    live.clone(),
+                    joins_f.clone(),
+                    Some(log_f.clone()),
+                    None,
+                )
+            }),
+            ServerOptions { fused_zoom, ..Default::default() },
+        )
+        .expect("start CameraServer");
+        let mut client = connect_unix_client(&sock_path);
+        client.write_all(&[MODE_BACK, CMD_FEEDBACK]).unwrap();
+        let mut hdr = [0u8; 16];
+        client.read_exact(&mut hdr).unwrap();
+        let dim = |at: usize| u32::from_le_bytes(hdr[at..at + 4].try_into().unwrap()) as usize;
+        let bytes = [dim(0) * dim(4) * 3 / 2, dim(8) * dim(12) * 3 / 2];
+        let mut payload = vec![0u8; 8 + bytes[0].max(bytes[1])];
+        let (mut seen, mut role) = (Vec::new(), 0);
+        while seen.len() < frames && role != until {
+            let mut tag = [0u8; 1];
+            client.read_exact(&mut tag).unwrap();
+            if tag[0] == 2 {
+                let mut record = [0u8; 5];
+                client.read_exact(&mut record).unwrap();
+                role = u32::from(record[0]);
+                continue;
+            }
+            client.read_exact(&mut payload[..8 + bytes[usize::from(tag[0])]]).unwrap();
+            if seen.is_empty() {
+                client.write_all(&[&[CMD_STILL], after].concat()).unwrap();
+            }
+            seen.push(if tag[0] == 1 { 0 } else { role });
+        }
+        seen.push(role);
+        drop(client);
+        server.stop();
+        for handle in joins.lock().unwrap().drain(..) {
+            handle.join().unwrap();
+        }
+        let controls = log.lock().unwrap().clone();
+        (seen, controls)
+    }
+
+    #[test]
+    fn a_fused_zoom_changes_lens_on_the_running_camera() {
+        let mut select = Vec::new();
+        push_ext(&mut select, OP_SELECT_ROLE, &[OC_ROLE_TELE3 as u8]);
+        push_ext(&mut select, OP_ZOOM, &1000u32.to_le_bytes());
+        let (seen, controls) = shutter_then("fused", true, &select, OC_ROLE_TELE3, 30);
+        assert!(controls.contains(&(OC_ROLE_WIDE, CameraControl::ZoomRatio(3.0))), "{controls:?}");
+        assert!(controls.iter().all(|&(role, _)| role == OC_ROLE_WIDE), "no other camera opened: {controls:?}");
+        assert_eq!(seen.iter().filter(|&&s| s == 0).count(), 1, "{seen:?}");
+    }
+
+    #[test]
     fn preview_feedback_requires_opt_in_and_tracks_lens_changes() {
         use std::io::Read;
         let (fd, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3116,7 +3269,7 @@ mod tests {
         let mut server = CameraServer::start_with_factory(
             sock_path.clone(),
             Box::new(move || spawn_inproc_helper(false, spawns_f.clone(), live_f.clone(), joins_f.clone())),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
 
@@ -3229,7 +3382,7 @@ mod tests {
                         Some(log.clone()),
                     )
                 }),
-                ServerTimeouts { start_ack_ms: 250, ..ServerTimeouts::default() },
+                ServerOptions { start_ack_ms: 250, ..ServerOptions::default() },
             )
             .unwrap();
             let mut client = connect_unix_client(&path);
@@ -3274,7 +3427,12 @@ mod tests {
                 let is_first = spawns_f.load(Ordering::Acquire) == 0;
                 spawn_inproc_helper(is_first, spawns_f.clone(), live_f.clone(), joins_f.clone())
             }),
-            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
+            ServerOptions {
+                start_ack_ms: 150,
+                stop_ack_ms: 150,
+                write_stall_ms: WRITE_STALL_TIMEOUT_MS,
+                fused_zoom: false,
+            },
         )
         .expect("start CameraServer");
 
@@ -3331,7 +3489,12 @@ mod tests {
                     Some(gate.clone()),
                 )
             }),
-            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
+            ServerOptions {
+                start_ack_ms: 150,
+                stop_ack_ms: 150,
+                write_stall_ms: WRITE_STALL_TIMEOUT_MS,
+                fused_zoom: false,
+            },
         )
         .expect("start CameraServer");
 
@@ -3381,7 +3544,12 @@ mod tests {
                     None,
                 )
             }),
-            ServerTimeouts { start_ack_ms: 150, stop_ack_ms: 150, write_stall_ms: WRITE_STALL_TIMEOUT_MS },
+            ServerOptions {
+                start_ack_ms: 150,
+                stop_ack_ms: 150,
+                write_stall_ms: WRITE_STALL_TIMEOUT_MS,
+                fused_zoom: false,
+            },
         )
         .expect("start CameraServer");
 
@@ -3453,7 +3621,7 @@ mod tests {
                 }
                 spawn_inproc_helper(false, spawns_f.clone(), live_f.clone(), joins_f.clone())
             }),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
 
@@ -3703,7 +3871,7 @@ mod tests {
         let mut server = CameraServer::start_with_factory(
             path.clone(),
             Box::new(move || spawn_inproc_helper(false, Arc::default(), Arc::default(), handles.clone())),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .unwrap();
         let mut client = connect_unix_client(&path);
@@ -3833,7 +4001,7 @@ mod tests {
                     Some(torch_f.clone()),
                 )
             }),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
 
@@ -3951,7 +4119,7 @@ mod tests {
                     None,
                 )
             }),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
 
@@ -4011,7 +4179,7 @@ mod tests {
                     None,
                 )
             }),
-            ServerTimeouts { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 3_000 },
+            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 3_000, fused_zoom: false },
         )
         .expect("start CameraServer");
 
@@ -4084,7 +4252,7 @@ mod tests {
         let mut server = CameraServer::start_with_factory(
             sock_path.clone(),
             Box::new(move || spawn_inproc_helper(false, spawns_f.clone(), live_f.clone(), joins_f.clone())),
-            ServerTimeouts { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 150 },
+            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 150, fused_zoom: false },
         )
         .expect("start CameraServer");
 
@@ -4203,7 +4371,7 @@ mod tests {
                     Some(gate_f.clone()),
                 )
             }),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
         let camera = server.helper.acquire().expect("start in-process helper");
@@ -4296,7 +4464,7 @@ mod tests {
                     None,
                 )
             }),
-            ServerTimeouts::default(),
+            ServerOptions::default(),
         )
         .expect("start CameraServer");
 
