@@ -651,22 +651,22 @@ struct ParkedLens {
     role: u32,
     /// The zoom asked for on that lens. The current one never sees it.
     zoom: Option<f32>,
-    deadline: Instant,
 }
 
-impl ParkedLens {
-    /// Takes the change once no photo is pending. Past the deadline the photo is given up, or the change would wait
-    /// for ever behind a still that the HAL never returned.
-    fn resume(parked: &mut Option<Self>, stills: &mut VecDeque<u32>, now: Instant) -> Option<Self> {
-        if !stills.is_empty() {
-            if now < parked.as_ref()?.deadline {
-                return None;
-            }
-            logi!("ikernel: camera: no photo from the current lens in time; changing lens without it");
-            stills.clear();
-        }
-        parked.take()
+/// Is a photo still on its way on the current lens? A RAW one is until the guest has developed it: iOS frames it by
+/// the lens of the newest preview, which would by then be the next lens. `progress` is the last shutter, delivery or
+/// render. Long after it the photo is given up, or a still that the HAL never returned would hold every later change.
+fn photo_holds_lens(stills: &mut VecDeque<u32>, tx: &mut StreamTx, progress: Instant, now: Instant) -> bool {
+    if stills.is_empty() && !tx.sending_raw && tx.pending_renders == 0 {
+        return false;
     }
+    if now < progress + LENS_CHANGE_AFTER_STILL {
+        return true;
+    }
+    logi!("ikernel: camera: no photo from the current lens in time; changing lens without it");
+    stills.clear();
+    tx.pending_renders = 0;
+    false
 }
 
 /// `ikernel-camera-zoom=fused` leaves the separate rear sensors out, so every rear lens becomes a zoom ratio of the
@@ -1602,12 +1602,12 @@ fn first_frame_choice(read_valid: bool, has_candidate: bool, deadline_expired: b
     }
 }
 
+/// The longest a lens change waits for the next step of a photo on the old lens (a flash still measures first).
+const LENS_CHANGE_AFTER_STILL: Duration = Duration::from_secs(4);
+
 /// One UI's 12 MP stills on the SM-S948 are 4000x3000 (portrait 3000x4000) on every lens.
 /// The 200 MP wide sensor and 3x telephoto advertise other 4:3 readouts in the HAL; the host
 /// stream uniformly scales the 3x 3648x2736 output to this geometry without cropping.
-/// The longest a lens change waits for a photo already requested on the old lens (a flash still measures first).
-const LENS_CHANGE_AFTER_STILL: Duration = Duration::from_secs(4);
-
 const S26_STILL_WIDTH: u32 = 4000;
 const S26_STILL_HEIGHT: u32 = 3000;
 
@@ -1779,7 +1779,8 @@ fn stream_peer(
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
     let model = HOST_MODEL.as_deref();
     let yuv_default = model.is_some_and(yuv_still_model);
-    // The Bayer still of a logical camera ignores its zoom ratio: it is always the wide sensor's whole field.
+    // Not measured: a logical camera's Bayer still is expected to ignore the zoom ratio and show the wide sensor's
+    // whole field, so a fused zoom takes YUV stills.
     let mut raw_allowed =
         !timeouts.fused_zoom && raw_camera_allowed(raw_setting.as_deref(), yuv_default || incoming.raw_hung);
     let is_s26 = model.is_some_and(|model| model.starts_with("SM-S948"));
@@ -1913,6 +1914,7 @@ fn stream_peer(
     let mut start_deadline = Instant::now() + Duration::from_millis(timeouts.start_ack_ms.max(1) as u64);
     let mut cmds = Vec::new();
     let mut parked: Option<ParkedLens> = None;
+    let mut photo_progress = Instant::now();
 
     const MAX_PENDING_STILLS: usize = 16;
     let enqueue_still = |camera: &Camera,
@@ -2017,7 +2019,7 @@ fn stream_peer(
             }
             continue;
         }
-        let resumed = ParkedLens::resume(&mut parked, &mut pending_still_tags, now);
+        let resume = parked.is_some() && !photo_holds_lens(&mut pending_still_tags, &mut tx, photo_progress, now);
         let mut poll_timeout_ms = if !stream_started {
             start_deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32
         } else if header_sent {
@@ -2037,10 +2039,13 @@ fn stream_peer(
             let tx_rem = tx.remaining_ms(timeouts.write_stall_ms).max(1);
             poll_timeout_ms = if poll_timeout_ms < 0 { tx_rem } else { poll_timeout_ms.min(tx_rem) };
         }
-        if resumed.is_some() {
+        if resume {
             poll_timeout_ms = 0;
-        } else if let Some(waiting) = &parked {
-            let left = waiting.deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
+        } else if parked.is_some() {
+            let left = (photo_progress + LENS_CHANGE_AFTER_STILL)
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i32::MAX as u128) as i32;
             poll_timeout_ms = if poll_timeout_ms < 0 { left } else { poll_timeout_ms.min(left) };
         }
         let peer_events = libc::POLLIN | libc::POLLHUP | if tx.is_busy() { libc::POLLOUT } else { 0 };
@@ -2064,6 +2069,8 @@ fn stream_peer(
             }
             break;
         }
+        // Taken only now: an interrupted poll goes round again and must not lose the change.
+        let resumed = if resume { parked.take() } else { None };
         if r == 0 && resumed.is_none() {
             if tx.timed_out(timeouts.write_stall_ms) {
                 loge!(
@@ -2109,8 +2116,12 @@ fn stream_peer(
                     GuestCommand::Feedback => tx.feedback = true,
                     // A late opt-in applies at the next lens open. Do not interrupt preview.
                     GuestCommand::RawStill => tx.raw_still = raw_allowed,
-                    GuestCommand::RawRendered(status) => tx.raw_rendered(status),
+                    GuestCommand::RawRendered(status) => {
+                        tx.raw_rendered(status);
+                        photo_progress = Instant::now();
+                    }
                     GuestCommand::Still => {
+                        photo_progress = Instant::now();
                         if stream_started {
                             enqueue_still(
                                 &session.camera,
@@ -2216,18 +2227,18 @@ fn stream_peer(
                         let _ = session.camera.set_torch(role, lvl);
                     }
                     GuestCommand::SelectRole(wanted_role) => {
-                        let waited = parked.take();
+                        parked = None;
                         if wanted_role == requested_role {
                             continue;
                         }
                         if let Some((new_role, new_w, new_h, new_orient)) =
                             select_camera_for_role(wanted_role, &cameras)
                         {
-                            if new_role != role && !pending_still_tags.is_empty() {
+                            if new_role != role
+                                && photo_holds_lens(&mut pending_still_tags, &mut tx, photo_progress, Instant::now())
+                            {
                                 // Closing the lens now would lose the photo the shutter just asked for.
-                                let deadline =
-                                    waited.map_or_else(|| Instant::now() + LENS_CHANGE_AFTER_STILL, |w| w.deadline);
-                                parked = Some(ParkedLens { role: wanted_role, zoom: None, deadline });
+                                parked = Some(ParkedLens { role: wanted_role, zoom: None });
                                 continue;
                             }
                             requested_role = wanted_role;
@@ -2351,6 +2362,9 @@ fn stream_peer(
                 negotiated_still,
                 session.camera.pid()
             );
+            if deferred_stills > 0 {
+                photo_progress = Instant::now();
+            }
             while deferred_stills > 0 {
                 deferred_stills -= 1;
                 enqueue_still(
@@ -2384,6 +2398,7 @@ fn stream_peer(
                     false
                 };
                 if matched {
+                    photo_progress = Instant::now();
                     let ts_ns = monotonic_frame_ts(still_frame.timestamp_ns, &mut last_still_ts_ns);
                     if tx.send_frame(peer.as_raw_fd(), &still_frame, 1, ts_ns, header_still_dims).is_err() {
                         break;
@@ -2935,22 +2950,27 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_lens_change_gives_up_on_a_photo_that_never_comes() {
+    fn a_photo_holds_the_lens_until_developed_but_not_for_ever() {
         let t0 = Instant::now();
-        let park = |zoom| Some(ParkedLens { role: OC_ROLE_TELE3, zoom, deadline: t0 + LENS_CHANGE_AFTER_STILL });
+        let late = t0 + LENS_CHANGE_AFTER_STILL;
+        let mut tx = StreamTx::new();
         let mut stills = VecDeque::from([7u32]);
-        let mut parked = park(Some(1.2));
-        assert!(ParkedLens::resume(&mut parked, &mut stills, t0).is_none());
-        assert!(parked.is_some() && stills.len() == 1);
-        let lens = ParkedLens::resume(&mut parked, &mut stills, t0 + LENS_CHANGE_AFTER_STILL).unwrap();
-        assert_eq!((lens.role, lens.zoom), (OC_ROLE_TELE3, Some(1.2)));
-        assert!(stills.is_empty() && parked.is_none(), "it cannot park again behind the same photo");
-        // The photo arrived: no waiting for the deadline. With nothing parked a pending photo is left alone.
-        parked = park(None);
-        assert!(ParkedLens::resume(&mut parked, &mut stills, t0).is_some());
-        stills.push_back(8);
-        assert!(ParkedLens::resume(&mut parked, &mut stills, t0 + LENS_CHANGE_AFTER_STILL * 2).is_none());
-        assert_eq!(stills, [8]);
+        assert!(photo_holds_lens(&mut stills, &mut tx, t0, t0));
+        assert_eq!(stills, [7]);
+        assert!(!photo_holds_lens(&mut stills, &mut tx, t0, late));
+        assert!(stills.is_empty(), "a photo that never comes cannot hold the next change too");
+        // A delivered RAW photo is framed by the newest preview's lens until the guest has developed it.
+        tx.sending_raw = true;
+        assert!(photo_holds_lens(&mut stills, &mut tx, t0, t0));
+        (tx.sending_raw, tx.pending_renders) = (false, 1);
+        assert!(photo_holds_lens(&mut stills, &mut tx, t0, t0));
+        tx.raw_rendered(3);
+        assert!(!photo_holds_lens(&mut stills, &mut tx, t0, t0));
+        // A render that is never acknowledged is given up as well, and a newer photo gets its own full wait.
+        tx.pending_renders = 1;
+        assert!(photo_holds_lens(&mut stills, &mut tx, late, late));
+        assert!(!photo_holds_lens(&mut stills, &mut tx, t0, late));
+        assert_eq!(tx.pending_renders, 0);
     }
 
     #[test]

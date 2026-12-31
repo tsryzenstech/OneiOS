@@ -3708,14 +3708,16 @@ vImage, 2 means it used software and 0 signals a render failure. The
 host accepts one acknowledgement per RAW frame. Check the resulting
 photo in Photos separately.
 
-A lens change that arrives while a photo is on its way waits for that photo, for 4 s at most.
-Closing the camera at once lost the shot. Only the last lens asked for is opened.
+A lens change that arrives while a photo is on its way waits for that photo. Closing the camera
+at once lost the shot. A RAW photo holds the lens until the guest acknowledges its render, since
+iOS frames a photo by the lens of the newest preview. The wait ends 4 s after the last shutter,
+delivery or acknowledgement. Only the last lens asked for is opened.
 
 `ikernel-camera-zoom=fused` keeps the logical rear camera open for every rear lens and turns
 each lens request into its zoom ratio, so Android changes the sensor under a running stream.
 The helper reports the lens a frame's own ratio stands for in bits 12 to 14 of the feedback
 word. The link sends it as the role byte and clears the bits. RAW stills are off in this mode,
-since a logical camera's Bayer output ignores the ratio. The default, `lens`, opens each rear
+since a logical camera's Bayer output is expected to ignore the ratio (a guess, not measured). The default, `lens`, opens each rear
 sensor by itself. The line `ikernel: camera: listening on` names the mode. It is host-tested
 only and needs a phone comparison before any change of default.
 
