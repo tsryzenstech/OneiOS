@@ -255,8 +255,17 @@ threshold (cosine 0.90) has not been tested against other people. Any error,
 missing model or refused camera leaves the passcode as the only way in. The
 prints stay in a root-only file on the phone.
 
-On 24C69 the daemon also needs an identity that was missing until 2026-12-31:
+On 24C69 it also needs two things that were missing until 2026-12-31:
 
+- **The faceprint model.** 24C69 has the faceprint network
+  `facerec_fp3.1.3b_fa1.3` for the Neural Engine only, which iKernel does not
+  have. macOS 27.3 (26C62) ships the CPU weights of the same network. With iOS
+  stopped, `oneios-tool phone ikernel update --face-model` copies that one file
+  from the Mac to the guest's Vision framework, after checking its digest and
+  the digests of the guest's own `.net` and `.shape`. It is an Apple file: it is
+  never committed or packaged, and a newly prepared guest root needs the copy
+  again. Without it the daemon says `faceprint: Vision cannot make one here`
+  and an enrollment ends at once with an error.
 - **The camera.** `cameracaptured` treats a process that is neither an app nor
   an XPC service as permanently in the background and interrupts its session.
   The exceptions need the entitlement

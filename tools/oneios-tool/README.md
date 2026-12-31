@@ -236,6 +236,7 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   With iOS stopped, use `phone ikernel update --passcode FILE` to update both the guest and
   the staged V54 runtime, including its file hashes and IDs. Add `--ikernel FILE` when rebuilding iKernel.
   For the first Face ID install include `--passcode FILE --face-id FILE --face-unlock FILE` together.
+  `--face-model [FILE]` copies the faceprint model 24C69 lacks from this Mac (macOS 27.3) into the stopped guest.
   A later update can reuse the remaining helpers when their runtime hashes match.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode
   from the default iKernel guest root. It refuses an active session.

@@ -26,6 +26,7 @@
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
 //! - `update --passcode`, `--face-id` and `--face-unlock` update the V54 kit and the stopped guest together.
+//! - `update --face-model`: copy the faceprint network's CPU weights from this Mac into the stopped guest.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
@@ -458,6 +459,10 @@ pub enum Command {
         /// Install the signed Face ID daemon with the UI library and passcode helper.
         #[arg(long, value_name = "FILE")]
         face_unlock: Option<PathBuf>,
+        /// Copy the CPU weights of Vision's faceprint network, which 24C69 lacks, from this Mac (macOS 27.3) or FILE
+        /// into the stopped guest. Face ID needs them. An Apple file: it is never packaged.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = MAC_FACE_MODEL)]
+        face_model: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -1992,6 +1997,32 @@ fn valid_rel_path(rel: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The faceprint network 24C69 and macOS 27.3 (26C62) share. iOS ships it for the Neural Engine only, macOS with the
+/// CPU weights. The digests are of 24C69's .net and .shape and of the weights that belong to them.
+const VISION_DIR: &str = "System/Library/Frameworks/Vision.framework";
+const FACE_NET: &str = "facerec_fp3.1.3b_fa1.3.espresso";
+const FACE_NET_SHA256: &str = "afe097779e073335cb8ca5ce54f975fbc7f5879700f6a81379bdc039e7e634cd";
+const FACE_SHAPE_SHA256: &str = "9ff70b9eabe27e52cbf7958905fcc16a48b8d2616921bbe20fb297ccba9e7dbd";
+const FACE_WEIGHTS_SHA256: &str = "46d73c78cc8230c132fbcc95daae7161762a6e5809242049fd5d5a80fe3d42c8";
+const MAC_FACE_MODEL: &str =
+    "/System/Library/Frameworks/Vision.framework/Versions/A/Resources/facerec_fp3.1.3b_fa1.3.espresso.weights_nonane";
+
+fn face_model_item(path: &Path) -> Result<UpdateItem> {
+    let sha256 = sha256_file_local(path)?;
+    ensure!(
+        sha256 == FACE_WEIGHTS_SHA256,
+        "{} is not the face model of iOS 24C69: take it from a Mac with macOS 27.3",
+        path.display()
+    );
+    Ok(UpdateItem {
+        local: path.to_owned(),
+        rel: format!("{VISION_DIR}/{FACE_NET}.weights_nonane"),
+        sha256,
+        mode: "0644",
+        in_root: true,
+    })
+}
+
 const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
 
 pub fn collect_update_items(
@@ -2130,7 +2161,7 @@ pub fn collect_update_items(
     }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id or --face-unlock"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock or --face-model"
         );
     }
     Ok(items)
@@ -2216,6 +2247,13 @@ expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
         s += &format!(
             "if grep -qaF {id} \"$P/f{idx}\" && ! grep -qaF {id} \"{tool}\"; then \
              echo '@@REFUSED the runtime is older than this Face ID daemon: update the runtime first, or pass --runtime-file bin/oneios-tool=PATH too'; exit 1; fi\n"
+        );
+    }
+    if items.iter().any(|item| item.in_root && item.sha256 == FACE_WEIGHTS_SHA256) {
+        s += &format!(
+            r#"f="$S/ikernel-root/{VISION_DIR}/{FACE_NET}"
+[ "$(sha256sum "$f.net" | cut -d' ' -f1)" = {FACE_NET_SHA256} ] && [ "$(sha256sum "$f.shape" | cut -d' ' -f1)" = {FACE_SHAPE_SHA256} ] || {{ echo '@@REFUSED the guest is not iOS 24C69: the face model does not belong to its Vision'; exit 1; }}
+"#
         );
     }
     for (idx, item) in items.iter().enumerate() {
@@ -2897,6 +2935,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         passcode,
         face_id,
         face_unlock,
+        face_model,
     } = command
     else {
         return Ok(Vec::new());
@@ -2910,7 +2949,15 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
             files.push(format!("{}/{rel}={path}", pack::IKERNEL_GUEST));
         }
     }
-    collect_update_items(
+    let model = face_model.as_deref().map(face_model_item).transpose()?;
+    if let Some(model) = &model {
+        if [gpuhost, ikernel, xnuhost, registry, bundle, ultra_island, vpn_auth].iter().all(|p| p.is_none())
+            && files.is_empty()
+        {
+            return Ok(vec![model.clone()]);
+        }
+    }
+    let mut items = collect_update_items(
         gpuhost.as_deref(),
         ikernel.as_deref(),
         xnuhost.as_deref(),
@@ -2919,7 +2966,9 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         bundle.as_deref(),
         ultra_island.as_deref(),
         vpn_auth.as_deref(),
-    )
+    )?;
+    items.extend(model);
+    Ok(items)
 }
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
     if let Command::InstallJailbreak { local: true, .. } = &command {
@@ -5614,6 +5663,41 @@ esac
                 assert!(ids.contains(&format!(" {}\n", item.rel)));
             }
         }
+    }
+
+    #[test]
+    fn face_model_is_the_pinned_file_and_goes_to_the_guest_only() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--face-model"]).unwrap();
+        assert!(
+            matches!(parsed.cmd, Command::Update { face_model: Some(ref p), .. } if p == Path::new(MAC_FACE_MODEL))
+        );
+        let dir = std::env::temp_dir().join(format!("oneios-face-model-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let other = dir.join("weights");
+        fs::write(&other, b"another model").unwrap();
+        let args = ["ikernel", "update", "--face-model", other.to_str().unwrap()];
+        let refused = planned_update(&Cli::try_parse_from(args).unwrap().cmd).unwrap_err();
+        assert!(refused.to_string().contains("not the face model"));
+
+        let item = UpdateItem {
+            local: other,
+            rel: format!("{VISION_DIR}/{FACE_NET}.weights_nonane"),
+            sha256: FACE_WEIGHTS_SHA256.into(),
+            mode: "0644",
+            in_root: true,
+        };
+        let script = update_script(&[item], &[]);
+        // The guest's own nets are checked before anything is copied, and the runtime package is not touched.
+        assert!(script.find(FACE_NET_SHA256).unwrap() < script.find("cp ").unwrap());
+        assert!(script.contains(FACE_SHAPE_SHA256) && !script.contains("runtime.sha256"));
     }
 
     #[test]

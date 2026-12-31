@@ -720,6 +720,8 @@ Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel -
 Later Face ID updates can omit helpers already verified in the staged runtime.
 If the staged runtime is older than the daemon's signing identifier, the update is refused:
 stage the matching runtime first, or add `--runtime-file bin/oneios-tool=PATH` with its Android build.
+On 24C69, run `oneios-tool phone ikernel update --face-model` once per guest root, from a Mac with macOS 27.3
+(or `--face-model FILE` with its `facerec_fp3.1.3b_fa1.3.espresso.weights_nonane`). Face ID cannot enroll without it.
 There is no protection against photos ([native runtime](native-runtime.md#native-iphone-passcode-state)).
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
