@@ -1414,7 +1414,7 @@ shell and prints one PASS/FAIL line: the screen, a triangle, an IOSurface round 
 5. Kernel features of section 6 for this profile (release-kernel, booter).
 6. CommCenter without a baseband: in the PC boot launchd refused `com.apple.CommCenter.plist` (`_LimitLoadToDeviceTree baseband`: "cannot be loaded on this hardware"), loaded `com.apple.CommCenter-noncellular.plist` under the same label and CommCenter ran with no exit in the 5 minutes the log covers. Longer runs and SpringBoard's use of it: [U].
 7. The Metal plug-in is built for the iPhone's cache and placed (section 7.1), but no boot has loaded it (`docs/gpu.md` sections 5.1 and 7: the kernel side is linked; a boot needs an image set with the bundle and a kernel that trusts its two CDHashes). Until then CPU rendering.
-8. Camera, cellular, Face ID, NFC, haptics: idled or disabled, not provided.
+8. Camera, cellular, Face ID, NFC, haptics: idled or disabled, not provided. (The native iKernel engine has an experimental camera-based Face ID: [native-runtime.md](native-runtime.md#native-iphone-passcode-state).)
 
 
 ## 10. The PC boots of 2026-11-11: what the image and the device tree answer

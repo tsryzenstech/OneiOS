@@ -236,19 +236,40 @@ the default native guest root. Do not rely on this experimental build to secure 
 The opt-in `face-id` guest part builds a Settings/SpringBoard library and
 `oneios-faceunlockd`. It adapts ios-hyper's enrollment and lock-screen hooks
 and uses AVFoundation's front camera with Vision faceprints. The daemon runs
-only when both files are installed. A launchd job updates the MobileGestalt
-cache's `PearlIDCapability` answer when the cache is created or replaced, as
-Settings selects its pane from that cached answer. Build it together with `passcode` using
+only when both files are installed. Settings selects its pane from the
+`PearlIDCapability` answer in MobileGestalt's cache. A launchd job sets that
+answer at boot when the cache is already there, and the daemon sets it when
+the cache appears later or is replaced: it looks every 10 s for at most 10
+minutes, then only before it answers a request. launchd's `WatchPaths` cannot
+do this, as iKernel registers vnode events but never sends one. Build it together with `passcode` using
 `oneios-tool build ikernel guest --guest-parts passcode,face-id`.
 The passcode shim explicitly starts the Face ID hooks on the main queue.
 This avoids relying on initialization of an early inserted library.
 For a complete local runtime package, use
 `oneios-tool build all --with-ikernel --with-ikernel-passcode --with-ikernel-face-id`.
 Face unlock requires a successful passcode unlock since SpringBoard started.
-This is experimental camera-based matching, without TrueDepth or a verified
-liveness check. Camera access, enrollment and repeated unlock require phone
-validation. The front camera working in Camera.app alone does not establish
-daemon access or Vision faceprint availability.
+**This Face ID has no protection against photos.** It compares pictures of the
+front camera: there is no TrueDepth, no liveness check and no attention check,
+so a good photo or video of the enrolled face may unlock the phone. The match
+threshold (cosine 0.90) has not been tested against other people. Any error,
+missing model or refused camera leaves the passcode as the only way in. The
+prints stay in a root-only file on the phone.
+
+On 24C69 the daemon also needs an identity that was missing until 2026-12-31:
+
+- **The camera.** `cameracaptured` treats a process that is neither an app nor
+  an XPC service as permanently in the background and interrupts its session.
+  The exceptions need the entitlement
+  `com.apple.private.avfoundation.capture.nonstandard-client.allow` and a
+  signing identifier from a fixed list in CMCapture. The daemon has the
+  entitlement and is signed as `com.apple.pearloid`, which is on the list and
+  is not shipped by 24C69. The runtime's own `oneios-tool` checks that
+  identifier before every start, so the daemon needs a runtime built with it.
+  `update --face-unlock` refuses an older one.
+
+Host-tested on macOS 27.3: the daemon's detector and faceprint on the CPU with
+the same weights, and the late MobileGestalt cache. Enrollment, matching and
+the daemon's camera have not run on a phone.
 
 Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration

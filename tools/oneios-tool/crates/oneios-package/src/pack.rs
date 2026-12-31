@@ -471,6 +471,15 @@ pub const IKERNEL_BOOT_GUARD: &str = "usr/local/lib/liboneios-boot-guard.dylib";
 pub const IKERNEL_PASSCODE: &str = "usr/local/lib/liboneios-passcode.dylib";
 pub const IKERNEL_FACE_ID: &str = "usr/local/lib/liboneios-faceid.dylib";
 pub const IKERNEL_FACE_UNLOCK: &str = "usr/libexec/oneios-faceunlockd";
+/// The face daemon's signing identifier. CMCapture gives a daemon the camera only under an identifier of its own list
+/// (docs/native-runtime.md); this one is on it and the system does not ship it.
+pub const IKERNEL_FACE_UNLOCK_ID: &str = "com.apple.pearloid";
+/// The identifier of the daemons built before that. Such a kit still installs, for a rollback.
+const FACE_UNLOCK_OLD_ID: &str = "org.oneios.FaceUnlock";
+
+pub fn is_face_unlock_id(id: &str) -> bool {
+    id == IKERNEL_FACE_UNLOCK_ID || id == FACE_UNLOCK_OLD_ID
+}
 pub const IKERNEL_STATUS_BAR: &str = "usr/libexec/idroid-status-bar.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
@@ -555,7 +564,10 @@ fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Res
         } else if relative == IKERNEL_FACE_ID {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.FaceID")))?;
         } else if relative == IKERNEL_FACE_UNLOCK {
-            own_guest_code(dir, relative, Some((MH_EXECUTE, "org.oneios.FaceUnlock")))?;
+            let code = own_guest_code(dir, relative, Some((MH_EXECUTE, IKERNEL_FACE_UNLOCK_ID)));
+            if code.is_err() {
+                own_guest_code(dir, relative, Some((MH_EXECUTE, FACE_UNLOCK_OLD_ID))).or(code)?;
+            }
         } else if relative == IKERNEL_ISLAND {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         } else if relative == IKERNEL_CAMERA_ZOOM {

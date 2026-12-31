@@ -2016,7 +2016,7 @@ pub fn collect_update_items(
             let (option, identifier) = match guest {
                 pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
                 pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
-                _ => ("--face-unlock", "org.oneios.FaceUnlock"),
+                _ => ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID),
             };
             if guest == pack::IKERNEL_FACE_UNLOCK {
                 validate_oneios_app_header(&bytes).context("--face-unlock requires an arm64e Mach-O executable")?;
@@ -2025,7 +2025,8 @@ pub fn collect_update_items(
             }
             let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("{option} signature: {e}"))?;
             ensure!(
-                matches!(slices.as_slice(), [s] if s.identifier == identifier),
+                matches!(slices.as_slice(), [s] if s.identifier == identifier
+                    || guest == pack::IKERNEL_FACE_UNLOCK && pack::is_face_unlock_id(&s.identifier)),
                 "{option} requires the signed helper {identifier}"
             );
             let sha256 = format!("{:x}", Sha256::digest(&bytes));
@@ -2203,6 +2204,19 @@ expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
 "#
             );
         }
+    }
+    // The runtime's own oneios-tool checks the guest kit before every start, so
+    // one that does not know the daemon's identifier would refuse to start iOS.
+    if let Some(idx) = items.iter().position(|item| item.in_root && item.rel == pack::IKERNEL_FACE_UNLOCK) {
+        let id = pack::IKERNEL_FACE_UNLOCK_ID;
+        let tool = items
+            .iter()
+            .position(|item| !item.in_root && item.rel == "bin/oneios-tool")
+            .map_or("$S/runtime/bin/oneios-tool".to_owned(), |tool| format!("$P/f{tool}"));
+        s += &format!(
+            "if grep -qaF {id} \"$P/f{idx}\" && ! grep -qaF {id} \"{tool}\"; then \
+             echo '@@REFUSED the runtime is older than this Face ID daemon: update the runtime first, or pass --runtime-file bin/oneios-tool=PATH too'; exit 1; fi\n"
+        );
     }
     for (idx, item) in items.iter().enumerate() {
         let src = format!("$P/f{idx}");
@@ -5535,7 +5549,7 @@ esac
         for (flag, id, kind) in [
             ("--passcode", "org.oneios.Passcode", 6),
             ("--face-id", "org.oneios.FaceID", 6),
-            ("--face-unlock", "org.oneios.FaceUnlock", 2),
+            ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID, 2),
         ] {
             let src = dir.join(id);
             fs::write(&src, signed_macho(id, kind, true, b"fixture").0).unwrap();
@@ -5584,6 +5598,13 @@ esac
             };
             assert!(!run(&partial));
             assert!(!dir.join("ikernel-root").join(pack::IKERNEL_FACE_ID).exists());
+            // An older runtime's tool would refuse the daemon's identifier at the next start.
+            let tool = dir.join("runtime/bin/oneios-tool");
+            fs::create_dir_all(tool.parent().unwrap()).unwrap();
+            fs::write(&tool, "older tool").unwrap();
+            assert!(!run(&items));
+            assert!(!dir.join("ikernel-root").join(pack::IKERNEL_FACE_UNLOCK).exists());
+            fs::write(&tool, pack::IKERNEL_FACE_UNLOCK_ID).unwrap();
             assert!(run(&items));
             assert!(run(&partial));
             let sums = fs::read_to_string(dir.join("runtime.sha256")).unwrap();

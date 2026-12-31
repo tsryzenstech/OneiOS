@@ -13,20 +13,24 @@
  * MATCH to the passcode (libhakios-passcode's EnablePasscodeUnlockByFace, which refuses until the passcode was typed
  * once since SpringBoard started). No face data leaves this process: the prints stay in STORE_PATH (0600, root).
  *
- * The engine (faceprobe's, proven on the phone 2026-11-20 under 16.5): RAW10 frames from /dev/hakios-camera (the front
- * OV50M: the frames' darwin_front, 2 on popsicle -- kernel drivers/board/camera_sm8850.c, DARWIN_FRONT) -> 512x384 grey
- * -> turned by CoreGraphics (orientation LEFT: right gave upside-down faces on 16.5; the other turn is tried if no face
- * is ever found) -> Vision face rectangles on the CPU -> Apple's private faceprint (VNCreateFaceprintRequest, revision
- * 3737841667 set with -setRevision:error:) -> 128 floats -> cosine against the enrolled ones.
+ * The engine: upright BGRA frames of iKernel's front camera through AVFoundation -> Vision face rectangles on the CPU
+ * -> Apple's private faceprint (VNCreateFaceprintRequest, revision 3737841667 set with -setRevision:error:) -> 128
+ * floats -> cosine against the enrolled ones. There is no depth, no liveness and no attention check: a good photo or
+ * video of the enrolled face can match. The passcode stays the only strong secret.
+ *
+ * The camera (read in 24C69's CMCapture): cameracaptured takes a client that is neither an app nor an XPC service as
+ * permanently in the background, and interrupts its session, unless it has the entitlement
+ * com.apple.private.avfoundation.capture.nonstandard-client.allow AND its signing identifier is in a fixed list. The
+ * daemon is therefore signed as com.apple.pearloid, one of that list which this system does not ship.
  *
  * iOS 27 (read in 24A437's Vision, 2026-11-26):
  *  - +[VNCreateFaceprintRequest privateRevisionsSet] = 3737841666, 3737841667, 3737841669, 3737841670 (0xDECAF002..):
  *    16.5's 3737841667 is still there and is asked for first (prints of two revisions do not compare); the store keeps
  *    the revision its prints were made with.
- *  - Vision's CPU face models (*.espresso.net/.shape/.weights*): 27's image had lost 16.5's rule that keeps them
- *    (select-system.py FACE_MODELS), and the IPSW (iPhone12,1) has the nets of the faceprint and the landmarks without
- *    their CPU weights (only the Neural Engine's *.H12.espresso.hwx): those come from 16.5's rootfs (mkimage26.py; the
- *    nets are the same but for an "mldb_token"). The face detectors anodv4 / anodv5 are whole in 27's IPSW. Should the
+ *  - Vision's CPU face models: 24C69 has the faceprint's nets without their CPU weights (only the Neural Engine's
+ *    *.H18.espresso.hwx). macOS 27.3 ships the weights of the same nets (facerec_fp3.1.3b_fa1.3.espresso.weights_nonane):
+ *    `oneios-tool phone ikernel update --face-model` copies them from the owner's Mac; they are never packaged.
+ *    The face detectors anodv4 / anodv5 are whole in 27's IPSW. Should the
  *    default detector fail all the same, the legacy FaceCore one (VNDetectFaceRectanglesRequest's private revision
  *    "LegacyFaceCore", libfaceCore, no model files) is used.
  *  - once per boot a child ("faceunlockd selftest") tries the detector and the faceprint on a blank picture and says
@@ -73,10 +77,14 @@
 #include <unistd.h>
 // Camera transport is provided by AVFoundation.       /* /dev/hakios-camera (userland/userland/src/board/camera.h = include/board/camera.h) */
 
+#ifndef SOCKET_PATH     /* (a host test builds with its own paths) */
 #define SOCKET_PATH     "/var/run/org.oneios.faceunlockd.sock"
 #define STORE_PATH      "/private/var/mobile/Library/Preferences/org.oneios.faceunlock.plist"
+#endif
 #define SELFTEST_MARK   "/var/run/org.oneios.faceunlockd.selftest"
+#ifndef GESTALT_CACHE
 #define GESTALT_CACHE   "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+#endif
 #define PEARL_CACHE_KEY "8olRm6C1xqr7AJGpLRnpSw" /* MGCopyAnswer("PearlIDCapability") */
 #define OUT_W           512
 #define OUT_H           384
@@ -155,6 +163,7 @@ static CVPixelBufferRef upright_buffer(const uint8_t *unused)
 
 @interface OIFaceCapture : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property(nonatomic,strong) AVCaptureSession *session;
+@property(nonatomic,strong) NSMutableArray *observers;
 @property(nonatomic,strong) NSCondition *condition;
 @property(nonatomic) CVPixelBufferRef latest;
 @property(nonatomic) uint64_t sequence;
@@ -410,6 +419,36 @@ faceprint(CVPixelBufferRef pb, VNFaceObservation *face, NSError *__autoreleasing
 	return out;
 }
 
+/*
+ * Whether Vision can make a faceprint at all, from a grey picture and an invented face, before the camera starts.
+ * 24C69 has the faceprint's nets for the Neural Engine only: without the CPU weights (oneios-tool phone ikernel update
+ * --face-model) every print fails, and an enrolment would run for 45 s only to say "not enough head angles".
+ * A failure is not remembered: the model may be installed under a running daemon.
+ */
+static BOOL
+faceprint_works(void)
+{
+	static BOOL works;
+	if (works) {
+		return YES;
+	}
+	@autoreleasepool {
+		CVPixelBufferRef pb = upright_buffer(NULL);
+		VNFaceObservation *fake = [VNFaceObservation observationWithBoundingBox:CGRectMake(0.25, 0.3, 0.5, 0.4)];
+		NSError *e = nil;
+		/* (no print and no error: a blank picture may give none, so only an error counts) */
+		works = pb && (faceprint(pb, fake, &e) != nil || e == nil);
+		if (!works) {
+			char b[240];
+			say("faceprint: Vision cannot make one here (%s): is the CPU model installed?", err_text(e, b, sizeof(b)));
+		}
+		if (pb) {
+			CVPixelBufferRelease(pb);
+		}
+	}
+	return works;
+}
+
 static double
 cosine(NSData *a, NSData *b)
 {
@@ -498,6 +537,15 @@ prints_usable(void)
 
 // The single request worker owns the session and waits for new frames off the UI thread.
 struct camera { void *capture; uint64_t sequence; int frames; };
+static void camera_close(struct camera *c)
+{
+    if (!c->capture) return;
+    OIFaceCapture *capture = (__bridge_transfer OIFaceCapture *)c->capture;
+    for (id observer in capture.observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
+    [capture.session stopRunning];
+    c->capture = NULL;
+    if (visionFrame) { CVPixelBufferRelease(visionFrame); visionFrame = NULL; }
+}
 static BOOL camera_open(struct camera *c)
 {
     memset(c, 0, sizeof(*c));
@@ -519,28 +567,34 @@ static BOOL camera_open(struct camera *c)
     OIFaceCapture *capture = [OIFaceCapture new];
     capture.condition = [NSCondition new];
     capture.session = session;
+    capture.observers = [NSMutableArray array];
+    /* A refused or preempted camera otherwise looks like "no frames": say which it was. */
+    for (NSNotificationName name in @[AVCaptureSessionRuntimeErrorNotification, AVCaptureSessionWasInterruptedNotification]) {
+        [capture.observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name object:session queue:nil
+            usingBlock:^(NSNotification *note) {
+                NSError *why = note.userInfo[AVCaptureSessionErrorKey];
+                char b[240];
+                if (why) say("camera: %s", err_text(why, b, sizeof(b)));
+                else say("camera: interrupted, reason %ld", [note.userInfo[@"AVCaptureSessionInterruptionReasonKey"] longValue]);
+            }]];
+    }
     [output setSampleBufferDelegate:capture queue:dispatch_queue_create("org.oneios.face.capture", DISPATCH_QUEUE_SERIAL)];
     AVCaptureConnection *connection = [output connectionWithMediaType:AVMediaTypeVideo];
     if (connection.isVideoOrientationSupported) connection.videoOrientation = AVCaptureVideoOrientationPortrait;
     if (connection.isVideoMirroringSupported) { connection.automaticallyAdjustsVideoMirroring = NO; connection.videoMirrored = NO; }
-    [session startRunning];
-    if (!session.isRunning) return NO;
     c->capture = (__bridge_retained void *)capture;
-    return YES;
-}
-static void camera_close(struct camera *c)
-{
-    if (!c->capture) return;
-    OIFaceCapture *capture = (__bridge_transfer OIFaceCapture *)c->capture;
-    [capture.session stopRunning];
-    c->capture = NULL;
-    if (visionFrame) { CVPixelBufferRelease(visionFrame); visionFrame = NULL; }
+    [session startRunning];
+    if (session.isRunning) return YES;
+    say("camera: the session did not start");
+    camera_close(c);
+    return NO;
 }
 static BOOL camera_frame(struct camera *c, uint8_t *unused)
 {
     OIFaceCapture *capture = (__bridge OIFaceCapture *)c->capture;
     [capture.condition lock];
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+    /* the first frame also waits for the sensor to start */
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:c->sequence ? 2 : 4];
     while (capture.sequence == c->sequence && [capture.condition waitUntilDate:deadline]) {}
     BOOL received = capture.latest && capture.sequence != c->sequence;
     if (received) {
@@ -588,7 +642,11 @@ reply(int s, const char *fmt, ...)
 static void
 do_scan(int s, int ms)
 {
-	if (!faceprint_request()) {
+	if (!prints.count) {
+		reply(s, "NOTENROLLED");
+		return;
+	}
+	if (!faceprint_works()) {
 		reply(s, "ERROR no faceprint");
 		return;
 	}
@@ -670,8 +728,7 @@ static void
 do_enroll(int s, BOOL append, BOOL faces)
 {
 	say("enroll: request received (append %d)", append);
-	if (!faceprint_request()) {
-		say("enroll: faceprint unavailable");
+	if (!faceprint_works()) {
 		reply(s, "ERROR no faceprint");
 		return;
 	}
@@ -905,19 +962,23 @@ selftest(void)
 		    fp ? "ok, 128 values" : e ? err_text(e, b, sizeof(b)) : "no print (no error: a blank picture may give none)");
 		ok |= fp ? 4 : 0;
 		CVPixelBufferRelease(pb);
-		say("selftest: %s (detector %s, faceprint %s)", (ok & 3) && fp_revision ? "PASS" : "FAIL",
-		    ok & 1 ? "default" : ok & 2 ? "legacy" : "NONE", fp_revision ? (ok & 4 ? "ok" : "revision set") : "NONE");
-		return (ok & 3) && fp_revision ? 0 : 1;
+		BOOL pass = (ok & 3) && fp_revision && (fp || !e);      /* (an error: no model, no print of any face) */
+		say("selftest: %s (detector %s, faceprint %s)", pass ? "PASS" : "FAIL",
+		    ok & 1 ? "default" : ok & 2 ? "legacy" : "NONE", fp ? "ok" : fp_revision && !e ? "revision set" : "NONE");
+		return pass ? 0 : 1;
 	}
 }
 
 /* MobileGestalt reads its CacheExtra before Settings chooses the passcode pane.
- * Watch the cache because MobileGestaltHelper may create or replace it at boot. */
+ * MobileGestaltHelper creates or replaces the cache well after launchd starts the "gestalt" job (a minute later on
+ * 24C69), and iKernel has no vnode events for launchd's WatchPaths, so the daemon keeps the answer there itself. */
+enum { GESTALT_SET, GESTALT_FAILED, GESTALT_ABSENT };
+
 static int
 configure_gestalt(void)
 {
     struct stat before, current;
-    if (lstat(GESTALT_CACHE, &before) != 0) return errno == ENOENT ? 0 : 1;
+    if (lstat(GESTALT_CACHE, &before) != 0) return errno == ENOENT ? GESTALT_ABSENT : GESTALT_FAILED;
     if (!S_ISREG(before.st_mode)) return 1;
     NSData *data = [NSData dataWithContentsOfFile:@GESTALT_CACHE];
     if (!data) return 1;
@@ -954,7 +1015,23 @@ configure_gestalt(void)
     if (ok) ok = rename(tmp, GESTALT_CACHE) == 0;
     if (!ok) { unlink(tmp); return 1; }
     say("MobileGestalt: PearlIDCapability set in CacheExtra");
-    return 0;
+    return GESTALT_SET;
+}
+
+/* One lstat while the cache is the one already seen to have the answer. */
+static int
+keep_gestalt(void)
+{
+    static struct stat seen;
+    static int last = -1;
+    struct stat now;
+    if (last == GESTALT_SET && lstat(GESTALT_CACHE, &now) == 0 && now.st_ino == seen.st_ino && now.st_dev == seen.st_dev
+        && now.st_size == seen.st_size && now.st_mtime == seen.st_mtime) return GESTALT_SET;
+    int state = configure_gestalt();
+    if (state == GESTALT_SET && lstat(GESTALT_CACHE, &seen) != 0) state = GESTALT_ABSENT;
+    if (state == GESTALT_FAILED && last != state) say("MobileGestalt: PearlIDCapability could not be set: %s", strerror(errno));
+    last = state;
+    return state;
 }
 
 int
@@ -962,7 +1039,7 @@ main(int argc, char **argv)
 {
 	@autoreleasepool {
 		signal(SIGPIPE, SIG_IGN);
-        if (argc > 1 && strcmp(argv[1], "gestalt") == 0) return configure_gestalt();
+        if (argc > 1 && strcmp(argv[1], "gestalt") == 0) return configure_gestalt() == GESTALT_FAILED;
 		if (argc > 1 && strcmp(argv[1], "selftest") == 0) {
 			return selftest();
 		}
@@ -980,7 +1057,16 @@ main(int argc, char **argv)
 		    (unsigned long)store_revision, threshold);
 		/* Vision initializes its models only for an actual scan. Running the
 		 * diagnostic at launch competes with SpringBoard during boot. */
+		/* The cache is looked for every 10 s until it is there, for 10 minutes at most; after that only a request
+		 * (Settings opening, a scan) looks again, so an idle daemon never wakes. */
+		int looks = 60;
 		for (;;) {
+			BOOL waiting = keep_gestalt() != GESTALT_SET && looks > 0;
+			struct pollfd p = { .fd = ls, .events = POLLIN };
+			if (poll(&p, 1, waiting ? 10000 : -1) == 0) {
+				looks--;
+				continue;
+			}
 			int s = accept(ls, NULL, NULL);
 			if (s < 0) {
 				if (errno != EINTR) {
@@ -994,6 +1080,7 @@ main(int argc, char **argv)
 			setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 			if (allowed_peer(s)) {
 				@autoreleasepool {
+					(void)keep_gestalt();   /* before the answer: Settings asks STATUS before it picks its pane */
 					serve(s);
 				}
 			}

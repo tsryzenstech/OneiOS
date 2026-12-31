@@ -718,6 +718,9 @@ in a complete local runtime package, add `--with-ikernel-face-id` alongside
 With the guest stopped, install all three helpers together on first use.
 Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
 Later Face ID updates can omit helpers already verified in the staged runtime.
+If the staged runtime is older than the daemon's signing identifier, the update is refused:
+stage the matching runtime first, or add `--runtime-file bin/oneios-tool=PATH` with its Android build.
+There is no protection against photos ([native runtime](native-runtime.md#native-iphone-passcode-state)).
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example

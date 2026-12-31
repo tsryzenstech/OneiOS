@@ -3816,7 +3816,7 @@ pub(crate) fn plan_units(
                         "faceunlockd",
                         "faceunlockd.m",
                         daemon,
-                        "org.oneios.FaceUnlock",
+                        oneios_package::pack::IKERNEL_FACE_UNLOCK_ID,
                         vec!["Foundation", "AVFoundation", "Vision", "CoreMedia", "CoreVideo", "CoreGraphics"],
                         false,
                     ),

@@ -11,6 +11,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <os/log.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <unistd.h>
@@ -26,7 +27,7 @@ static int changedToken = -1;
 
 static void event(const char *message)
 {
-    NSLog(@"oneios-passcode: %s", message);
+    os_log(OS_LOG_DEFAULT, "oneios-passcode: %{public}s", message);
 }
 
 static NSError *passcodeError(NSInteger code, NSString *message)
@@ -86,7 +87,7 @@ static BOOL install(const Hook *hooks, size_t count)
         if (!cls) return NO; // Settings loads its bundles on demand.
         Method m = class_getInstanceMethod(cls, sel_registerName(hook->selector));
         if (!matches(m, hook->signature)) {
-            NSLog(@"oneios-passcode: unsupported %s %s", hook->className, hook->selector);
+            os_log_error(OS_LOG_DEFAULT, "oneios-passcode: unsupported %{public}s %{public}s", hook->className, hook->selector);
             return NO;
         }
     }
@@ -720,12 +721,12 @@ static void startFaceId(void)
     if (access(path, R_OK) != 0) return; // Optional guest component.
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
-        NSLog(@"oneios-passcode: Face ID load failed: %s", dlerror());
+        os_log_error(OS_LOG_DEFAULT, "oneios-passcode: Face ID load failed: %{public}s", dlerror());
         return;
     }
     void (*startFace)(void) = (void (*)(void))dlsym(handle, "oneios_faceid_start");
     if (!startFace) {
-        NSLog(@"oneios-passcode: Face ID entry point missing: %s", path);
+        os_log_error(OS_LOG_DEFAULT, "oneios-passcode: Face ID entry point missing: %{public}s", path);
         dlclose(handle);
         return;
     }
