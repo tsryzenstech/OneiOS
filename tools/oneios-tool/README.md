@@ -32,6 +32,8 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   Host-tested, not booted: [docs/port-handoff/s24u-standalone-rom.md](../../docs/port-handoff/s24u-standalone-rom.md).
 - `oneios-tool build gsi super --base <super.img> --image <IMG> --out <OUT.img> [--partition system]` — replaces one
   logical partition in a copy of a stock `super` image and leaves the partition table as it is.
+- `oneios-tool build gsi vbmeta --base <vbmeta.img> --out <OUT.img>` — a stock `vbmeta` with verification off, for
+  download mode. With fastbootd use `phone gsi flash --vbmeta IMG --disable-verity`.
 - `oneios-tool build gsi assets --out <DIR>` — renders `oneios-treble.rc` and `oneios-treble-init` for inspection.
   `--device s24u` renders the S24 Ultra's own scripts.
 - `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,

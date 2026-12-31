@@ -3248,7 +3248,9 @@ For the Galaxy S24 Ultra, `oneios-tool build gsi image --device s24u --base IMG 
 standalone `system` from the phone's own `system.img` or stock `super.img`. It needs only e2fsprogs, works on Linux and
 macOS without root, and reads owners, labels and capabilities from the base. `--adb-key` is required. `--stage-runtime`
 puts a runtime inside. `oneios-tool build gsi super --base SUPER.img --image OUT.img --out NEW-SUPER.img` places the
-result in a copy of the stock `super` for download mode. Both outputs hold Samsung's files and must not be shared. No
+result in a copy of the stock `super` for download mode. `oneios-tool build gsi vbmeta --base VBMETA.img
+--out NEW-VBMETA.img` writes the `vbmeta` with verification off that a changed `system` needs there. The image and the
+`super` hold Samsung's files and must not be shared. No
 such image has been booted yet: [S24 Ultra standalone image](port-handoff/s24u-standalone-rom.md).
 
 `oneios-tool build guest sapd --component host,ios` builds both binaries without fetching storefront assets.

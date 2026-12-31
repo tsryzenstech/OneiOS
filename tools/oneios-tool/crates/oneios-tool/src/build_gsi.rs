@@ -6,16 +6,17 @@
 //! - `oneios-tool build gsi image --base <BASE.img> --out <OUT.img>`
 //! - `oneios-tool build gsi image --device s24u --base <system.img|super.img> --adb-key <KEY.pub> --out <OUT.img>`
 //! - `oneios-tool build gsi super --base <super.img> --image <system.img> --out <OUT.img>`
+//! - `oneios-tool build gsi vbmeta --base <vbmeta.img> --out <OUT.img>`
 //! - `oneios-tool build gsi assets --out <DIR>`
 
 use clap::{Parser, Subcommand, ValueEnum};
 use oneios_common::job;
 use oneios_gsi::assets::{render_s24u_init, render_s24u_rc, render_treble_init, render_treble_rc, resolve_seclabel};
 use oneios_gsi::s24u::{self, S24uOptions};
-use oneios_gsi::superimg;
 use oneios_gsi::{
     build_gsi_image, transform_rootfs, GsiEngine, ImageBuildOptions, SeclabelMode, TransformOptions, DEFAULT_IOS_BUILD,
 };
+use oneios_gsi::{superimg, vbmeta};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -95,6 +96,16 @@ pub enum Command {
         #[arg(long, default_value = "system")]
         partition: String,
         /// Output super image (Android sparse)
+        #[arg(long, value_name = "IMG")]
+        out: PathBuf,
+    },
+    /// Write a stock vbmeta image with verification off, which a changed system needs (download mode only: with
+    /// fastbootd use `phone gsi flash --vbmeta IMG --disable-verity`)
+    Vbmeta {
+        /// The phone's stock vbmeta.img
+        #[arg(long, value_name = "IMG")]
+        base: PathBuf,
+        /// Output vbmeta image
         #[arg(long, value_name = "IMG")]
         out: PathBuf,
     },
@@ -206,6 +217,11 @@ fn execute(cmd: Command) -> Result<(), String> {
                 out.display(),
                 layout.partitions.len()
             );
+            Ok(())
+        }
+        Command::Vbmeta { base, out } => {
+            vbmeta::disable_verification(&base, &out).map_err(|e| format!("{e:#}"))?;
+            println!("build gsi: wrote {} (hash trees and verification off)", out.display());
             Ok(())
         }
         Command::Assets { out, engine, ios_build, seclabel, device } => {

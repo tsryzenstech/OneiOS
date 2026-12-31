@@ -7,7 +7,8 @@ One UI. Written 2026-12-31 for the SM-S928B with One UI 9 (Android 17), build `S
 been flashed or booted.** Section 7 separates what was tested from what was not.
 
 The bootloader is the owner's part and is not covered here. The image only starts on a phone that accepts a modified
-`system`. Its contents no longer match the hash tree that the stock `vbmeta_system` describes.
+`system`. Its contents no longer match the hash tree that the stock `vbmeta_system` describes, so a changed `vbmeta` is
+flashed with it (section 3).
 
 ## 1. Before you start
 
@@ -44,6 +45,7 @@ modem, the DSPs, `cnss-daemon` and the thermal engine on this phone.
 |---|---|---|
 | Slots | None. One `system` in a dynamic `super` | Replaces `system`. `phone gsi flash` asks for `--allow-slot-a`. `phone gsi recover --slot none` |
 | Flashing | Download mode writes whole partitions, so it can write `super` but not `system` | `build gsi super` puts the image into a copy of the stock `super`. With fastbootd, `system` alone is enough |
+| Verified boot | The fstab mounts `/system` with `avb=vbmeta_system`, and the flags of the stock `vbmeta` are 0. Init would put the stock hash tree over the new `system` and fail to mount it, also on a phone that accepts modified images (the flags and fstab were read from the phone, the rest is Android's documented behaviour) | `vbmeta` is flashed too, with verification off: `phone gsi flash --vbmeta IMG --disable-verity`, or `build gsi vbmeta` for download mode |
 | File system | Stock `system` is EROFS. The fstab also lists ext4 for `/system` | Written as ext4 with the owners, modes, labels and capabilities of the stock image |
 | Encryption | `/data/local` needs only the device key, which init and vold set up without a framework | Nothing extra. iOS starts from `late_start`, after `/data` is mounted |
 | SELinux | `user` build: `su` exists as a type with no permissions | Makes `su` permissive, lets init and adbd enter it, lets other domains answer it. The policy's checksum changes, so init compiles it on the phone |
@@ -68,6 +70,7 @@ modem, the DSPs, `cnss-daemon` and the thermal engine on this phone.
 |---|---|---|---|
 | `system.img` | Read from the phone (below) | 8.7 GB | Building with fastbootd |
 | `SM-S928B_4_20260920035540_tjiwm69uku_fac.zip` or the same build for your region | Samsung's firmware service, for `S928BXXU6EZIF`. **A download the owner has to approve** | Not measured. Expect well over 10 GB | Way back, and `super.img` for download mode |
+| `vbmeta.img` | Read from the phone (below), or `vbmeta.img.lz4` in the same firmware's `AP` file | 128 KB | Both ways of flashing |
 | iOS 27.3 `24C69` for iPhone18,2: OS, SystemOS, device tree, manifest | Apple, through `image fetch` (below). **A download the owner has to approve** | 11.88 GB | Preparing iOS |
 | iKernel runtime | `oneios-tool build ikernel rust gpu guest` and `build runtime`, or a release package | About 0.5 GB | iOS |
 | `~/.android/adbkey.pub` | Made by adb on your computer | Under 1 KB | Access to the phone. There is no dialog to accept a key later |
@@ -90,6 +93,7 @@ $T phone ikernel backup --out out/private/before-standalone
 
 # 2. The base, read only, from the phone.
 adb exec-out "su -c 'dd if=/dev/block/mapper/system bs=4M 2>/dev/null'" > inputs/s24u/system.img
+adb exec-out "su -c 'dd if=/dev/block/by-name/vbmeta bs=4096 2>/dev/null'" > inputs/s24u/vbmeta.img
 
 # 3. iOS 27.3's files from Apple (11.88 GB).
 $T image fetch profiles/ios-27.3-iPhone18,2.toml inputs/24C69 --only os,systemos,devicetree,buildmanifest
@@ -121,6 +125,7 @@ adb shell "su -c 'secilc /data/local/tmp/plat.cil -m -M true -G -N -c 33 \
 ```
 
 `rc=0` is needed. The options are the ones Android's init uses, written from knowledge of its source and not run here.
+Every type, class and permission in the added rules exists in this phone's policy (checked by reading it).
 33 is the phone's `/sys/fs/selinux/policyvers`, 34.0 its `/vendor/etc/selinux/plat_sepolicy_vers.txt`.
 
 ### Flash with fastbootd
@@ -128,8 +133,10 @@ adb shell "su -c 'secilc /data/local/tmp/plat.cil -m -M true -G -N -c 33 \
 Whether this phone's recovery offers fastbootd is unknown. If `fastboot getvar is-userspace` answers `yes`:
 
 ```sh
-$T phone gsi flash --image out/s24u/system.img --allow-slot-a --dry-run
-$T phone gsi flash --image out/s24u/system.img --allow-slot-a
+$T phone gsi flash --image out/s24u/system.img \
+  --vbmeta inputs/s24u/vbmeta.img --disable-verity --allow-slot-a --dry-run
+$T phone gsi flash --image out/s24u/system.img \
+  --vbmeta inputs/s24u/vbmeta.img --disable-verity --allow-slot-a
 ```
 
 ### Flash in download mode
@@ -139,12 +146,15 @@ Unpack `super.img.lz4` from the `AP_...tar.md5` of the stock firmware of the **s
 ```sh
 lz4 -d super.img.lz4 inputs/s24u/super.img
 $T build gsi super --base inputs/s24u/super.img --image out/s24u/system.img --out out/s24u/super.img
+$T build gsi vbmeta --base inputs/s24u/vbmeta.img --out out/s24u/vbmeta.img
 lz4 -B6 --content-size out/s24u/super.img out/s24u/super.img.lz4
-COPYFILE_DISABLE=1 tar --format ustar -C out/s24u -cf out/s24u/AP_oneios.tar super.img.lz4
+lz4 -B6 --content-size out/s24u/vbmeta.img out/s24u/vbmeta.img.lz4
+COPYFILE_DISABLE=1 tar --format ustar -C out/s24u -cf out/s24u/AP_oneios.tar super.img.lz4 vbmeta.img.lz4
 ```
 
 `build gsi super` leaves the partition table and every other partition as they are. Load `AP_oneios.tar` in Odin's AP
-field with auto reboot off. The tar holds nothing else, so nothing else is written. A tar member must stay below 8 GiB. Whether Odin and the phone accept this file is untested.
+field with auto reboot off. The tar holds only `super` and `vbmeta`, so nothing else is written. A tar member
+must stay below 8 GiB. Whether Odin and the phone accept these files is untested.
 
 ### First start
 
@@ -211,6 +221,7 @@ Download mode does not depend on `system`, so a bad image does not block it. Ste
 | Reading One UI's EROFS | Tested on this phone's `odm`, `system_dlkm` and `system_ext` | Paths, owners, modes, labels and SHA-256 of all 1,163 files equal to the phone |
 | Reading the `super` partition table | Tested on this phone's | Sizes match the phone |
 | Replacing a partition in `super` | Host test, made-up image | `cargo test -p oneios-gsi superimg` |
+| Turning verification off in `vbmeta` | Host test, and a copy of this phone's `vbmeta` | One byte differs (flags 0 to 3) |
 | Writing ext4 with owners and labels | Host test, and this phone's `system_ext` (1,106 paths) | Read back with `debugfs`, `e2fsck` clean |
 | Whole build | Host test, small made-up `system` | `cargo test -p oneios-gsi s24u` |
 | Changes to `init.rc` and the policy | Applied to copies of this phone's files, result read | Only the intended lines differ |
@@ -218,6 +229,8 @@ Download mode does not depend on `system`, so a bad image does not block it. Ste
 | Service script: heat, empty battery, restarts, failures, a start that crashes the phone, Volume Down | Host test on a fake phone. Syntax checked by the phone's own shell | `cargo test -p oneios-gsi s24u` |
 | Drivers without Android's framework | Seen in One UI sessions of 2026-12-31, where the framework is stopped | Display, touch, Wi-Fi, modem link, sensors, GNSS, Bluetooth, camera, codec and haptics logged as up |
 | Drivers when the framework never ran | **Not tested** | Most likely to differ: Wi-Fi chip start, display setup without a composer, audio volume, SIM slot choice |
+| adb over USB without the framework | **Not tested** | The `adb` rule in this phone's `init.qcom.usb.rc` needs no framework property |
+| Mounting the ext4 `system` with verification off | **Not tested** | |
 | adb as root with the added policy | **Not tested** | |
 | Samsung's kernel letting `/data` binaries run as root | **Not tested** without KernelSU | If it refuses, set `standalone-runtime=system` |
 | Building a full image, flashing, booting, charging while off | **Not tested** | |

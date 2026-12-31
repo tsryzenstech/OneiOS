@@ -13,6 +13,7 @@ pub mod s24u;
 pub mod sparse;
 pub mod superimg;
 pub mod transform;
+pub mod vbmeta;
 
 pub use assets::{GsiEngine, SeclabelMode, DEFAULT_IOS_BUILD};
 pub use flash::{
