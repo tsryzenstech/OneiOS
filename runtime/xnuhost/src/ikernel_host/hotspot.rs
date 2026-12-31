@@ -648,6 +648,9 @@ struct Interface {
 
 impl Interface {
     fn create(station: &str) -> Result<Self, String> {
+        if station == AP_IFACE {
+            return Err(format!("{AP_IFACE} is this phone's station"));
+        }
         let station = ifindex(station).ok_or("no station interface")?;
         let mut genl = Genl::open_nl80211().ok_or("no nl80211")?;
         if let Some(stale) = ifindex(AP_IFACE) {
@@ -1642,6 +1645,11 @@ mod tests {
             Ok(())
         }
         fn serve(&mut self, wake: RawFd) -> Vec<ApEvent> {
+            // The worker may have taken this event's ring together with an earlier one.
+            let early: Vec<_> = self.events.try_iter().collect();
+            if !early.is_empty() {
+                return early;
+            }
             xh_core::fd::poll_slice(&mut [pollfd(wake)], -1, true).unwrap();
             self.events.try_iter().collect()
         }
@@ -1759,6 +1767,11 @@ mod tests {
         // SAFETY: a new eventfd, owned at once.
         let wake = unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK)) };
         Session { wake: Arc::new(wake), ending: Arc::default() }
+    }
+
+    #[test]
+    fn a_station_named_like_the_access_point_is_never_deleted() {
+        assert!(Interface::create(AP_IFACE).err().unwrap().contains("station"));
     }
 
     #[test]
