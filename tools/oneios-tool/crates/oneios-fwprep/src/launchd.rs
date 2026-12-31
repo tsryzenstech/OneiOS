@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v35\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v34\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v35-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v36\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v35\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v36-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -95,7 +95,11 @@ const SEARCHPARTYD: &str = "com.apple.icloud.searchpartyd";
 const CLOUDPAIRD: &str = "com.apple.cloudpaird";
 // Fitness waits for its first availability query to com.apple.seymour before drawing the home screen.
 const FITCORE: &str = "com.apple.fitcore";
+// Owns com.apple.coreduetd.context, not coreduetd. Without it dasd asks for each scheduling condition again,
+// about 80 times a second for the whole session.
+const CONTEXTSTORED: &str = "com.apple.contextstored";
 const RESTORE_ONCE: &[&str] = &[
+    CONTEXTSTORED,
     FITCORE,
     "com.apple.deviceconfigurationd",
     "com.apple.DeviceConfigurationAgent",
@@ -275,7 +279,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.Maps.geocorrectiond",
     "com.apple.ap.adprivacyd",
     // Background Duet / proactive / AI / Fitness+ schedulers that trigger boot storms.
-    "com.apple.contextstored",
     "com.apple.suggestd",
     "com.apple.visualintelligenced",
     // Apple Intelligence daemons with no Apple Neural Engine on Android.
@@ -498,6 +501,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v35-noapp\n"
+                        | b"p1-2-v34\n"
                         | b"p1-2-v34-noapp\n"
                         | b"p1-2-v33\n"
                         | b"p1-2-v33-noapp\n"
@@ -1347,7 +1352,7 @@ mod tests {
         for (label, service) in [
             (RAPPORTD, "com.apple.PairingManager"),
             (DEVICEACCESSD, "com.apple.DeviceAccess.xpc"),
-            (COREDUETD, "com.apple.coreduetd.context"),
+            (COREDUETD, "com.apple.coreduetd"),
             (BIOMED, "com.apple.biome.access.user"),
             (SEARCHD, "com.apple.spotlight.IndexAgent"),
         ] {
@@ -1726,6 +1731,14 @@ mod tests {
             let after_sync = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
             assert_eq!(after_sync.get(label), Some(&b(true)));
         }
+    }
+
+    #[test]
+    fn the_scheduler_context_store_is_on_demand_on_fresh_and_migrated_iphone_roots() {
+        for stamp in [b"p1-2-v34\n".as_slice(), b"p1-2-v35\n", b"p1-2-v35-noapp\n"] {
+            check_on_demand_migration(CONTEXTSTORED, "com.apple.coreduetd.context", stamp);
+        }
+        assert!(disabled_labels(true).contains(&CONTEXTSTORED));
     }
 
     #[test]

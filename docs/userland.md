@@ -1795,6 +1795,12 @@ leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
+**Version 36 (`p1-2-v36`, 2026-12-31).** Restores `com.apple.contextstored` on demand. It owns
+`com.apple.coreduetd.context`, which `dasd` reads for every condition of its activities. With the job disabled,
+`dasd` failed the same read about 430,000 times in a 105 minute S24 Ultra session (about 80 a second, `Code=4099`)
+and wrote 1.36 million log lines. After the update `ioslog` shows no
+`coreduet:context] error getting value` run.
+
 **Version 35 (`p1-2-v35`, 2026-12-30).** Keeps the stock
 `com.apple.fairplayd.H2` job in the native launchd cache on demand instead of
 deleting it on fresh roots and v24/v25 upgrades. The job registers
