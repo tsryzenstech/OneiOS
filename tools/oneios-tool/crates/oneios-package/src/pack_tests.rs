@@ -97,9 +97,11 @@ fn optional_boot_guard_and_passcode_require_their_own_dylib_identities() {
     std::fs::write(&passcode, signed_macho("org.oneios.VPNAuth", MH_DYLIB, true, b"wrong").0).unwrap();
     assert!(matches!(check(&root), Err(Stop::Refused(text)) if text.contains("org.oneios.Passcode")));
     std::fs::remove_file(passcode).unwrap();
-    for (relative, identity) in
-        [(IKERNEL_BOOT_GUARD, "org.oneios.BootGuard"), (IKERNEL_PASSCODE, "org.oneios.Passcode")]
-    {
+    for (relative, identity) in [
+        (IKERNEL_BOOT_GUARD, "org.oneios.BootGuard"),
+        (IKERNEL_PASSCODE, "org.oneios.Passcode"),
+        (IKERNEL_HEADSET, "org.oneios.Headset"),
+    ] {
         let dylib = guest.join(relative);
         std::fs::create_dir_all(dylib.parent().unwrap()).unwrap();
         std::fs::write(&dylib, signed_macho(identity, MH_DYLIB, true, b"guest helper").0).unwrap();

@@ -4,8 +4,8 @@
 
 use super::super::{
     airplay_clock_default, camera_lens_map, current_cellular_host, pin_bundle_in_icon_state,
-    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, AUTH_HELPERS, CAMERA_PREFS,
-    ONEIOS_APP_BUNDLE_ID,
+    sync_native_cellular_for_host, CameraLenses, CellularHost, AIRPLAY_PREFS, CAMERA_PREFS, ONEIOS_APP_BUNDLE_ID,
+    OPTIONAL_HELPERS,
 };
 use super::{check_bundle, optional, regular, upgrade, TREE_24C69_SHA, TREE_24C69_SIZE, TREE_SHA};
 use anyhow::{ensure, Context, Result};
@@ -438,6 +438,7 @@ impl Payload {
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_PASSCODE)?;
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_ID)?;
         self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_FACE_UNLOCK)?;
+        self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_HEADSET)?;
         if !self.has_companion() {
             self.check_upgrade_kit(stage, old)?;
             return self.verify_optional_dylib_copy(stage, root, pack::IKERNEL_CAMERA_ZOOM);
@@ -475,8 +476,8 @@ impl Payload {
         Ok(())
     }
 
-    fn absent_auth_helpers(&self) -> impl Iterator<Item = &'static str> + '_ {
-        AUTH_HELPERS.into_iter().filter(|path| !self.files.iter().any(|(_, rel, _)| rel == path))
+    fn absent_optional_helpers(&self) -> impl Iterator<Item = &'static str> + '_ {
+        OPTIONAL_HELPERS.into_iter().filter(|path| !self.files.iter().any(|(_, rel, _)| rel == path))
     }
 
     pub(super) fn current(&self, root: &Path) -> Result<bool> {
@@ -498,6 +499,7 @@ impl Payload {
                 || rel == pack::IKERNEL_PASSCODE
                 || rel == pack::IKERNEL_FACE_ID
                 || rel == pack::IKERNEL_FACE_UNLOCK
+                || rel == pack::IKERNEL_HEADSET
                 || rel == pack::IKERNEL_INSTALLER
                 || rel == pack::IKERNEL_STATUS_BAR
                 || rel == "System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal"
@@ -518,7 +520,7 @@ impl Payload {
         if !self.camera_zoom && optional(&root.join(pack::IKERNEL_CAMERA_ZOOM))?.is_some() {
             return Ok(false);
         }
-        for path in self.absent_auth_helpers() {
+        for path in self.absent_optional_helpers() {
             if optional(&root.join(path))?.is_some() {
                 return Ok(false);
             }
@@ -658,7 +660,7 @@ impl Payload {
 
         oneios_fwprep::data::restore_wallpapers(root)?;
         let mut removals = vec![LEGACY_CELL_DATA];
-        removals.extend(self.absent_auth_helpers());
+        removals.extend(self.absent_optional_helpers());
         publish(cleanup, root, &updates, &removals)?;
         if self.cellular_host == CellularHost::S26Ultra {
             let supported = oneios_fwprep::cache::sync_v54_native_cellular_dual_sim_patch(root, self.native_cellular)
@@ -1170,7 +1172,7 @@ mod tests {
             assert!(!payload.current(&root).unwrap());
             fs::set_permissions(&helper, Permissions::from_mode(0o755)).unwrap();
             assert!(payload.current(&root).unwrap());
-            if AUTH_HELPERS.contains(&name) {
+            if OPTIONAL_HELPERS.contains(&name) {
                 assert!(!legacy.current(&root).unwrap(), "a restored {name} must be removed from a stock kit");
             }
         }
@@ -1190,7 +1192,7 @@ mod tests {
 
     #[test]
     fn restored_root_with_current_stamp_still_needs_the_matching_auth_helpers() {
-        for name in AUTH_HELPERS {
+        for name in OPTIONAL_HELPERS {
             check_restored_helper(name, "SM-S928B");
         }
     }

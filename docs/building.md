@@ -599,6 +599,7 @@ oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
+oneios-tool build ikernel guest --guest-parts headset --out out/ikernel-headset # opt-in AirPods Max look for one headset
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -718,6 +719,14 @@ in a complete local runtime package, add `--with-ikernel-face-id` alongside
 With the guest stopped, install all three helpers together on first use.
 Run `oneios-tool phone ikernel update --ikernel out/ikernel-faceid/bin/ikernel --passcode out/ikernel-faceid/guest/usr/local/lib/liboneios-passcode.dylib --face-id out/ikernel-faceid/guest/usr/local/lib/liboneios-faceid.dylib --face-unlock out/ikernel-faceid/guest/usr/libexec/oneios-faceunlockd`.
 Later Face ID updates can omit helpers already verified in the staged runtime.
+
+To show one Bluetooth headset as AirPods Max, build iKernel and the opt-in
+[headset library](../userland/headset/README.md) with
+`oneios-tool build ikernel rust guest --guest-parts headset --out out/ikernel-headset`.
+With iOS stopped, install both with
+`oneios-tool phone ikernel update --ikernel out/ikernel-headset/bin/ikernel --headset out/ikernel-headset/guest/usr/local/lib/liboneios-headset.dylib`.
+An iKernel without the insertion rule never loads the library. For a complete local package add
+`--with-ikernel-headset` to `oneios-tool build all --with-ikernel`; it combines with the passcode and Face ID options.
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example

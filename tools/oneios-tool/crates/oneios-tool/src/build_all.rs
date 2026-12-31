@@ -107,6 +107,9 @@ struct Options {
     /// Include experimental camera-based Face ID with the software passcode.
     #[arg(long, requires = "with_ikernel_passcode", conflicts_with = "no_package")]
     with_ikernel_face_id: bool,
+    /// Include the opt-in AirPods Max look for one chosen Bluetooth headset (userland/headset).
+    #[arg(long, requires = "with_ikernel", conflicts_with = "no_package")]
+    with_ikernel_headset: bool,
     /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
     #[arg(long, requires = "profile", conflicts_with = "no_package")]
     with_gunyah_guest_kit: bool,
@@ -201,13 +204,16 @@ impl Plan {
             kit: root.join("out/kit").join(&options.package_version),
             radeon: root.join("out/metal-amd"),
             // Separate output sets so a previous opt-in build cannot affect the default package.
-            ikernel: root.join(if options.with_ikernel_face_id {
-                crate::build_ikernel::FACE_ID_OUT
-            } else if options.with_ikernel_passcode {
-                crate::build_ikernel::PASSCODE_OUT
-            } else {
-                "out/ikernel"
-            }),
+            ikernel: {
+                let base = if options.with_ikernel_face_id {
+                    crate::build_ikernel::FACE_ID_OUT
+                } else if options.with_ikernel_passcode {
+                    crate::build_ikernel::PASSCODE_OUT
+                } else {
+                    "out/ikernel"
+                };
+                root.join(format!("{base}{}", if options.with_ikernel_headset { "-headset" } else { "" }))
+            },
             mac_guest: options.with_ikernel
                 && !options.no_package
                 && crate::build_ikernel::resolve_macos_sdk(root).is_ok(),
@@ -369,6 +375,7 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         let (gpu, mut guest) = crate::build_ikernel::runtime_parts(plan.mac_guest);
         guest.extend(plan.options.with_ikernel_passcode.then_some(crate::build_ikernel::GuestPart::Passcode));
         guest.extend(plan.options.with_ikernel_face_id.then_some(crate::build_ikernel::GuestPart::FaceId));
+        guest.extend(plan.options.with_ikernel_headset.then_some(crate::build_ikernel::GuestPart::Headset));
         fn part_names<T: ValueEnum>(parts: &[T]) -> String {
             parts
                 .iter()
@@ -1262,6 +1269,22 @@ mod tests {
         assert_eq!(parts.split(',').filter(|part| *part == "passcode").count(), 1);
         let package = lanes.iter().find(|lane| lane.name == "package").unwrap();
         assert!(package.env.contains(&("IKERNEL_DIR", "/repo/out/ikernel-passcode".into())));
+    }
+
+    #[test]
+    fn ikernel_headset_is_opt_in_with_separate_outputs() {
+        assert!(parse(&["--with-ikernel-headset"]).is_err());
+        for (extra, out) in
+            [(None, "out/ikernel-headset"), (Some("--with-ikernel-passcode"), "out/ikernel-passcode-headset")]
+        {
+            let args: Vec<_> = ["--with-ikernel", "--with-ikernel-headset"].into_iter().chain(extra).collect();
+            let plan = Plan::new(Path::new("/repo"), parse(&args).unwrap());
+            assert_eq!(plan.ikernel, Path::new("/repo").join(out));
+            let lanes = build_lanes(&plan, 4);
+            let native = lanes.iter().find(|lane| lane.name == "ikernel").unwrap();
+            let parts = native.args.windows(2).find(|pair| pair[0] == "--guest-parts").unwrap()[1].as_str();
+            assert_eq!(parts.split(',').filter(|part| *part == "headset").count(), 1);
+        }
     }
 
     #[test]

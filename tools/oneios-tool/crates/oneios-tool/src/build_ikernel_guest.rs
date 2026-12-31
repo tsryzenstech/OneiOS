@@ -13,6 +13,7 @@
 //! - `status-bar` builds the 2x notch helper at `guest/usr/libexec/idroid-status-bar.dylib`
 //! - `boot-guard`: SpringBoard startup guard (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-boot-guard.dylib`
 //! - `passcode`: opt-in software passcode (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-passcode.dylib`
+//! - `headset`: opt-in AirPods Max look for one chosen headset (`arm64e`, iOS 27.0) -> `guest/usr/local/lib/liboneios-headset.dylib`
 //! - `oneios-app`: OneiOS Companion App (`arm64e`, iOS 27.0, entitled) -> `guest/Applications/OneiOS.app/`
 //! - `oneinstaller`: legacy standalone installer, built only when explicitly selected.
 //! - `installer`: app installer daemon (`arm64e`, iOS 27.0, entitled) -> `guest/usr/libexec/idroid-installd`
@@ -50,7 +51,7 @@ const DEFAULT_PARTS: [GuestPart; 14] = [
     GuestPart::Netbench,
 ];
 
-const ALL_PARTS: [GuestPart; 20] = [
+const ALL_PARTS: [GuestPart; 21] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Clipboard,
@@ -61,6 +62,7 @@ const ALL_PARTS: [GuestPart; 20] = [
     GuestPart::BootGuard,
     GuestPart::Passcode,
     GuestPart::FaceId,
+    GuestPart::Headset,
     GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
@@ -3886,6 +3888,38 @@ pub(crate) fn plan_units(
                     sign_id: "org.oneios.Passcode".into(),
                 });
             }
+            GuestPart::Headset => {
+                let dir = repo_root.join("userland/headset");
+                let path = oneios_package::pack::IKERNEL_HEADSET;
+                units.push(GuestUnit {
+                    cache_key: "headset".into(),
+                    label: "AirPods Max look for a chosen headset".into(),
+                    sources: vec![require_file(&dir.join("headset.m"))?, require_file(&dir.join("headset_logic.c"))?],
+                    extra_inputs: vec![require_file(&dir.join("headset_logic.h"))?],
+                    entitlements: None,
+                    plist_copy: None,
+                    dest_rel: Path::new("guest").join(path),
+                    expected_arch: "arm64e",
+                    min_ios: ios_min.to_owned(),
+                    target: target27.clone(),
+                    flags: [
+                        "-O2",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fobjc-arc",
+                        "-dynamiclib",
+                        "-install_name",
+                        &format!("/{path}"),
+                        "-framework",
+                        "Foundation",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                    sign_id: "org.oneios.Headset".into(),
+                });
+            }
             GuestPart::UltraIsland => {
                 let dir = repo_root.join("userland/ultra-island");
                 units.push(GuestUnit {
@@ -4875,6 +4909,7 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                     | GuestPart::BootGuard
                     | GuestPart::Passcode
                     | GuestPart::FaceId
+                    | GuestPart::Headset
                     | GuestPart::CameraZoom
                     | GuestPart::OneiosApp
                     | GuestPart::Netbench
@@ -5480,6 +5515,9 @@ int main(void) {
             ("userland/ikernel-passcode/passcode.m", ""),
             ("userland/ikernel-passcode/store.h", ""),
             ("userland/ikernel-passcode/store.m", ""),
+            ("userland/headset/headset.m", ""),
+            ("userland/headset/headset_logic.h", ""),
+            ("userland/headset/headset_logic.c", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),
@@ -5572,6 +5610,23 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(unit.target, "arm64e-apple-ios27.0");
         assert_eq!(unit.sign_id, "org.oneios.Passcode");
         assert_eq!(unit.dest_rel, Path::new("guest").join(oneios_package::pack::IKERNEL_PASSCODE));
+    }
+
+    #[test]
+    fn headset_is_opt_in_and_plans_one_signed_guest_library() {
+        assert!(!resolve_parts(&[]).contains(&GuestPart::Headset));
+        assert!(!crate::build_ikernel::runtime_guest_parts().contains(&GuestPart::Headset));
+        let parts = resolve_parts(&[GuestPart::Headset]);
+        assert_eq!(parts, [GuestPart::Headset]);
+        let root = std::env::temp_dir().join(format!("oneios-headset-plan-{}", std::process::id()));
+        write_fixture_idroid(&root);
+        let _cleanup = job::temp(&root);
+        let (units, skipped) = plan_units(&root, &root, &root.join("cache"), &parts, "27.0", None, false).unwrap();
+        assert!(skipped.is_empty());
+        let [unit] = units.as_slice() else { panic!("one unit") };
+        assert_eq!(unit.target, "arm64e-apple-ios27.0");
+        assert_eq!(unit.sign_id, "org.oneios.Headset");
+        assert_eq!(unit.dest_rel, Path::new("guest").join(oneios_package::pack::IKERNEL_HEADSET));
     }
 
     #[test]

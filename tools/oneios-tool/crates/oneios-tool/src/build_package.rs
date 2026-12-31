@@ -983,6 +983,9 @@ fn notices(
                 "Face ID components are adapted from ios-hyper (APSL-2.0, userland/ikernel-faceid/LICENSE).\n",
             );
         }
+        if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_HEADSET).is_file() {
+            notice.push_str("The headset library is built from userland/headset (MIT, LICENSE).\n");
+        }
         if stage.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).is_dir() {
             notice.push_str("The OneiOS companion app is built from userland/OneiOSApp/LinuxUIKit (MIT, LICENSE).\n");
         }
