@@ -857,15 +857,19 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
 /// baseband DeviceTree identity, `registry.bin`, or `identity` changes (mirroring hosted XNU
 /// patch `0084-mobilegestalt-cache-identity.patch`). Returns `true` if any stale cache file was
 /// removed so `libMobileGestalt` re-queries `IODeviceTree:/baseband` cleanly on this boot.
+///
+/// `host` is what the host phone changes in `/product` (`iokit::host_product_stamp`): the cache holds the product name
+/// too. It is empty where the host changes nothing, and the marker then reads as before.
 pub fn sync_mobilegestalt_cache_in_root(
     root: &std::path::Path,
     baseband_available: bool,
     props: &DtBasebandProps,
+    host: &str,
 ) -> bool {
     let (reg_len, reg_mt) = file_stamp(&root.join("System/Library/Caches/idroid/registry.bin"));
     let (id_len, id_mt) = file_stamp(&root.join("System/Library/Caches/idroid/identity"));
     let fp = format!(
-        "v1;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
+        "v1;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}{}\n",
         u8::from(baseband_available),
         props.chipset,
         props.chip_id,
@@ -875,6 +879,7 @@ pub fn sync_mobilegestalt_cache_in_root(
         reg_mt,
         id_len,
         id_mt,
+        host,
     );
     let marker = root.join(MOBILEGESTALT_MARKER_REL);
     if std::fs::read_to_string(&marker).is_ok_and(|cur| cur == fp) {
@@ -1020,7 +1025,8 @@ pub fn init() {
             let root = std::path::Path::new(root_str);
             let props = load_identity_baseband_props(root);
             let avail = is_available();
-            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props);
+            let invalidated =
+                sync_mobilegestalt_cache_in_root(root, avail, &props, &crate::iokit::host_product_stamp());
             let v54 = v54_build(crate::identity::get()).is_some();
             let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
@@ -4002,18 +4008,26 @@ mod tests {
         std::fs::write(&uuid_cache, b"stale-uuid").unwrap();
 
         let props = DtBasebandProps::default_v54ap();
-        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, ""));
         assert!(!fixed_cache.exists());
         assert!(!uuid_cache.exists());
         assert!(root.join(MOBILEGESTALT_MARKER_REL).exists());
 
         // Subsequent boot with unchanged baseband state/identity keeps the newly built cache.
         std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
-        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props));
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, ""));
+        assert!(fixed_cache.exists());
+
+        // So does a changed host name, once.
+        let host = crate::iokit::HostProduct::parse(Some("Galaxy S24 Ultra")).stamp();
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host));
+        assert!(!fixed_cache.exists());
+        std::fs::write(&fixed_cache, b"fresh-name").unwrap();
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, &host));
         assert!(fixed_cache.exists());
 
         // Toggling baseband availability invalidates again.
-        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props));
+        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props, ""));
         assert!(!fixed_cache.exists());
 
         let _ = std::fs::remove_dir_all(&root);

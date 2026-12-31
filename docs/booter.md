@@ -3000,6 +3000,7 @@ process exits. Explicit personas retain their assigned value.
 | `decoder-av1-seq` | 1 on `galaxy-s25-ultra`, 0 elsewhere | The native codec socket starts the same [AV1 helper](hardware.md#galaxy-s25-ultra-av1-playback) as hosted XNU. The setting leaves the advertised codecs unchanged. |
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
+| `ikernel-product-name` | `auto` | the model name Settings and MobileGestalt show. `auto`: "Galaxy S24 Ultra" on `SM-S928*`, the iPhone's elsewhere. `iphone` keeps the iPhone's everywhere. Any other text (1 to 48 printable ASCII characters) is the name itself. The model identifier stays `iPhone18,2`. See [userland.md](userland.md#the-host-phone-in-product-native-engine) |
 | `ikernel-volume-right` | `1` | read by V54 guest preparation: the volume slider at the right edge on `SM-S928*` ([Ultra helper](../userland/ultra-island/README.md#volume-slider)). `0` keeps it at the left |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask; `mach`, `launch` and `memorystatus` enable Mach IPC, process-launch and guest memory-status traces |

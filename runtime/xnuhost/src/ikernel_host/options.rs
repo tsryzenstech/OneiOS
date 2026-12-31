@@ -296,6 +296,8 @@ pub struct Settings {
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
     pub home_grid: bool,
+    /// ikernel-product-name=auto|iphone|NAME (auto): the model name Settings shows (`host_look.rs`).
+    pub product_name: String,
     /// ikernel-volume-right=1|0 (1): the volume slider beside the S24 Ultra's keys; consumed by V54 guest preparation.
     pub volume_right: bool,
     /// Preserve native island traits unless the profile selects a conventional notch.
@@ -345,6 +347,7 @@ const KEYS: &[&str] = &[
     "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
+    "ikernel-product-name",
     "ikernel-volume-right",
     "ikernel-dynamic-island",
     "ikernel-turnip-uncompressed",
@@ -383,6 +386,7 @@ impl Default for Settings {
             features: String::new(),
             swap_pacing: true,
             home_grid: true,
+            product_name: "auto".to_owned(),
             volume_right: true,
             dynamic_island: true,
             turnip_uncompressed: true,
@@ -498,6 +502,9 @@ impl Settings {
             }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
+            "ikernel-product-name" => {
+                self.product_name = super::host_look::product_name(value).ok_or(KeyError::Bad)?;
+            }
             "ikernel-volume-right" => self.volume_right = parse_bool(value)?,
             "ikernel-dynamic-island" => self.dynamic_island = parse_bool(value)?,
             "ikernel-turnip-uncompressed" => self.turnip_uncompressed = parse_bool(value)?,
@@ -573,6 +580,7 @@ impl Settings {
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
+                "ikernel-product-name" => self.product_name.clone_from(&lower.product_name),
                 "ikernel-volume-right" => self.volume_right = lower.volume_right,
                 "ikernel-dynamic-island" => self.dynamic_island = lower.dynamic_island,
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,

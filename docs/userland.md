@@ -1083,6 +1083,26 @@ ONEIOS16A56`; `oneios-iokit: bluetoothd[N] property "product-id" ... -> found`; 
 `crashed: bluetoothd`; About shows a Model Name and Serial Number `ONEIOS16A56`. What bluetoothd does after the chip
 (its BlueTool chip boot, the transport) is docs/hardware.md section 4.
 
+#### The host phone in /product (native engine)
+
+The guest's `registry.bin` is made from the iPhone's device tree, so `/product` says `product-name` "iPhone 17 Pro
+Max". xnuhost (`runtime/xnuhost/src/ikernel_host/host_look.rs`) looks the host
+model up in a table and passes `ONEIOS_PRODUCT_NAME`. ikernel (`iokit.rs`,
+`HostProduct`) changes it in memory as it loads the registry. The file on disk stays the prepared one. The start log
+has `ikernel: product: name=Galaxy S24 Ultra`. Only `SM-S928*` has one by default. Other phones keep the
+iPhone's until `ikernel-product-name` gives them one ([booter.md](booter.md)). The name is
+in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a change rebuilds that cache once.
+
+- **Name** (24C69, read from the cache and the phone's files). `product-name` and `product-description` answer
+  MobileGestalt's `marketing-name` and `PhysicalHardwareNameString`, the "iPhone 17 Pro Max" entries of the cache on
+  the phone. `sub-product-type`, `unique-model`, the root's `model` and the serial stay as they are. `akd`, `adid`,
+  `mobileactivationd`, `appstored`, `amsaccountsd`, `accountsd` and `fairplayd.H2` contain none of the name's keys.
+  AuthKit, AppleAccount, AppleMediaServices and MobileActivation have no reference to them either. CoreCDP (iCloud
+  Keychain recovery) does, so a trusted-device entry there can carry the new name [I]. sapd's NAC identity has its own
+  `product_name` and does not read the registry.
+
+Host-tested only. Not booted.
+
 **Layout risks for hosted XNU.** The native guest has separate measurements.
 On the S24 Ultra, 24C69 reports `480x1040@3x 120Hz sRGB SDR`. The first
 Home icon center moved from about 69 points on 24B156 to 89 points on

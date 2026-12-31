@@ -666,6 +666,14 @@ mod main_cpp {
             let notch = identity::phone()
                 && std::env::var_os("ONEIOS_PHONE_NOTCH").as_deref() == Some(std::ffi::OsStr::new("1"));
             iokit::set_phone_notch(notch);
+            if identity::phone() {
+                let host = iokit::HostProduct::parse(std::env::var("ONEIOS_PRODUCT_NAME").ok().as_deref());
+                if eq(program, c"/sbin/launchd") && host != iokit::HostProduct::default() {
+                    let stamp = host.stamp();
+                    logf!("ikernel: product: %.*s", stamp.len().saturating_sub(1) as c_int, stamp[1..].as_ptr());
+                }
+                iokit::set_host_product(host);
+            }
             crate::threads::set_ui_nice_floor(
                 std::env::var_os("ONEIOS_UI_NICE_FLOOR").as_deref() == Some(std::ffi::OsStr::new("1")),
             );
