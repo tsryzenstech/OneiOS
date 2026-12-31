@@ -210,7 +210,7 @@ Full documentation and keyboard shortcuts: [tools/oneios-gui/README.md](tools/on
 | **Audio & Safari video** | Speaker, volume keys, and HEVC encode work; slight audio crackles and Safari YouTube preroll stalls still being tuned | [docs/hardware.md](docs/hardware.md) §6 |
 | **Motion sensors** | Auto-brightness & flashlight work; general motion sensors bridge is still WIP | [docs/hardware.md](docs/hardware.md) §7 |
 | **Galaxy A56 GPU (`AMFI`)** | Boots iOS 16.5 to Lock Screen/SpringBoard; `OneiOSRadeonGL` `AMFI ns25/0xdd` fix tracked in [#98](https://github.com/akshaynexus/OneiOS/issues/98) | [docs/a56.md](docs/a56.md) |
-| **Face ID (iKernel)** | Experimental: front camera only, with no protection against photos. Host-tested in part, not yet run on a phone. Opt-in build | [docs/native-runtime.md](docs/native-runtime.md#native-iphone-passcode-state) |
+| **Face ID (iKernel)** | Experimental: front camera only, with no protection against photos. Enrollment and unlock worked on an S24 Ultra (24C69, 2026-12-31). Opt-in build | [docs/native-runtime.md](docs/native-runtime.md#native-iphone-passcode-state) |
 | **Out of scope** | Apple Wallet / Apple Pay, and native cellular calls/SMS are not planned | — |
 
 Apple ID sign-in and verification, App Store downloads and purchases, and FairPlay failures are known limitations. Please do not open issues for them. If you encounter a separate bug, report it on its own without the known Apple ID, App Store, or FairPlay symptoms. To see where an Apple ID sign-in stops and its error codes, run `oneios-tool phone pull-log DIR` and read `DIR/ioslog-appleid.txt` ([docs/userland.md](docs/userland.md) 4d).
