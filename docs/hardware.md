@@ -7115,6 +7115,14 @@ The provider [changes lens once the zoom rests](userland.md#v54-rear-camera-on-b
 `ikernel-camera-zoom=fused` is the [untested alternative](booter.md#native-camera-stream-changes)
 that keeps one camera open. `sync-v54 --live-photos` [offers Live Photos](building.md#updating-native-v54-camera-support).
 
+**Video did not open on the S24 Ultra (24C69, 2026-12-31).** Photo worked, but every Video request ended with
+`BWMultiStreamCameraSourceNode.m:1781` and -12780, and Camera tried again about 40 times a second. The Video
+source asked for `GDC:1` and the Photo source did not. V54's ultra-wide entry sets `geometricDistortionCorrection`,
+so CMCapture looks for a video output with `GeometricDistortionCorrectionSupported`, or a style engine that stands
+in for it. Our provider has neither, since Apple's ISP does that work. The camera profile now clears the key. The
+phone's own HAL corrects the ultra-wide picture. Run `phone ikernel sync-v54 --camera-only` to rewrite an installed
+profile.
+
 ### S24 Ultra Boot 32 Bluetooth and idle load
 
 Two bluetoothd threads together occupied most of a core. A one-second simpleperf sample

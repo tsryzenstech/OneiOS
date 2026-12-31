@@ -142,6 +142,9 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "StereoPhotoCaptureSupported",
     "StereoVideoCaptureSupported",
     "GeometricDistortionCorrectionSupported",
+    // The key CMCapture and AVFCapture really read. Left on, Video asks the ultra-wide stream for a corrected output,
+    // which only Apple's ISP has: the session is refused with -12780 and Camera retries without end.
+    "geometricDistortionCorrection",
     "CinematicFramingSupported",
     "CinematicVideoSupported",
     "ActionModeSupported",
@@ -1975,6 +1978,7 @@ mod tests {
         let mk_dev = |name: &str| {
             dict([
                 ("uniqueName", s(name)),
+                ("geometricDistortionCorrection", b(true)),
                 ("MultiStream", dict([("AVCaptureSessionPresets", dict([("AVCaptureSessionPresetPhoto", dict([]))]))])),
             ])
         };
@@ -2009,6 +2013,7 @@ mod tests {
             assert_eq!(d.get("uniqueName").and_then(PlistValue::as_string), Some(name));
             assert_eq!(d.get("iDroidPortType").and_then(PlistValue::as_string), Some(port));
             assert_eq!(d.get("iDroidCameraRole").and_then(PlistValue::as_unsigned_integer), Some(role));
+            assert_eq!(d.get("geometricDistortionCorrection").and_then(PlistValue::as_boolean), Some(false), "{name}");
         }
     }
 
