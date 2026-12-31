@@ -211,6 +211,7 @@ fn hub() -> Hub {
         target_hz: AtomicU32::new(0),
         coalesce_motion: false,
         batch_us: None,
+        batch_to_rate: false,
         timeout: Options::default().timeout,
         wake: eventfd().unwrap(),
         streams: Mutex::new(Some(MotionDemand::ALL)),
@@ -768,4 +769,17 @@ fn a_batched_stream_request_carries_its_period_before_the_config() {
     let spec = pb::fields(inner[0].data).unwrap();
     assert_eq!((spec.len(), spec[0].num, spec[0].wire, spec[0].v), (1, 1, pb::VARINT, 50_000));
     assert_eq!(inner[1].data, &cfg[..]);
+}
+
+#[test]
+fn a_batch_period_follows_the_streams_own_rate_only_when_asked() {
+    let mut h = hub();
+    assert_eq!(h.batch_period_us(30.0), None);
+    h.batch_us = Some(50_000);
+    assert_eq!(h.batch_period_us(30.0), Some(50_000));
+    h.batch_to_rate = true;
+    assert_eq!(h.batch_period_us(30.0), Some(33_333));
+    assert_eq!(h.batch_period_us(100.0), Some(10_000));
+    assert_eq!(h.batch_period_us(0.5), Some(1_000_000));
+    assert_eq!(h.batch_period_us(0.0), Some(50_000));
 }

@@ -70,6 +70,7 @@ mod tests {
             target_hz: std::sync::atomic::AtomicU32::new(0),
             coalesce_motion: false,
             batch_us: None,
+            batch_to_rate: false,
             timeout: crate::sensors::Options::default().timeout,
             wake: eventfd().unwrap(),
             streams: Mutex::new(Some(MotionDemand::ALL)),
