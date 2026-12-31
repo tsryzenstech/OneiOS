@@ -1965,7 +1965,8 @@ V54 guest preparation (`oneios_fwprep::wifi::patient_dhcp`) now writes `RetryCou
 `/System/Library/SystemConfiguration/IPConfiguration.bundle/Info.plist`. The client doubles its wait up to one hour
 and does not reach the failure. A link change still restarts it. `IPConfigurationBusy` stays set for en0. In
 `wifid` 24C69 that key only selects when its IP check runs. An existing root gets the change with the next runtime
-update. An unreadable file is left as it is. Host-tested, not booted.
+update. A file that is missing, damaged or not an ordinary file is left as it is, and iOS still starts. Host-tested,
+not booted.
 
 ### Native Passbook widget services
 

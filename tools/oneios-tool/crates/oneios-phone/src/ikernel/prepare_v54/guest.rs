@@ -688,8 +688,12 @@ fn quiet_dhcp(root: &Path, tmp: &Path) -> Result<Option<&'static str>> {
     if optional(&source)?.is_none() {
         return Ok(None);
     }
-    regular(&source)?;
-    let patched = match oneios_fwprep::wifi::patient_dhcp(&fs::read(&source)?) {
+    let read = || -> Result<Option<Vec<u8>>> {
+        regular(&source)?;
+        oneios_fwprep::wifi::patient_dhcp(&fs::read(&source)?).map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    // Without the change iOS only repeats its DHCP failure, so no problem here may stop the preparation.
+    let patched = match read() {
         Ok(patched) => patched,
         Err(e) => {
             eprintln!("iKernel: keeping iOS's DHCP retry settings ({e})");
@@ -1539,6 +1543,11 @@ mod tests {
         fs::create_dir_all(info.parent().unwrap()).unwrap();
         fs::write(&info, b"broken").unwrap();
         assert!(quiet_dhcp(&root, &tmp).unwrap().is_none());
+        // Nor on one that is not an ordinary file.
+        fs::rename(&info, info.with_extension("real")).unwrap();
+        std::os::unix::fs::symlink("Info.real", &info).unwrap();
+        assert!(quiet_dhcp(&root, &tmp).unwrap().is_none());
+        fs::remove_file(&info).unwrap();
         let stock = dict([("IPConfiguration", dict([("RetryCount", int(9))]))]);
         fs::write(&info, marshal_binary(&stock).unwrap()).unwrap();
         assert_eq!(quiet_dhcp(&root, &tmp).unwrap(), Some(rel));
