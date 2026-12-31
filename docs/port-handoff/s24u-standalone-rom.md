@@ -176,7 +176,7 @@ The service (`oneios_treble`, script `scripts/treble/oneios-s24u-init.sh`) reads
 | Battery 60 C with iOS stopped | The phone powers off |
 | Battery at 0 % while discharging | iOS is stopped and the phone powers off |
 | iOS restarts or crashes after a good start | It is started again, up to 16 times per boot |
-| Three failed starts in a row | The runtime inside the image is tried once. If that fails too, iOS stays off and adb stays up |
+| Three failed starts in a row, also across restarts of the phone | The runtime inside the image is tried once. If that fails too, iOS stays off and adb stays up until `phone gsi service start` |
 | iOS is shut down or asks to end | The phone powers off. With `standalone-end=stay` in `xnuhost.conf` it stays on with adb |
 | iOS is off for any reason | The battery is still watched: power off at 60 C or when it is empty |
 | Volume Down held during the start | iOS is not started. adb stays up |
@@ -215,7 +215,7 @@ Download mode does not depend on `system`, so a bad image does not block it. Ste
 | Whole build | Host test, small made-up `system` | `cargo test -p oneios-gsi s24u` |
 | Changes to `init.rc` and the policy | Applied to copies of this phone's files, result read | Only the intended lines differ |
 | The policy compiles | **Not tested** | Command in section 4 |
-| Service script: heat, empty battery, restarts, failures, Volume Down | Host test on a fake phone. Syntax checked by the phone's own shell | `cargo test -p oneios-gsi s24u` |
+| Service script: heat, empty battery, restarts, failures, a start that crashes the phone, Volume Down | Host test on a fake phone. Syntax checked by the phone's own shell | `cargo test -p oneios-gsi s24u` |
 | Drivers without Android's framework | Seen in One UI sessions of 2026-12-31, where the framework is stopped | Display, touch, Wi-Fi, modem link, sensors, GNSS, Bluetooth, camera, codec and haptics logged as up |
 | Drivers when the framework never ran | **Not tested** | Most likely to differ: Wi-Fi chip start, display setup without a composer, audio volume, SIM slot choice |
 | adb as root with the added policy | **Not tested** | |

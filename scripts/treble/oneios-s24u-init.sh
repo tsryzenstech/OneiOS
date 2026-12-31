@@ -265,10 +265,11 @@ while :; do
 	wait_until_cool $START_BELOW
 	failed=$(read_node "$FAILURES" 0)
 	if [ "$failed" -ge 3 ]; then
-		if [ "$runtime" != $EMBEDDED ] && runtime_ok $EMBEDDED; then
+		# The count is not lowered here: a start that crashes the phone forgets $runtime, and only the count can end that
+		# loop. The image's own runtime gets one start.
+		if [ "$failed" = 3 ] && [ "$runtime" != $EMBEDDED ] && runtime_ok $EMBEDDED; then
 			say "$runtime did not start iOS $failed times: using the system image's own"
 			runtime=$EMBEDDED how=--inner
-			failed=2
 		else
 			hold "$failed starts in a row failed (see $XLOG)"
 		fi

@@ -386,8 +386,27 @@ echo 410 > $F/sys/class/power_supply/battery/temp; exit 0' TERM\nn=0\nwhile [ $n
         let (log, props, starts) = run_s24u("broken", &|_| (), "exit 2");
         assert_eq!(starts, 4, "{log}");
         assert!(log.contains("using the system image's own"), "{log}");
-        assert!(log.contains("iOS stays off: 3 starts in a row failed"), "{log}");
+        assert!(log.contains("iOS stays off: 4 starts in a row failed"), "{log}");
         assert!(!props.contains("powerctl"), "{props}");
+    }
+
+    /// A start that crashes the phone: every boot runs the script afresh, with only the count on /data left.
+    #[cfg(unix)]
+    #[test]
+    fn s24u_ends_a_loop_of_starts_that_crash_the_phone() {
+        let left_by = |count: &'static str| {
+            move |dir: &Path| {
+                fs::create_dir_all(dir.join("stage/control")).unwrap();
+                fs::write(dir.join("stage/control/standalone.failures"), count).unwrap();
+            }
+        };
+        // The fourth start uses the image's runtime and is counted before it can take the phone down.
+        let (log, _, starts) = run_s24u("loop3", &left_by("3\n"), "cat $F/stage/control/standalone.failures\nexit 2");
+        assert!(log.contains("using the system image's own") && log.contains("start 4)"), "{log}");
+        assert!(log.lines().any(|l| l == "4"), "{log}");
+        assert_eq!(starts, 1, "{log}");
+        let (log, _, starts) = run_s24u("loop4", &left_by("4\n"), "exit 2");
+        assert!(starts == 0 && log.contains("4 starts in a row failed"), "{log}");
     }
 
     #[cfg(unix)]
