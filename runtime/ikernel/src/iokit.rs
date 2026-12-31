@@ -452,26 +452,6 @@ fn prepare_registry() {
             }
         }
     }
-    // Older V54AP registries carry a 270 degree camera rotation and advertise 4-mic
-    // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
-    // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
-    // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
-    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture"];
-    if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
-        return;
-    }
-    let mut cache_hp = [0u8; path::kMax];
-    path::resolve(
-        c"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-        true,
-        &mut cache_hp,
-        None,
-        None,
-    );
-    // SAFETY: NUL-terminated host path inside the guest root.
-    if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
-        logf!("ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys");
-    }
 }
 
 // ---- the C++'s constants and helpers ----------------------------------------------------------
@@ -2340,6 +2320,26 @@ static HOST_PRODUCT: std::sync::OnceLock<HostProduct> = std::sync::OnceLock::new
 /// marker (and the cache) they have.
 pub fn host_product_stamp() -> String {
     HOST_PRODUCT.get().map(HostProduct::stamp).unwrap_or_default()
+}
+
+/// The part of MobileGestalt's cache fingerprint for what this session's options and links change in the registry that
+/// `build_registry` makes from the same `registry.bin`: the panel's density and rate, and which device nodes exist.
+/// Called before the first fork, after the arguments and `features::init()`.
+pub fn session_stamp() -> String {
+    let sensors = std::env::var("IDROID_ENVIRONMENT_SENSORS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) & 7;
+    let nodes = [
+        std::env::var("IDROID_PEN").is_ok_and(|v| v == "1"),
+        crate::features::on(crate::features::Feature::CompassMotion),
+        crate::bt::is_available(),
+        crate::gnss::is_available(),
+        crate::codec::is_available(),
+    ];
+    session_stamp_of(kPanelPpi(), hostlink::g_refresh_hz.load(Ordering::Relaxed), sensors, nodes)
+}
+
+fn session_stamp_of(ppi: u32, hz: c_int, sensors: u8, nodes: [bool; 5]) -> String {
+    let nodes = nodes.iter().enumerate().fold(0u32, |bits, (i, on)| bits | (u32::from(*on) << i));
+    format!(";ppi={ppi};hz={hz};sensors={sensors};nodes={nodes:#x}")
 }
 
 /// Called once in main(), before the first fork.
@@ -10500,6 +10500,29 @@ mod tests {
         {
             assert_eq!(HostProduct::parse(name, corner), HostProduct::default());
         }
+    }
+
+    #[test]
+    fn each_session_option_changes_the_gestalt_stamp() {
+        let on = [true; 5];
+        let base = session_stamp_of(505, 120, 7, on);
+        assert_eq!(base, ";ppi=505;hz=120;sensors=7;nodes=0x1f");
+        let mut all = vec![
+            base.clone(),
+            session_stamp_of(460, 120, 7, on),
+            session_stamp_of(505, 60, 7, on),
+            session_stamp_of(505, 120, 0, on),
+        ];
+        for i in 0..on.len() {
+            let mut nodes = on;
+            nodes[i] = false;
+            all.push(session_stamp_of(505, 120, 7, nodes));
+        }
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+        assert_eq!(session_stamp_of(505, 120, 7, on), base);
     }
 
     #[test]
