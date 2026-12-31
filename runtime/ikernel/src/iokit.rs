@@ -2144,6 +2144,26 @@ fn prune_unbacked_display_subsystems() {
     ilog!(kLoad, "IOKit registry: pruned %zu unbacked display-subsystem node(s) under /arm-io", to_prune.len());
 }
 
+// SensorAccess.framework treats `mil` or `cil` = 1 on IODeviceTree:/arm-io/eic (the exclave indicator controller) as
+// "the secure indicator policy is enforced". SpringBoard then asks the exclave for the minimum on time (`_exclaves_ctl`,
+// ENOTSUP) and the display pipe for the steady deadline of each camera or microphone dot. No host has either: the
+// deadline stays unknown, and SpringBoard queries it again every 0.1 s from the first use of a sensor on, also after the
+// dot is gone. Without the node (a phone with no such controller) it draws the same dot and waits for neither. Drop it
+// at load time so existing staged registry.bin images heal on runtime update.
+fn prune_exclave_indicator() {
+    let eic = from_path(b"IODeviceTree:/arm-io/eic");
+    if eic < 0 {
+        return;
+    }
+    let nodes = building_nodes();
+    let parent = nodes[eic as usize].parent;
+    if parent >= 0 {
+        nodes[parent as usize].children.retain(|&c| c != eic);
+    }
+    clear_subtree_planes(nodes, eic);
+    ilog!(kLoad, "IOKit registry: pruned the exclave indicator controller /arm-io/eic");
+}
+
 // IOMobileFramebuffer.framework (`_iomfb_match_callback` -> `_isServicingInternalSecondary`) reads
 // IORegistry property `"primary"` via CFNumberGetValue (which coerces kCFBooleanTrue to 1 via
 // `-[__NSCFBoolean _getValue:forType:]`). Any non-zero `"primary"` property marks the framebuffer as
@@ -2427,6 +2447,7 @@ fn build_registry() {
     sanitize_audio_capture();
     sync_display_timing();
     prune_unbacked_display_subsystems();
+    prune_exclave_indicator();
     if identity::mac() {
         prepare_mac_volume_group(building_nodes());
     }
@@ -10103,7 +10124,10 @@ mod tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("identity"), b"machine=iPhone18,2\nos_build=24C69\n").unwrap();
         let display = node(b"disp0", b"IOMobileFramebufferShim", 3, vec![]);
-        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display]);
+        let isp = node(b"isp", b"IOService", 6, vec![]);
+        let eic = node(b"eic", b"IOService", 7, vec![]);
+        let arm_io = node(b"arm-io", b"IOService", 5, vec![isp, eic]);
+        let platform = node(b"device-tree", b"AppleARMPE", 2, vec![display, arm_io]);
         let resources = node(b"IOResources", b"IOResources", 4, vec![]);
         let registry = node(b"Root", b"IORegistryEntry", 1, vec![platform, resources]);
         std::fs::write(cache.join("registry.bin"), serialize(&registry)).unwrap();
@@ -10131,6 +10155,9 @@ mod tests {
         assert!(REGISTRY_READY.load(Ordering::Acquire));
         let display = g_nodes().iter().find(|n| n.name == b"disp0").unwrap();
         assert!(display.props.get(b"IOMFBDisplayRefresh").is_some());
+        // Loading drops the exclave indicator controller, and only it.
+        assert!(from_path(b"IODeviceTree:/arm-io/isp") >= 0);
+        assert_eq!(from_path(b"IODeviceTree:/arm-io/eic"), -1);
         assert!(g_nodes().iter().any(fairplay::handles));
         assert_eq!(fairplay::open(0), Ok(()));
         eprintln!("boot smoke: registry ready");
@@ -11914,6 +11941,54 @@ mod tests {
 
         building_registry().g_nodes = saved_nodes;
         building_registry().g_dt_root = saved_dt_root;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn prunes_the_exclave_indicator_controller_and_keeps_its_siblings() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        REGISTRY_READY.store(true, Ordering::Release);
+        // Also accept a phone's V54 registry, as the APFS partition test does.
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_V54_REGISTRY") {
+            let mut root = Value::default();
+            assert!(BinParser::new(&std::fs::read(path).unwrap()).parse(&mut root));
+            add_node(&root, -1);
+        } else {
+            let node = |name: &[u8], parent, children| Node {
+                name: name.to_vec(),
+                planes: 2,
+                parent,
+                children,
+                ..Default::default()
+            };
+            building_registry().g_nodes = vec![
+                node(b"device-tree", -1, vec![1]),
+                node(b"arm-io", 0, vec![2, 3, 5]),
+                node(b"isp", 1, vec![]),
+                node(b"eic", 1, vec![4]),
+                node(b"eic-child", 3, vec![]),
+                node(b"disp0", 1, vec![]),
+            ];
+            building_registry().g_dt_root = 0;
+        }
+        let arm_io = from_path(b"IODeviceTree:/arm-io");
+        let eic = from_path(b"IODeviceTree:/arm-io/eic");
+        assert!(arm_io >= 0 && eic >= 0);
+        let mut siblings = children_in(arm_io, 2);
+        siblings.retain(|&c| c != eic);
+
+        // The second call finds no node: a registry from a fwprep that leaves it out is not touched.
+        for _ in 0..2 {
+            prune_exclave_indicator();
+            assert_eq!(from_path(b"IODeviceTree:/arm-io/eic"), -1);
+            assert_eq!(children_in(arm_io, 2), siblings);
+        }
+        assert_eq!(g_nodes()[eic as usize].planes, 0);
+        assert!(from_path(b"IODeviceTree:/arm-io/disp0") >= 0);
+
+        *building_registry() = saved;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
 

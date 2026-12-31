@@ -108,8 +108,10 @@ pub const BASE: &[&str] = &["IOService", "IORegistryEntry", "OSObject"];
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
 // object storage; ane: no Apple Neural Engine driver — MobileGestalt's
 // HasAppleNeuralEngine reads ane-type from IODeviceTree, so omitting it keeps Measure,
-// CoreML, Espresso, and other frameworks off the ANE path).
-pub const REMOVED: &[&str] = &["xART", "ane"];
+// CoreML, Espresso, and other frameworks off the ANE path; eic: no exclave indicator
+// controller — with it SensorAccess enforces the secure indicator policy, and SpringBoard
+// asks for the camera and microphone dot's steady deadline ten times a second without end).
+pub const REMOVED: &[&str] = &["xART", "ane", "eic"];
 
 pub fn cat(a: &[&str], b: &[&str]) -> Vec<String> {
     b.iter().chain(a).map(|s| (*s).into()).collect()
@@ -2475,6 +2477,14 @@ identity-regulatory-model=A3257
                         children: Vec::new(),
                     },
                     DtNode {
+                        props: vec![
+                            DtProp { name: "name".into(), value: b"eic\0".to_vec(), placeholder: false },
+                            DtProp { name: "mil".into(), value: u32(1), placeholder: false },
+                            DtProp { name: "cil".into(), value: u32(1), placeholder: false },
+                        ],
+                        children: Vec::new(),
+                    },
+                    DtNode {
                         props: vec![DtProp { name: "name".into(), value: b"isp\0".to_vec(), placeholder: false }],
                         children: Vec::new(),
                     },
@@ -2531,6 +2541,15 @@ identity-regulatory-model=A3257
                         children: Vec::new(),
                     },
                     RegNode {
+                        name: "eic".into(),
+                        class: "IOService".into(),
+                        chain: BASE.iter().map(|s| (*s).into()).collect(),
+                        planes: 2,
+                        id: next.take(),
+                        props: VDict(vec![kv("mil", Value::Data(u32(1)))]),
+                        children: Vec::new(),
+                    },
+                    RegNode {
                         name: "isp".into(),
                         class: "IOService".into(),
                         chain: BASE.iter().map(|s| (*s).into()).collect(),
@@ -2553,6 +2572,7 @@ identity-regulatory-model=A3257
             };
             let v = node_value(&reg);
             assert!(!has_node(&v, "ane"), "{model}: ane node was not omitted from IODeviceTree");
+            assert!(!has_node(&v, "eic"), "{model}: exclave indicator controller was not omitted");
             assert!(has_node(&v, "arm-io") && has_node(&v, "isp"), "{model}: arm-io/isp siblings missing");
         }
 
@@ -2573,6 +2593,7 @@ identity-regulatory-model=A3257
             assert_eq!(read_file(dir.join(REGISTRY_STAMP)).unwrap(), want_stamp.as_bytes());
             let rebuilt = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
             assert!(!has_node(&rebuilt, "ane"), "{model}: rebuilt registry still contains ane");
+            assert!(!has_node(&rebuilt, "eic"), "{model}: rebuilt registry still contains eic");
             assert!(has_node(&rebuilt, "arm-io") && has_node(&rebuilt, "isp"));
             assert!(!refresh_registry(root_dir.path(), Path::new("")).unwrap(), "{model}: second refresh should noop");
         }
@@ -2589,6 +2610,7 @@ identity-regulatory-model=A3257
         assert_eq!(read_file(dir.join(REGISTRY_STAMP)).unwrap(), REGISTRY_VERSION.as_bytes());
         let migrated = crate::registry_migrate::read_registry(&dir.join(REGISTRY_FILE)).unwrap();
         assert!(!has_node(&migrated, "ane"), "migrated legacy registry still contains ane");
+        assert!(!has_node(&migrated, "eic"), "migrated legacy registry still contains eic");
         assert!(has_node(&migrated, "arm-io") && has_node(&migrated, "isp"));
     }
 }
