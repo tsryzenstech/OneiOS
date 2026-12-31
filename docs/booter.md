@@ -3266,7 +3266,8 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `wifid` and Settings (and dropping `PrimaryRank` whenever user custom DNS or foreign
   services take over), preventing `configd`'s 127 s DHCP `'no server'` timeout from
   flipping `IPMonitor`'s `PrimaryService` and broadcasting global Network Configuration
-  Changes.
+  Changes. The configured service's own keys still came and went until guest preparation
+  [raised the DHCP client's retry limits](userland.md#dhcp-client-on-the-native-engine).
 - `AppleCredentialManager` OOL and host MIG buffer handling (host-tested and phone-booted on
   Galaxy S24 Ultra, SM-S928B, iOS 27.3 `24C69`, 2026-12-30: zero `acm: reject` lines in
   `xnuhost.log` and zero `ACMContextCreate failed: -536870206` errors in `ioslog.txt`):

@@ -649,6 +649,9 @@ impl Payload {
             }
             Err(e) => eprintln!("iKernel: retaining current camera profile ({e})"),
         }
+        if let Some(rel) = quiet_dhcp(root, &tmp)? {
+            updates.push((rel, 0o644));
+        }
         updates.push((LAUNCHD, 0o644));
         if self.nativemetal {
             let marker = tmp.join(NATIVEMETAL_PUBLISH);
@@ -675,6 +678,29 @@ impl Payload {
         oneios_fwprep::data::seed_screen_recording(root);
         Ok(())
     }
+}
+
+/// Android owns the lease on the native engine. Keep iOS's DHCP client from
+/// clearing it: the client cannot reach a server and would fail again and again.
+fn quiet_dhcp(root: &Path, tmp: &Path) -> Result<Option<&'static str>> {
+    let rel = oneios_fwprep::wifi::IPCONFIGURATION_INFO;
+    let source = root.join(rel);
+    if optional(&source)?.is_none() {
+        return Ok(None);
+    }
+    regular(&source)?;
+    let patched = match oneios_fwprep::wifi::patient_dhcp(&fs::read(&source)?) {
+        Ok(patched) => patched,
+        Err(e) => {
+            eprintln!("iKernel: keeping iOS's DHCP retry settings ({e})");
+            None
+        }
+    };
+    let Some(bytes) = patched else { return Ok(None) };
+    let target = tmp.join(rel);
+    fs::create_dir_all(target.parent().unwrap())?;
+    fs::write(target, bytes)?;
+    Ok(Some(rel))
 }
 
 // The system and Data directories are different during a firmware migration.
@@ -1497,6 +1523,28 @@ mod tests {
         assert!(!root.join("helper").exists());
         assert!(!root.join(STAMP).exists());
         assert!(!stage.join("file").exists());
+    }
+
+    #[test]
+    fn guest_update_quiets_the_dhcp_client_once_and_never_blocks_on_a_missing_file() {
+        use oneios_fwprep::plistx::{dict, int, marshal_binary};
+        let (stage, _guard) = super::super::tests::fixture();
+        let work = setup_work(&stage);
+        let tmp = work.path().join("new");
+        let root = stage.join("ikernel-root");
+        fs::create_dir(&root).unwrap();
+        assert!(quiet_dhcp(&root, &tmp).unwrap().is_none());
+        let rel = oneios_fwprep::wifi::IPCONFIGURATION_INFO;
+        let info = root.join(rel);
+        fs::create_dir_all(info.parent().unwrap()).unwrap();
+        fs::write(&info, b"broken").unwrap();
+        assert!(quiet_dhcp(&root, &tmp).unwrap().is_none());
+        let stock = dict([("IPConfiguration", dict([("RetryCount", int(9))]))]);
+        fs::write(&info, marshal_binary(&stock).unwrap()).unwrap();
+        assert_eq!(quiet_dhcp(&root, &tmp).unwrap(), Some(rel));
+        publish(work, &root, &[(rel, 0o644)], &[]).unwrap();
+        assert_eq!(fs::metadata(&info).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(quiet_dhcp(&root, &tmp).unwrap().is_none());
     }
 
     #[test]

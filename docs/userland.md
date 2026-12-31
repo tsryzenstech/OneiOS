@@ -1950,6 +1950,23 @@ restores jobs from the original cache and pairs the selected DNS helper with
 the correct [DNS-SD owner](port-handoff/airplay-resolver.md). Boot 40 verified
 the [pairing manager listener](port-handoff/airplay-services.md) and Bonjour discovery.
 
+### DHCP client on the native engine
+
+Android holds the Wi-Fi lease and `idroid-dns` publishes it. The native engine has no BPF device, so the
+DISCOVER of iOS's own DHCP client (`IPConfiguration.bundle` in `configd`) never leaves the phone. With the stock
+`RetryCount` 9 and `MaximumRetryTimeSeconds` 8 the client reported `no server` after about 68 s, cleared en0's IPv4
+and DNS state, waited 60 s and started again. `idroid-dns` restored the lease each time, but every client of the
+network path still saw a change. On the S24 Ultra (SM-S928B, iOS 27.3 `24C69`, session of 2026-12-31) this happened
+49 times between 09:14 and 10:54 UTC, about every 128 s, and `wifid`, `apsd`, `cloudd`, `rapportd`, `homed` and
+`mDNSResponder` worked each time.
+
+V54 guest preparation (`oneios_fwprep::wifi::patient_dhcp`) now writes `RetryCount` 1000000 and
+`MaximumRetryTimeSeconds` 3600 into the `IPConfiguration` settings of
+`/System/Library/SystemConfiguration/IPConfiguration.bundle/Info.plist`. The client doubles its wait up to one hour
+and does not reach the failure. A link change still restarts it. `IPConfigurationBusy` stays set for en0. In
+`wifid` 24C69 that key only selects when its IP check runs. An existing root gets the change with the next runtime
+update. An unreadable file is left as it is. Host-tested, not booted.
+
 ### Native Passbook widget services
 
 The 24B156 widget uses `PKPassLibrary`, `PKAccountService` and FinanceKitUI's
