@@ -2607,6 +2607,7 @@ on the Linux side. On by default on the Galaxy S24 Ultra (`SM-S928*`) in iKernel
 - Routes are in table 210 behind rule 16013. Firewall rules are in chains named `oneios_hs_*`. Turning the hotspot
   off, turning Wi-Fi off, or ending the session removes them and restores `ip_forward`. The kernel deletes `swlan0`
   if xnuhost dies.
+- iOS never sees `swlan0`: beside `wlan0`, iKernel leaves it out of `en0`.
 - AWDL (AirDrop) is parked while the hotspot is on.
 - The `hostapd` configuration has the password. It is in a private directory and is deleted once read. Neither the
   password nor client addresses are logged.
