@@ -572,6 +572,21 @@ cargo test --locked --manifest-path runtime/ikernel/Cargo.toml -- --test-threads
 prlimit --nofile=1024:1024 -- cargo test --locked --manifest-path runtime/ikernel/Cargo.toml fileport -- --test-threads=8
 ```
 
+**In Apple's `container` with its default kernel** (6.18.56), 238 of these tests fail when each runs in its own
+process, the same names at upstream 417dc6c2 and at 194bb953 (checked 2026-12-31). None is a fault in the runtime:
+
+- 235: `# CONFIG_CROSS_MEMORY_ATTACH is not set`, so there is no `process_vm_readv` or `process_vm_writev` and every
+  checked guest copy off Android reports `EFAULT` (14; `0x10004008` from Mach calls). They pass with a preloaded
+  stand-in for the two calls.
+- `threads::tests::a_policy_reaches_the_thread_its_port_names` needs `--cap-add CAP_SYS_NICE`.
+- `memobj::tests::map_info_and_writable_now` crashes on any arm64 Linux host: the host fallback of
+  `idroid_guest_cas32` has no fault recovery.
+- `ipc::tests::io_main_port_is_single_boot_port_and_port_set_ready_fifo_is_exact` crashes only when it runs alone: it
+  uses the process credentials that another test sets up.
+
+With the stand-in and the capability, the threaded run without `map_info_and_writable_now` gives 1050 passed, 0
+failed, 10 ignored.
+
 ### Native runtime (`build ikernel` and `phone ikernel`)
 
 For a standalone Mac guest, `ikernel --root DIR --casefold-volume /Users/darwin/Fold /guest/program`

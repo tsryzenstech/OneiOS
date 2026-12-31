@@ -4904,7 +4904,7 @@ mod tests {
 
     #[test]
     fn local_map_split() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         let mut lg = LocalGuard::new();
         assert!(lg.insert_slot_locked(lm(0x10000, 0x20000, 3, 0, PROT_READ, false, true, false)));
@@ -4917,7 +4917,7 @@ mod tests {
 
     #[test]
     fn local_map_eviction_and_cow() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         let mut lg = LocalGuard::new();
         // Fill all kLocalMaps slots: half shared (non-cow_ro), half cow_ro.
@@ -4957,7 +4957,7 @@ mod tests {
 
     #[test]
     fn on_protect_splits_and_drops() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         {
             let mut lg = LocalGuard::new();
@@ -4978,7 +4978,7 @@ mod tests {
 
     #[test]
     fn completed_retry_and_split() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         record_completed_remote(0x410000000, 0x410030000);
         assert!(retry_completed_remote(0x410004000));
@@ -4995,7 +4995,7 @@ mod tests {
 
     #[test]
     fn zero_refusal_rules() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         let rw = PROT_READ | PROT_WRITE;
         assert_eq!(zero_refusal(0x10000, rw, false, b""), 0);
@@ -5063,7 +5063,7 @@ mod tests {
 
     #[test]
     fn map_info_and_writable_now() {
-        let _t = TEST_LOCK.lock().unwrap();
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_local();
         // Map 2 anonymous pages, verify map_info, writable_now, read_guest_bytes, and write_guest_bytes.
         let len = 2 * vm::kPage;

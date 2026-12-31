@@ -1088,7 +1088,7 @@ mod tests {
 
     #[test]
     fn selectors_cover_identity_provisioning_hwinfo_and_honest_drm_refusal() {
-        let _registry = crate::iokit::tests::REGISTRY_TEST_LOCK.lock().unwrap();
+        let _registry = crate::iokit::tests::REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dev = build_device_state(Some([1; 32]), b"iPhone18,2");
         // SAFETY: serialized within test state setup.
         unsafe { *STATE.get() = dev };
@@ -1305,7 +1305,7 @@ mod tests {
         };
         use crate::{bsd_sysctl, ipc, shm, vm};
 
-        let _registry = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         ipc::init(1);

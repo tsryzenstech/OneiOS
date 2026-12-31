@@ -2081,7 +2081,7 @@ mod tests {
 
     #[test]
     fn poster_idle_grace_and_wake_cover_both_low_power_modes() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let power = PanelPower::new();
         assert_eq!(power.poster_wait_mode(u64::MAX), None);
         power.set(DISPLAY_POWER_AOD);
@@ -2101,7 +2101,7 @@ mod tests {
 
     #[test]
     fn a_power_transition_in_another_guest_process_wakes_idle_clients() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
         let old = SHARED.load(Ordering::Acquire);
         init();
@@ -2182,7 +2182,7 @@ mod tests {
 
     #[test]
     fn set_properties_handles_all_ios27_keys_and_nits_precedence() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
         // 1. Classic `brightness` (0..255) + `FadePeriod` via OSSerializeBinary
@@ -2272,7 +2272,7 @@ mod tests {
 
     #[test]
     fn als_hid_event_matches_ios27_layout_and_roundtrips_socket() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
         // Verify HID ALS event structure
@@ -2344,7 +2344,7 @@ mod tests {
 
     #[test]
     fn aod_aot_enable_and_set_parameter_68_drive_3_state_power_wire() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
         // Low CoreBrightness AOD nits (0.5 nits and 1 millinit on 2000-nit panel) stay positive >= 1.
@@ -2504,7 +2504,7 @@ mod tests {
 
     #[test]
     fn display_off_during_aod_holds_the_panel_in_aod_until_wake() {
-        let _g = TEST_GUARD.lock().unwrap();
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         reset_test_state();
 
         let dir = std::env::temp_dir().join(format!("oneios-ik-guest-aod-hold-{}", std::process::id()));
