@@ -195,6 +195,8 @@ pub enum Event {
     Closed,
     /// The HAL's process died.
     Died,
+    /// Android's system_server came back: the sensor is One UI's again.
+    OneUi,
     Other(u32),
 }
 
@@ -244,6 +246,16 @@ pub trait Port {
     fn wait(&mut self, most: Duration) -> Option<Event>;
 }
 
+const ONE_UI_IS_BACK: &str = "One UI is starting: the sensor is left to it";
+
+/// Whether One UI's framework runs: a process whose first argument is "system_server".
+pub fn system_server_running() -> bool {
+    let Ok(proc) = std::fs::read_dir("/proc") else { return true };
+    proc.flatten().any(|e| {
+        std::fs::read(e.path().join("cmdline")).is_ok_and(|c| c.split(|&b| b == 0).next() == Some(b"system_server"))
+    })
+}
+
 /// How long the HAL may take for what needs no finger.
 const PROMPT: Duration = Duration::from_secs(5);
 
@@ -259,6 +271,7 @@ fn ask<T>(port: &mut dyn Port, op: Op<'_>, what: &str, pick: impl Fn(&Event) -> 
         match port.wait(until.saturating_duration_since(Instant::now())) {
             None => return Err(format!("{what}: no answer in {} s", PROMPT.as_secs())),
             Some(Event::Died) => return Err(format!("{what}: the HAL's process died")),
+            Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
             Some(Event::Error(e, v)) => return Err(format!("{what}: error {e} (vendor {v})")),
             Some(e) => {
                 if let Some(v) = pick(&e) {
@@ -314,6 +327,7 @@ pub fn enroll(
                     return Err(format!("the enrollment was not finished in {} s", most.as_secs()));
                 }
                 Some(Event::Died) => return Err("the HAL's process died".to_owned()),
+                Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
                 Some(Event::Error(e, v)) => return Err(format!("the enrollment ended: error {e} (vendor {v})")),
                 Some(Event::Progress(id, 0)) if id != 0 && !there.contains(&id) => return Ok(id),
                 Some(Event::Progress(_, 0)) => {
@@ -361,6 +375,7 @@ pub fn authenticate(
             Some(Event::Matched(_)) => return Err("the HAL matched a finger that is not ours: ignored".to_owned()),
             Some(Event::Lockout(_)) => return Ok(Verdict::Lockout),
             Some(Event::Died) => return Err("the HAL's process died".to_owned()),
+            Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
             Some(Event::Error(e, v)) => return Err(format!("the sensor stopped: error {e} (vendor {v})")),
             Some(e) => {
                 misses += u32::from(e == Event::NoMatch);
@@ -385,6 +400,7 @@ pub fn remove_ours(port: &mut dyn Port, ours: &[i32]) -> Result<Vec<i32>, String
             Some(Event::Removed(ids)) => left.retain(|id| !ids.contains(id)),
             Some(Event::Error(e, v)) => return Err(format!("removing: error {e} (vendor {v})")),
             Some(Event::Died) | None => return Err("removing: no answer".to_owned()),
+            Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
             Some(_) => {}
         }
     }
@@ -527,11 +543,19 @@ impl Port for Session<'_> {
         }
     }
 
+    /// Looks for One UI every second of a wait: the HAL has one session, and a return to Android must find it free.
+    /// system_server needs longer than that from its start to its first session.
     fn wait(&mut self, most: Duration) -> Option<Event> {
-        match self.hal.events.recv_timeout(most) {
-            Ok(e) => Some(e),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => Some(Event::Died),
+        let until = Instant::now() + most;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.hal.events.recv_timeout(left.min(Duration::from_secs(1))) {
+                Ok(e) => return Some(e),
+                Err(RecvTimeoutError::Disconnected) => return Some(Event::Died),
+                Err(RecvTimeoutError::Timeout) if system_server_running() => return Some(Event::OneUi),
+                Err(RecvTimeoutError::Timeout) if left <= Duration::from_secs(1) => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 }
@@ -680,6 +704,8 @@ mod tests {
         assert!(!f.log.iter().any(|l| l.starts_with("enroll")));
         let mut f = Fake { fingers: vec![5], script: vec![Event::Progress(5, 0)], ..Default::default() };
         assert!(enroll(&mut f, &[5], token, SOON, |_| {}).is_err());
+        let mut f = Fake { script: vec![Event::OneUi, Event::Progress(8, 0)], ..Default::default() };
+        assert!(enroll(&mut f, &[], token, SOON, |_| {}).unwrap_err().contains("One UI"));
         let mut f = Fake::default();
         assert!(enroll(&mut f, &[], token, SOON, |_| {}).unwrap_err().contains("not finished"));
         assert_eq!(f.log[3..], ["Cancel", "RevokeChallenge(77)"]);
@@ -696,7 +722,7 @@ mod tests {
         assert_eq!(run(vec![]), Ok(Verdict::NoFinger));
         assert_eq!(run(vec![Event::Lockout(Some(30_000)), Event::Matched(5)]), Ok(Verdict::Lockout));
         assert_eq!(run(vec![Event::Lockout(None)]), Ok(Verdict::Lockout));
-        for bad in [Event::Matched(0), Event::Matched(9), Event::Died, Event::Error(1, 0)] {
+        for bad in [Event::Matched(0), Event::Matched(9), Event::Died, Event::OneUi, Event::Error(1, 0)] {
             assert!(run(vec![bad, Event::Matched(5)]).is_err());
         }
         assert!(authenticate(&mut Fake::default(), &[], SOON, |_| {}).is_err());

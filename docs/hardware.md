@@ -6869,7 +6869,8 @@ How One UI's fingerprints stay out of it:
 - Our fingers belong to a user of their own (20727) that no Android has. The HAL keeps templates per user.
 - Before every enrollment, match and removal the session must list only fingers from our own record. One foreign
   finger, and the sensor is left alone. Only numbers are listed: templates never leave the trusted application.
-- Everything but `status` refuses while system_server runs.
+- Everything but `status` refuses while system_server runs. A command under way looks for it every second and gives the
+  session up when One UI comes back.
 - An enrollment needs a token from the gatekeeper HAL. It is made for a random password of user 20727. The
   gatekeeper's delete calls would take One UI's screen lock record with them, so the client does not have them.
 - An error, a lockout, an unknown finger or a dead HAL is never a match. Closing the session, or the death of the

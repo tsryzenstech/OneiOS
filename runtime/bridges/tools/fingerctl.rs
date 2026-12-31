@@ -6,27 +6,22 @@
 //!   fingerctl match [S]     wait for an enrolled finger, S seconds (default 20): exit 0 only for a match
 //!   fingerctl list          how many of our fingers the sensor has
 //!   fingerctl remove        remove our fingers from the sensor
-//! All but status refuse while Android's system_server runs, as the sensor's session is One UI's then. One UI's fingers
+//! All but status refuse while Android's system_server runs, as the sensor's session is One UI's then, and end within a
+//! second or so when it comes back. One UI's fingers
 //! are never read, matched or removed: a sensor that lists a finger this program did not enroll is left alone.
 //! Kept in ONEIOS_FINGER_DIR (default /data/local/tmp/oneios/config/fingerprint, root's only): the numbers of our
 //! fingers, and the password of our own gatekeeper user, which is good for enrolling under that user and nothing else.
 //! Off the phone: ONEIOS_BINDER (the binder device).
 
-use onebridges::hal::fingerprint::{self as fp, Event, Fingerprint, Gatekeeper, SensorProps, Verdict};
+use onebridges::hal::fingerprint::{
+    self as fp, system_server_running, Event, Fingerprint, Gatekeeper, SensorProps, Verdict,
+};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
-
-/// Whether One UI's framework runs: a process whose first argument is "system_server".
-fn system_server_running() -> bool {
-    let Ok(proc) = fs::read_dir("/proc") else { return true };
-    proc.flatten().any(|e| {
-        fs::read(e.path().join("cmdline")).is_ok_and(|c| c.split(|&b| b == 0).next() == Some(b"system_server"))
-    })
-}
 
 struct Store(PathBuf);
 
