@@ -1926,7 +1926,8 @@ only these two jobs, matching fresh preparation. A second run left the cache
 byte-identical. S24 Ultra Boot 33 installed that cache. The Passbook widget, passd and
 financed retained their process IDs across an 84.7 second AOD cycle. Neither Boot 32
 watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
-This does not establish payment or account functionality.
+This does not establish payment or account functionality. The [Wallet study](port-handoff/wallet-bridge.md) explains why
+Apple Pay cannot initialise and what can work.
 
 ## Persistent icon recovery
 
