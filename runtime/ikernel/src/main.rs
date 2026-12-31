@@ -67,6 +67,7 @@ mod nativemetal;
 mod pacga;
 mod path;
 mod plain_forms;
+mod poster_refresh;
 mod proc;
 mod qos;
 mod regions;
@@ -822,6 +823,14 @@ mod main_cpp {
             }
             if (gpu_engine_nativemetal || !gpu_host.is_null()) && first_pid == 1 {
                 gpu::seed_corevideo_alignment(path::root());
+            }
+            if first_pid == 1 && identity::phone() {
+                let keep = !crate::features::on(crate::features::Feature::PosterRefresh);
+                let boot = crate::commpage::boot_session_uuid().to_str().unwrap_or("");
+                let records = crate::poster_refresh::stash(root_path, boot, keep);
+                if keep {
+                    logf!("ikernel: posters: %zu descriptor dates kept for this boot (-poster-refresh)", records);
+                }
             }
             vm::reserve_all();
             install_signal_handlers();

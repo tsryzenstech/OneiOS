@@ -1489,6 +1489,54 @@ guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
 the most common sampled filter. This diagnostic does not establish that a
 high rate is erroneous.
 
+backboardd (pid 43) has one such line in each of three measured starts, 33 to 37 s
+in: 4096 events in 0.52 to 0.94 s, filter -8, Mach ports (2026-12-31, 24C69). It is a
+burst, not a loop. In iOS's log that second holds CoreBrightness's 120 Hz ramp to the host's
+level (one transaction and one brightness message per step), SpringBoard's first
+frames and the HID and touch clients that connect. No second line follows 30 s
+later, and the 120 Hz scroll benches have none. Which messages lead is not in the
+log. The other lines of that day (pid 52, 53 and 75, filters -1 and -17) are one each and were
+not traced.
+
+## The load of the first two minutes
+
+Measured on the S24 Ultra on 2026-12-31 (24C69, takeover) with the `thermal: 30 s`
+lines, in percent of one core (800 is all eight):
+
+| Start | 0-30 s | 30-60 s | 60-90 s | 90-120 s |
+|---|---|---|---|---|
+| 11:35:51, phone not touched for 160 s | 709 (sys 343) | 311 | 98 | 63 |
+| 11:43:07, Camera opened at 35 s, then Settings | 724 (sys 311) | 457 | 367 | 171 |
+
+Without a user the storm is about 60 s and 300 CPU seconds. The longer tail of the
+second start is the camera: `cameracaptured` had 34 CPU seconds and the GPU host 53
+of the first 165 s.
+
+launchd starts 254 to 258 jobs in the first minute, 6 a second, and nearly all of
+them once. No job is in a crash loop. launchd spent 3.7 s of wall time in
+`posix_spawn` for all of them, so the starts themselves are not the load. What the
+jobs do is. Two parts of it were repeated at every start for no new result:
+
+- MobileGestalt's cache was removed at every start. Fixed: [userland.md](userland.md),
+  "MobileGestalt's cache stays from boot to boot".
+- PosterBoard starts all 22 poster extensions with dynamic descriptors, 26 s in. It keeps
+  the date of their last answer in `TransientInfo-*-<kern.bootsessionuuid>.plist` in
+  mobile's temporary folder, which iOS empties at a restart. Its log then has
+  `Dynamic descriptors have exceeded expiration interval '28800.000000' by
+  63934458208 seconds` for each, though the store holds descriptors made minutes
+  before. iOS does this by design after a restart, so it stays the default.
+  `ikernel-features=-poster-refresh` (`poster_refresh.rs`) carries the dates over the
+  switch. PosterBoard's 8 hours still apply. The share of the CPU was not measured.
+  A/B: two starts within 8 hours with the switch, then two without. Compare the second
+  `thermal: 30 s` line and the count of `booted new instance` in PosterBoard's log (22
+  without the switch), and check that the lock screen and the wallpaper gallery look the
+  same.
+
+Checked and not a cause: `analyticsd` is disabled, and CoreAnalytics' clients log
+`XPC message reply connection invalidated` thousands of times. In 24C69 the client
+drops such a message (it queues a retry only after an interrupted connection), and
+launchd sees one lookup per process. Swap traffic is 9 to 244 KiB/s in, 0 out.
+
 ## IPv4-mapped Network.framework connections
 
 Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both

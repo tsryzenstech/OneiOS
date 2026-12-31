@@ -2434,6 +2434,12 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         log_program(base_cstr);
     }
+    if crate::poster_refresh::is_posterboard(path_cstr.to_bytes()) {
+        use std::os::unix::ffi::OsStrExt;
+        crate::poster_refresh::restore(std::path::Path::new(std::ffi::OsStr::from_bytes(
+            crate::path::root().to_bytes(),
+        )));
+    }
     threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());
 
