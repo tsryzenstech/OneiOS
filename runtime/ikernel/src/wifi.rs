@@ -41,6 +41,10 @@ const CTL_OP_AWDL_REQUEST: u16 = 17;
 const CTL_OP_AWDL_SUBSCRIBE: u16 = 18;
 const CTL_OP_CURRENT_BSS: u16 = 19;
 const CTL_OP_LAST_DEAUTH: u16 = 20;
+const CTL_OP_HOTSPOT_STATE: u16 = 21;
+const CTL_OP_HOTSPOT_START: u16 = 22;
+const CTL_OP_HOTSPOT_STOP: u16 = 23;
+const CTL_OP_HOTSPOT_HIDDEN: u16 = 24;
 const CTL_AWDL_SOCK_NAME: &str = "awdl.sock";
 pub(crate) const AWDL_MAX_REQUEST: usize = 4096;
 pub const CTL_REPLY: u16 = 0x8000;
@@ -88,6 +92,8 @@ pub const IOC_ASSOCIATE: i32 = 20;
 pub const IOC_ASSOCIATE_RESULT: i32 = 21;
 pub const IOC_DISASSOCIATE: i32 = 22;
 pub const IOC_STATUS_DEV_NAME: i32 = 23;
+/// Personal Hotspot: req_val 1 starts the access point with a 0x6e8-byte request, 2 stops it.
+const IOC_HOST_AP_MODE: i32 = 25;
 pub const IOC_SUPPORTED_CHANNELS: i32 = 27;
 pub const IOC_LOCALE: i32 = 28;
 pub const IOC_DEAUTH: i32 = 29;
@@ -110,6 +116,8 @@ pub const IOC_AWDL_SYNC_ENABLED: i32 = 117;
 pub const IOC_CHANNELS_INFO: i32 = 207;
 pub const IOC_AWDL_OPER_MODE: i32 = 217;
 pub const IOC_HW_SUPPORTED_CHANNELS: i32 = 254;
+/// While the access point is up: req_val 1 stops broadcasting its name, 0 broadcasts it again.
+const IOC_HOST_AP_HIDDEN: i32 = 336;
 const IOC_USERSPACE_P2P_OPTIONS: i32 = 389;
 pub const IOC_BATCH_SCAN_RESULT: i32 = 390;
 pub const IOC_VIRTUAL_IF_STATE: i32 = 503;
@@ -755,6 +763,68 @@ pub fn card_caps() -> [u8; 12] {
     caps
 }
 
+/// xnuhost's hotspot (`ikernel_host/hotspot.rs`): (phase, 2 is on), or None where the host has none.
+fn hotspot_phase() -> Option<u8> {
+    match call(CTL_OP_HOTSPOT_STATE, &[]) {
+        Ok((0, b)) if b.len() >= 4 && b[0] == 1 => Some(b[1]),
+        _ => None,
+    }
+}
+
+const HOST_AP_REQUEST_LEN: usize = 0x6e8;
+
+/// The network of an `APPLE80211_IOC_HOST_AP_MODE` start as xnuhost takes it (`hotspot::Request`): version 1 at 0,
+/// mode flags at 4 (0x200: hidden), the WPA types at 0xc, the channel's number and flags at 0x14, the name's length
+/// and bytes at 0x1c, the key's length, cipher type and bytes at 0x44, 0x48 and 0x50.
+fn parse_host_ap(data: &[u8], req_len: u32) -> Result<[u8; 108], c_int> {
+    if req_len as usize != HOST_AP_REQUEST_LEN || data.len() != HOST_AP_REQUEST_LEN || ne_u32_at(data, 0) != 1 {
+        return Err(d::EINVAL_);
+    }
+    let auth = ne_u32_at(data, 0xc) as u16;
+    let (channel, channel_flags) = (ne_u32_at(data, 0x14), ne_u32_at(data, 0x18));
+    let (ssid_len, key_len) = (ne_u32_at(data, 0x1c) as usize, ne_u32_at(data, 0x44) as usize);
+    let kind = match (ne_u32_at(data, 0x48), key_len) {
+        // A protected network without its key must not become an open one.
+        (_, 0) if auth == 0 => KEY_NONE,
+        (CIPHER_PMK, 32) => KEY_PMK,
+        (CIPHER_PASSPHRASE, 8..=63) => KEY_PASSPHRASE,
+        _ => return Err(d::EINVAL_),
+    };
+    if !(1..=32).contains(&ssid_len) {
+        return Err(d::EINVAL_);
+    }
+    let mut w = [0u8; 108];
+    w[..6].copy_from_slice(&[1, u8::from(ne_u32_at(data, 4) & 0x200 != 0), kind, key_len as u8, ssid_len as u8, 0]);
+    w[6..8].copy_from_slice(&u16::try_from(channel).unwrap_or(0).to_le_bytes());
+    w[8..12].copy_from_slice(&channel_flags.to_le_bytes());
+    w[12..12 + ssid_len].copy_from_slice(&data[0x20..0x20 + ssid_len]);
+    w[44..44 + key_len].copy_from_slice(&data[0x50..0x50 + key_len]);
+    Ok(w)
+}
+
+/// A set of the two hotspot requests. A host without the hotspot refuses them as before.
+fn set_host_ap(ty: i32, data: &[u8], req_len: u32, req_val: i32) -> Result<(), c_int> {
+    let sent = match (ty, req_val) {
+        (IOC_HOST_AP_HIDDEN, _) => call(CTL_OP_HOTSPOT_HIDDEN, &[u8::from(req_val != 0)]),
+        (_, 2) => call(CTL_OP_HOTSPOT_STOP, &[]),
+        (_, 1) => {
+            let mut wire = parse_host_ap(data, req_len)?;
+            let sent = call(CTL_OP_HOTSPOT_START, &wire);
+            for b in &mut wire {
+                // SAFETY: a valid byte of our own buffer (it carries the key).
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            sent
+        }
+        _ => return Err(d::EOPNOTSUPP_),
+    };
+    match sent {
+        Ok((0, _)) => Ok(()),
+        Ok((rc, _)) => Err(linux_rc_to_darwin(rc)),
+        Err(_) => Err(d::EOPNOTSUPP_),
+    }
+}
+
 /// What a get answers, as the hosted driver's helpers do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -1140,7 +1210,7 @@ fn call_on(conn: &mut Conn, op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c
     // allocate a full 32 KiB scan page for each small control response.
     let mut buf = vec![
         0u8;
-        if matches!(op, CTL_OP_GET_STATE | CTL_OP_LAST_DEAUTH) {
+        if matches!(op, CTL_OP_GET_STATE | CTL_OP_LAST_DEAUTH | CTL_OP_HOTSPOT_STATE) {
             CTL_REPLY_HDR_LEN + CTL_STATE_LEN
         } else {
             CTL_MAX_MSG
@@ -1209,7 +1279,12 @@ fn call(op: u16, payload: &[u8]) -> Result<(i32, Vec<u8>), c_int> {
                 }
                 // A lost reply does not imply the worker missed the command. Replaying
                 // a JOIN or DISCONNECT can tear down a newly established association.
-                if attempt == 1 || matches!(op, CTL_OP_JOIN | CTL_OP_DISCONNECT | CTL_OP_SET_POWER) {
+                if attempt == 1
+                    || matches!(
+                        op,
+                        CTL_OP_JOIN | CTL_OP_DISCONNECT | CTL_OP_SET_POWER | CTL_OP_HOTSPOT_START | CTL_OP_HOTSPOT_STOP
+                    )
+                {
                     return Err(e);
                 }
             }
@@ -1342,6 +1417,10 @@ fn live_card_caps() -> [u8; 12] {
         if let Some(byte) = bytes.get(4) {
             caps[4] |= byte & 1;
         }
+    }
+    if hotspot_phase().is_some() {
+        caps[0] |= 1 << 7; // bit 7, HOSTAP: wifid offers Personal Hotspot
+        caps[3] |= 1 << 5; // bit 29: the driver does the clients' WPA handshake itself (hostapd)
     }
     caps
 }
@@ -1610,6 +1689,8 @@ fn guest_continuous_ns() -> u64 {
 pub fn get(ty: i32, st: &WifiState, capacity: usize) -> Answer {
     match ty {
         IOC_CARD_CAPABILITIES => Answer::Bytes(live_card_caps().to_vec()),
+        // Station, and access point (8) while the hotspot is up: wifid asks after every MODE_CHANGED event.
+        IOC_OP_MODE if hotspot_phase() == Some(2) => Answer::Value(1 | 8),
         IOC_SCAN_RESULT => {
             if !st.powered {
                 return Answer::Err(d::EIO_);
@@ -1719,6 +1800,7 @@ fn set_with_val(ty: i32, data: &[u8], req_len: u32, has_payload: bool, req_val: 
             clear_scan_view();
             call(CTL_OP_SCAN_CLEAR, &[])
         }
+        IOC_HOST_AP_MODE | IOC_HOST_AP_HIDDEN => return set_host_ap(ty, data, req_len, req_val),
         _ if refused_set(ty) => return Err(d::EOPNOTSUPP_),
         _ => {
             // The daemon tells the driver its state and policies this way (AUTH_TYPE, CIPHER_KEY, POWERSAVE, ...):
@@ -2906,6 +2988,7 @@ mod tests {
                             }
                             CTL_OP_SCAN => Some((-libc::ENETDOWN, Vec::new())),
                             CTL_OP_JOIN => Some((-libc::ENXIO, Vec::new())),
+                            CTL_OP_HOTSPOT_STATE => Some((0, vec![1, 2, 1, 0])),
                             _ => Some((0, Vec::new())),
                         };
                         if let Some((rc, payload)) = reply {
@@ -2922,6 +3005,50 @@ mod tests {
                 });
             }
         })
+    }
+
+    fn host_ap(cipher: u32, key: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; HOST_AP_REQUEST_LEN];
+        for (at, v) in [
+            (0, 1u32),
+            (4, 0x302),
+            (0xc, 8),
+            (0x10, 1),
+            (0x14, 149),
+            (0x18, 0x412),
+            (0x1c, 7),
+            (0x40, 1),
+            (0x44, key.len() as u32),
+            (0x48, cipher),
+        ] {
+            put_ne(&mut b, at, &v.to_ne_bytes());
+        }
+        put_ne(&mut b, 0x20, b"a phone");
+        put_ne(&mut b, 0x50, key);
+        b
+    }
+
+    #[test]
+    fn host_ap_requests_keep_their_protection_or_are_refused() {
+        let len = HOST_AP_REQUEST_LEN as u32;
+        let w = parse_host_ap(&host_ap(CIPHER_PMK, &[7; 32]), len).unwrap();
+        assert_eq!(w[..12], [1, 1, KEY_PMK, 32, 7, 0, 149, 0, 0x12, 4, 0, 0]);
+        assert_eq!((&w[12..19], &w[44..76], w[76]), (&b"a phone"[..], &[7u8; 32][..], 0));
+        let pass = parse_host_ap(&host_ap(CIPHER_PASSPHRASE, b"correct horse"), len).unwrap();
+        assert_eq!((pass[2], pass[3], &pass[44..57]), (KEY_PASSPHRASE, 13, &b"correct horse"[..]));
+        let mut open = host_ap(0, &[]);
+        assert_eq!(parse_host_ap(&open, len).err(), Some(d::EINVAL_), "WPA2 without a key is not an open network");
+        put_ne(&mut open, 0xc, &0u32.to_ne_bytes());
+        assert_eq!(parse_host_ap(&open, len).unwrap()[2], KEY_NONE);
+        for bad in [host_ap(CIPHER_PMK, &[7; 31]), host_ap(CIPHER_PASSPHRASE, b"seven77"), host_ap(1, &[7; 32])] {
+            assert_eq!(parse_host_ap(&bad, len).err(), Some(d::EINVAL_));
+        }
+        for ssid_len in [0u32, 33, u32::MAX] {
+            let mut bad = host_ap(CIPHER_PMK, &[7; 32]);
+            put_ne(&mut bad, 0x1c, &ssid_len.to_ne_bytes());
+            assert_eq!(parse_host_ap(&bad, len).err(), Some(d::EINVAL_));
+        }
+        assert_eq!(parse_host_ap(&open[..100], 100).err(), Some(d::EINVAL_));
     }
 
     #[test]
@@ -3026,6 +3153,29 @@ mod tests {
             (calls[5].1[0], &calls[5].1[1..5], calls[5].1[105]),
             (4, &b"Cafe"[..], 1),
             "the join's wire request"
+        );
+
+        // Personal Hotspot on a host that has it: offered, started with the network iOS chose, hidden, stopped.
+        let Answer::Bytes(caps) = get(IOC_CARD_CAPABILITIES, &st, 12) else { panic!("no capabilities") };
+        assert_eq!((caps[0] & 0x80, caps[3] & 0x20), (0x80, 0x20));
+        assert_eq!(get(IOC_OP_MODE, &st, 0), Answer::Value(9), "station and access point");
+        asked.lock().unwrap().clear();
+        let start = host_ap(CIPHER_PMK, &[0xab; 32]);
+        let set_val = |ty, data: &[u8], val| set_with_val(ty, data, data.len() as u32, !data.is_empty(), val);
+        assert_eq!(set_val(IOC_HOST_AP_MODE, &start, 1), Ok(()));
+        assert_eq!(set_val(IOC_HOST_AP_MODE, &[], 1), Err(d::EINVAL_));
+        assert_eq!(set_val(IOC_HOST_AP_HIDDEN, &[], 1), Ok(()));
+        assert_eq!(set_val(IOC_HOST_AP_HIDDEN, &[], 0), Ok(()));
+        assert_eq!(set_val(IOC_HOST_AP_MODE, &[], 2), Ok(()));
+        let wire = parse_host_ap(&start, start.len() as u32).unwrap().to_vec();
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![
+                (CTL_OP_HOTSPOT_START, wire),
+                (CTL_OP_HOTSPOT_HIDDEN, vec![1]),
+                (CTL_OP_HOTSPOT_HIDDEN, vec![0]),
+                (CTL_OP_HOTSPOT_STOP, vec![]),
+            ]
         );
 
         // A kernel-event socket: subscribed at once, then a filter brings the server's event.
