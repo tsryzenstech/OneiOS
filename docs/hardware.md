@@ -1579,6 +1579,27 @@ Host-tested only (`bt` and `bt_link` unit tests), not yet booted on the phone. S
 (`0x12`) advertisements across scan restarts without `Lost BLE device`, and verify AirDrop
 discovery under Contacts Only and Everyone alongside `awdl0`.
 
+### Which codec a Bluetooth headset gets, and one headset shown as AirPods Max (2026-12-31)
+
+Read in the 27.3 `24C69` binaries. No A2DP connection has been recorded on a phone yet, so what a headset really
+negotiates is unverified.
+
+- The guest encodes the audio: `BTAudioHALPlugin` in `audiomxd` makes the AAC or SBC frames and `bluetoothd` sends them
+  as ordinary ACL packets. OneiOS's audio bridge does not carry them.
+- AAC-LC: the bitrate is what the headset asks for, up to a platform default. The code has 256, 244 and 192 kbit/s;
+  the 256 branch excludes chipset 6000, which `APPLE_VIRTUAL` reports. Which of the other two applies was not resolved.
+- SBC: bitpool 53 at 44.1 kHz and 48 at other rates, within the headset's own range. bluetoothd lowers it to 42 while
+  Wi-Fi is on 2.4 GHz, and to 37 with several Bluetooth input devices. 5 GHz Wi-Fi avoids both reductions for SBC.
+- No limit was found in the transport: these rates need well under 1 Mbit/s, H4 frames up to 4096 bytes pass whole, and
+  the controller's packet credits keep the guest far below the 512 frames at which iKernel's transmit queue would drop
+  one. No change was made to the bridge.
+
+To see the real values, connect a headset, play music and look in iOS's log for `A2DP configured at`: it names the
+codec, the sample rate, the bitpool or bitrate, and the packet interval.
+
+[userland/headset](../userland/headset/README.md) can show one chosen headset as AirPods Max. It changes only
+presentation and the media volume limit, not the Bluetooth identity or the audio path. Not yet run on a phone.
+
 ### The phone [F]
 
 - Controller: Qualcomm WCN785x, SoC name `hamilton`; DT node `bt_kiwi`, `compatible = "qcom,kiwi"` with reset and
