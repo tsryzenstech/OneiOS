@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! fingerctl against a fake servicemanager, fingerp.put_parcelable(|p| [0, 2, 5, 0].iter().for_each(|&v| p.put_i32(v))); // id, strong, 5 fingers, no componentrint HAL and gatekeeper on a real binder driver (a binderfs in a user
+//! fingerctl against a fake servicemanager, fingerprint HAL and gatekeeper on a real binder driver (a binderfs in a user
 //! namespace; skipped, with the reason printed, without one). It proves this client's protocol: the session under our
 //! user, the callbacks into fingerctl, the challenge that comes back in the gatekeeper's token, and that a sensor with a
 //! foreign finger is left alone. What the vendor's HAL accepts is the phone's to show.
@@ -38,6 +38,17 @@ fn token() -> AuthToken {
     AuthToken { challenge: 4242, mac: vec![9; 32], ..Default::default() }
 }
 
+fn sensor(p: &mut Parcel) {
+    p.put_i32(1);
+    p.put_parcelable(|p| {
+        p.put_parcelable(|p| [0, 2, 5, 0].iter().for_each(|&v| p.put_i32(v))); // id, strong, 5 fingers, no component
+        p.put_i32(ULTRASONIC);
+        p.put_i32(0);
+        [0, 1, 1, 1].iter().for_each(|&v| p.put_i32(v));
+        p.put_i32(0);
+    });
+}
+
 fn incoming(object: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i32> {
     let mut reply = Parcel::new();
     let descriptor = match object {
@@ -61,16 +72,7 @@ fn incoming(object: u64, code: u32, r: &mut Reader<'_>) -> Result<Parcel, i32> {
             Some(GATEKEEPER_INSTANCE) => reply.put_local(GK),
             _ => reply.put_null_binder(),
         },
-        (HAL, GET_SENSOR_PROPS) => {
-            reply.put_i32(1);
-            reply.put_parcelable(|p| {
-                p.put_parcelable(|p| ids(p, &[])); // CommonProps cut short: the rest are its defaults
-                p.put_i32(ULTRASONIC);
-                p.put_i32(0);
-                [0, 1, 1, 1].iter().for_each(|&v| p.put_i32(v));
-                p.put_i32(0);
-            });
-        }
+        (HAL, GET_SENSOR_PROPS) => sensor(&mut reply),
         (HAL, CREATE_SESSION) => {
             let (_sensor, user) = (r.i32(), r.i32());
             let Object::Handle(client) = r.binder() else { return Err(aidl::BAD_TYPE) };
@@ -176,6 +178,11 @@ fn main() {
             std::thread::park();
         }
     }
+    // Without a binderfs too: the fake's sensor is one the client reads.
+    let mut p = Parcel::new();
+    sensor(&mut p);
+    let read = SensorProps::decode_all(&mut p.reader()).expect("the fake's sensor");
+    assert!(read.len() == 1 && read[0].kind == ULTRASONIC && read[0].most_fingers == 5 && read[0].finds_finger);
     match binderfs::enter("ONEIOS_BINDER", "binder") {
         binderfs::Entered::Device(_) => {}
         binderfs::Entered::Skipped(why) => return println!("finger_binder: skipped ({why})"),
