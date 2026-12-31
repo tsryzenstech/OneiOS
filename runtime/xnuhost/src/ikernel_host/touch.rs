@@ -247,10 +247,10 @@ pub struct Rim {
     pub band_y: f32,
 }
 
-/// Physical active panel height, calibrated from the S26 Ultra's 3120 rows at about 505 yPPI.
+/// Physical active panel height: 3120 rows at about 505 yPPI on the S24 Ultra (504.764 reported) and the S26 Ultra.
 /// Do not derive this from guest DPI or from a selected display mode.
 pub fn physical_panel_height_mm(model: &str) -> u32 {
-    if model.starts_with("SM-S948") {
+    if model.starts_with("SM-S928") || model.starts_with("SM-S948") {
         157
     } else {
         0
@@ -1523,6 +1523,7 @@ pub(crate) mod tests {
         let rim = Rim::from_mm(5, physical_height).unwrap();
         assert!((rim.band_y - 5.0 / 157.0).abs() < 1e-6);
         assert!(Rim::from_mm(0, physical_height).is_none());
+        assert_eq!(Rim::from_mm(5, physical_panel_height_mm("SM-S928B")), Some(rim));
         assert!(Rim::from_mm(5, physical_panel_height_mm("SM-S942B")).is_none());
 
         let mut t = Touch::with_rim(Axis { min: 0, max: 4095 }, Axis { min: 0, max: 4095 }, Some(rim));
