@@ -2305,12 +2305,13 @@ fn apply_panel_shape(product: &mut Value, notch: bool, width: u32, height: u32, 
     }
 }
 
-/// What `/product` says about the host phone instead of the iPhone the registry was made from: the name Settings shows.
-/// The model identifiers (`iPhone18,2`, `V54AP`) are not part of it. xnuhost passes it (`ikernel_host/host_look.rs`); an
-/// empty one leaves the prepared registry as it is.
+/// What `/product` says about the host phone instead of the iPhone the registry was made from: the name Settings shows
+/// and the panel's corner radius. The model identifiers (`iPhone18,2`, `V54AP`) are not part of it. xnuhost passes both
+/// (`ikernel_host/host_look.rs`); an empty one leaves the prepared registry as it is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostProduct {
     pub name: Option<String>,
+    pub corner_radius: Option<u32>,
 }
 
 static HOST_PRODUCT: std::sync::OnceLock<HostProduct> = std::sync::OnceLock::new();
@@ -2327,16 +2328,23 @@ pub fn set_host_product(product: HostProduct) {
 }
 
 impl HostProduct {
-    /// `ONEIOS_PRODUCT_NAME` (printable ASCII, 1 to 48 characters).
-    pub fn parse(name: Option<&str>) -> Self {
+    /// `ONEIOS_PRODUCT_NAME` (printable ASCII, 1 to 48 characters) and `ONEIOS_PANEL_CORNER_RADIUS` (1 to 200 points).
+    /// 0 is no value: UIKit and SpringBoard read a zero radius as a phone with a home button.
+    pub fn parse(name: Option<&str>, corner: Option<&str>) -> Self {
         let name = name.filter(|n| (1..=48).contains(&n.len()) && n.bytes().all(|b| (b' '..=b'~').contains(&b)));
-        HostProduct { name: name.map(str::to_owned) }
+        HostProduct {
+            name: name.map(str::to_owned),
+            corner_radius: corner.and_then(|c| c.parse().ok()).filter(|c| (1..=200).contains(c)),
+        }
     }
 
     pub fn stamp(&self) -> String {
         let mut s = String::new();
         if let Some(name) = &self.name {
             s.push_str(&format!(";name={name}"));
+        }
+        if let Some(radius) = self.corner_radius {
+            s.push_str(&format!(";corner={radius}"));
         }
         s
     }
@@ -2347,6 +2355,10 @@ impl HostProduct {
             let data = [name.as_bytes(), b"\0"].concat();
             set_prop(product, b"product-name", vbytes(&data));
             set_prop(product, b"product-description", vbytes(&data));
+        }
+        if let Some(radius) = self.corner_radius {
+            // Points over a divisor, the V54 registry's own form (62 over 1).
+            set_prop(product, b"display-corner-radius", vbytes(&[radius.to_le_bytes(), 1u32.to_le_bytes()].concat()));
         }
     }
 }
@@ -10381,13 +10393,14 @@ mod tests {
     }
 
     #[test]
-    fn host_product_changes_the_shown_name_but_no_identifier() {
+    fn host_product_changes_the_shown_name_and_corners_but_no_identifier() {
         let mut props = Value::default();
         for (key, v) in [
             (b"product-name".as_slice(), b"iPhone 17 Pro Max\0".as_slice()),
             (b"product-description", b"iPhone 17 Pro Max\0"),
             (b"sub-product-type", b"iPhone18,2\0"),
             (b"unique-model", b"V54AP\0"),
+            (b"display-corner-radius", &[62, 0, 0, 0, 1, 0, 0, 0]),
         ] {
             set_prop(&mut props, key, vbytes(v));
         }
@@ -10396,17 +10409,20 @@ mod tests {
         HostProduct::default().apply(&mut props);
         assert!(equal(&props, &stock));
 
-        let host = HostProduct::parse(Some("Galaxy S24 Ultra"));
-        assert_eq!(host.stamp(), ";name=Galaxy S24 Ultra");
+        let host = HostProduct::parse(Some("Galaxy S24 Ultra"), Some("2"));
+        assert_eq!(host.stamp(), ";name=Galaxy S24 Ultra;corner=2");
         host.apply(&mut props);
         assert_eq!(props.get(b"product-name").unwrap().s, b"Galaxy S24 Ultra\0");
         assert_eq!(props.get(b"product-description").unwrap().s, b"Galaxy S24 Ultra\0");
+        assert_eq!(props.get(b"display-corner-radius").unwrap().s, [2, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(props.get(b"sub-product-type").unwrap().s, b"iPhone18,2\0");
         assert_eq!(props.get(b"unique-model").unwrap().s, b"V54AP\0");
 
-        // Nothing usable changes nothing.
-        for name in [None, Some(""), Some("a\nb"), Some("caf\u{e9}")] {
-            assert_eq!(HostProduct::parse(name), HostProduct::default());
+        // Nothing usable changes nothing. A zero radius means a home button to UIKit.
+        for (name, corner) in
+            [(None, None), (Some(""), Some("0")), (Some("a\nb"), Some("201")), (Some("caf\u{e9}"), Some("x"))]
+        {
+            assert_eq!(HostProduct::parse(name, corner), HostProduct::default());
         }
     }
 

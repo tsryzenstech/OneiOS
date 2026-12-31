@@ -1086,11 +1086,11 @@ ONEIOS16A56`; `oneios-iokit: bluetoothd[N] property "product-id" ... -> found`; 
 #### The host phone in /product (native engine)
 
 The guest's `registry.bin` is made from the iPhone's device tree, so `/product` says `product-name` "iPhone 17 Pro
-Max". xnuhost (`runtime/xnuhost/src/ikernel_host/host_look.rs`) looks the host
-model up in a table and passes `ONEIOS_PRODUCT_NAME`. ikernel (`iokit.rs`,
-`HostProduct`) changes it in memory as it loads the registry. The file on disk stays the prepared one. The start log
-has `ikernel: product: name=Galaxy S24 Ultra`. Only `SM-S928*` has one by default. Other phones keep the
-iPhone's until `ikernel-product-name` gives them one ([booter.md](booter.md)). The name is
+Max" and `display-corner-radius` 62 over 1. xnuhost (`runtime/xnuhost/src/ikernel_host/host_look.rs`) looks the host
+model up in a table and passes `ONEIOS_PRODUCT_NAME` and `ONEIOS_PANEL_CORNER_RADIUS`. ikernel (`iokit.rs`,
+`HostProduct`) changes the two in memory as it loads the registry. The file on disk stays the prepared one. The start log
+has `ikernel: product: name=Galaxy S24 Ultra;corner=2`. Only `SM-S928*` has values by default. Other phones keep the
+iPhone's until `ikernel-product-name` or `ikernel-corner-radius` gives them one ([booter.md](booter.md)). Both facts are
 in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a change rebuilds that cache once.
 
 - **Name** (24C69, read from the cache and the phone's files). `product-name` and `product-description` answer
@@ -1100,8 +1100,15 @@ in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a chan
   AuthKit, AppleAccount, AppleMediaServices and MobileActivation have no reference to them either. CoreCDP (iCloud
   Keychain recovery) does, so a trusted-device entry there can carry the new name [I]. sapd's NAC identity has its own
   `product_name` and does not read the registry.
+- **Corners.** UIKit's `-[UIScreen _displayCornerRadius]` is MobileGestalt's `DisplayCornerRadius`, read once per
+  process. `UIKBBackdropView` rounds the keyboard's bottom corners with it and sheets round theirs, in every app's own
+  process. One UI's overlay for e3q (`framework-res__e3qxxx__auto_generated_rro_product.apk`) gives the S24 Ultra
+  `rounded_corner_radius_top` and `_bottom` 2 dp. The value is 2 and never 0: `SBGridLayoutSwitcherModifier`,
+  `SBMixedGridSwitcherModifier` and `SBDeckSwitcherModifier` compare it with 0 and then use a home-button phone's card
+  corners. The app switcher's own table (`SBHDisplayCornerMetricsForScreenType`) goes by the screen type and keeps the
+  iPhone's rounding [I]. The Lock Screen's cover sheet follows the new radius while it slides.
 
-Host-tested only. Not booted.
+Host-tested only. Not booted with either value.
 
 **Layout risks for hosted XNU.** The native guest has separate measurements.
 On the S24 Ultra, 24C69 reports `480x1040@3x 120Hz sRGB SDR`. The first
@@ -1556,7 +1563,7 @@ of `os.img`). The cache's keys are obfuscated: a key is the first 22 characters 
 | `prngseedd` (`seputil --daemonize-reseed`) respawn loop | `live5.log`: 16 starts, about every 10 s; `Successfully spawned seputil because xpc event` (activity `com.apple.prngseedd.reseed`, interval 1800 s). No SEP here | the same per start | **Done**: as above |
 | HWModelStr `oneios,xnuhost` | cache `/YYygAofPDbhrwToVsXdeA` = `oneios,xnuhost` (also `GGIIDN/ANr8X2WrgS6nBYQ`); audiomxd `Device tuning directory not found: /Library/Audio/Tunings/oneios,xnuhost`, `Cannot find preset file oneios,xnuhost/Sidetone/...`; atc `deviceModel=oneios,xnuhost` | per-board tables are not found (audio tunings, VAD strips) | Not changed: the board name stays out of `compatible` on purpose (`docs/hardware.md`, "Why not the board name"); hosted 0078 links only the haptics folder (since 0086 also the Actuator's VAD strip, `oneios,xnuhost/VAD/d42_actuator_general` -> `AID8022/VAD/actuator_general`: docs/hardware.md section 5). This boot's audiomxd still had no `/Library/Audio/Tunings/oneios,xnuhost`: check that its kernel had 0078 |
 | marketing name `OneiOS guest` | cache `marketing-name` (`Z/dqyWS6OZTRy10UcmUAhw`) and `PhysicalHardwareNameString` (`bbtR9jQx50Fv5Af/affNtA`) = `OneiOS guest`; the iPhone tree's `product-name` is `iPhone 17 Pro Max` | Settings' About; apps that read the name | Proposed (the no-identity `/product`, the parent's) |
-| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12 (since 2026-11-29 the opt-in `ONEIOS_MEMORY_CLASS=auto` or a class number writes CoreUI's class of the VM's RAM instead: [booter.md](booter.md) 2.1), `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" from 2026-11-23 and "ONEIOSV54AP" since 2026-12-10: with "V54AP" AVGestalt's webcam answer stopped all audio, and "OneiOSAP" has no digit for CommCenter's hardware-model parser on 24B156, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is [U]: the display helper can read it from Android (`Display.getRoundedCorner`) |
+| `/product` keys of the iPhone the guest lacks | not in xnuhost's tree without an identity: `oled-display` 1, `display-corner-radius` 8 bytes (u32 62, u32 1: the Pro Max's 62-point corners [I]), `island-notch-location` 144, `device-perf-memory-class` 12 (since 2026-11-29 the opt-in `ONEIOS_MEMORY_CLASS=auto` or a class number writes CoreUI's class of the VM's RAM instead: [booter.md](booter.md) 2.1), `compatible-device-fallback` `iPhone17,2`, `supports-burnin-mitigation` 1, `thin-bezel` 1, `ui-background-quality` 100, `ui-weather-quality` 100, `display-workgroup-interval` 1, `hid-workgroup-interval` 1, `unique-model` `V54AP` (given since 2026-11-22 with the cameras, as "OneiOSAP" from 2026-11-23 and "ONEIOSV54AP" since 2026-12-10: with "V54AP" AVGestalt's webcam answer stopped all audio, and "OneiOSAP" has no digit for CommCenter's hardware-model parser on 24B156, docs/hardware.md section 7), `sub-product-type` and `fdr-product-type` `iPhone18,2` | per key: corner mask, Dynamic Island, cache sizes by memory class [I] | Proposed (the parent's; values in the report of 2026-11-22). The S24 Ultra's own corner radius is 2 dp in One UI's overlay. The native engine uses it ([above](#the-host-phone-in-product-native-engine)) |
 | DeviceColor, DeviceEnclosureColor `unknown` | cache `mumHZHMLEfAuTkkd28fHlQ`, `JhEU414EIaDvAz8ki5DSqw` = `unknown` (iBoot fills them from syscfg; there is none) | colour-keyed defaults [I] | Proposed, low |
 | analyticsd retries triald | 23 failed lookups of `com.apple.triald.namespace-management` by analyticsd; 45 `[TrialStateRelay] No sandbox extensions present, attempting to retry`; 138 `Namespace resolver file not present`; triald is in group `base` | analyticsd 10-147 % in the `oneios-cpu` lines; the retry's share [U] | Proposed: an A/B boot with `oneios-enable-jobs=com.apple.analyticsd,com.apple.triald` |
 | MobileMail without maild | 1213 errors `EMRemoteConnection ... will re-attempt on daemon re-launch`, 1211 of them in one minute (15:08); Spotlight 5 failed lookups of `com.apple.mobilemail.services.xpc`; maild is in `base` | each send fails at once (no timeout) | none now |

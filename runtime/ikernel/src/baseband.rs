@@ -859,7 +859,7 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
 /// removed so `libMobileGestalt` re-queries `IODeviceTree:/baseband` cleanly on this boot.
 ///
 /// `host` is what the host phone changes in `/product` (`iokit::host_product_stamp`): the cache holds the product name
-/// too. It is empty where the host changes nothing, and the marker then reads as before.
+/// and the corner radius too. It is empty where the host changes nothing, and the marker then reads as before.
 pub fn sync_mobilegestalt_cache_in_root(
     root: &std::path::Path,
     baseband_available: bool,
@@ -4018,8 +4018,8 @@ mod tests {
         assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, ""));
         assert!(fixed_cache.exists());
 
-        // So does a changed host name, once.
-        let host = crate::iokit::HostProduct::parse(Some("Galaxy S24 Ultra")).stamp();
+        // So does a changed host name or corner radius, once.
+        let host = crate::iokit::HostProduct::parse(Some("Galaxy S24 Ultra"), Some("2")).stamp();
         assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host));
         assert!(!fixed_cache.exists());
         std::fs::write(&fixed_cache, b"fresh-name").unwrap();
