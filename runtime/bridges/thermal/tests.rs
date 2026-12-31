@@ -911,6 +911,43 @@ fn processes_line() {
     assert_eq!(procs::program(b"/system/bin/surfaceflinger\0"), "surfaceflinger");
 }
 
+/// The native engine: iOS's programs run under a guest launchd below xnuhost and keep their names, so the lines name a
+/// program that spins, and its thread. A daemon whose parent ended is xnuhost's own child (the subreaper) and counts as
+/// ours, still by name.
+#[test]
+fn processes_line_names_native_programs() {
+    let p = |ppid: i32, comm: &str, ticks: u64| Proc { ppid, comm: comm.into(), state: 'R', ticks, start: 1 };
+    let mut was = Procs { me: 10, ..Procs::default() };
+    for (pid, proc) in [
+        (10, p(1, "xnuhost", 0)),
+        (11, p(10, "ikernel-gpuhost", 0)),
+        (12, p(10, "launchd", 0)),
+        (13, p(12, "SpringBoard", 0)),
+        (14, p(12, "accountsd", 0)),
+        (15, p(10, "cfprefsd", 0)),
+        // not below xnuhost: another program of that name
+        (16, p(1, "launchd", 0)),
+    ] {
+        was.procs.insert(pid, proc);
+    }
+    was.threads.insert(14, procs::Thread { pid: 14, stat: p(12, "accountsd", 0), switches: 0 });
+    let mut now = was.clone();
+    now.procs.get_mut(&13).unwrap().ticks = 300;
+    now.procs.get_mut(&14).unwrap().ticks = 2850;
+    now.procs.get_mut(&15).unwrap().ticks = 30;
+    now.threads.get_mut(&14).unwrap().stat.ticks = 2850;
+    let kinds: Vec<_> = (10..=16).map(|pid| procs::kind(&now, pid)).collect();
+    assert_eq!(kinds, [Kind::Xnuhost, Kind::Ours, Kind::Task, Kind::Task, Kind::Task, Kind::Ours, Kind::Host]);
+    let line = procs::line(&was, &now, 24000, 8, 30, &|_| None).unwrap();
+    assert!(
+        line.contains("iOS's task processes 105% in 3 (accountsd[14] 95%, SpringBoard[13] 10%); ours 1% (cfprefsd 1%)"),
+        "{line}"
+    );
+    assert_eq!(procs::hot(&was, &now, 24000, 8), [14]);
+    let threads = procs::threads_line(&was, &now, 24000, 8, 30, &|_| "accountsd".into(), &|_, _| "in futex".into());
+    assert!(threads.unwrap().starts_with("30 s busy threads: accountsd[14] 95%: thread 'accountsd' 95% R"));
+}
+
 /// Our display helper runs as app_process (the switch starts it, no descendant of xnuhost): the processes line counts
 /// it as ours by the class it runs (zm137's "app_process 24%" in the rest of the host).
 #[test]
@@ -957,6 +994,7 @@ fn detailed_load_requires_ultra_identity() {
     for model in ["SM-S928B", "SM-S931B", "SM-S938B", "SM-S938U"] {
         facts.model = model.into();
         assert_eq!(is_s25_ultra(&facts), model.starts_with("SM-S938"));
+        assert_eq!(session::names_processes(&facts), model != "SM-S931B");
     }
     facts.model.clear();
     facts.device = "pa3q".into();

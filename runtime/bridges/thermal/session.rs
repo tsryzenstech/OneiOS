@@ -48,13 +48,22 @@ pub struct Options {
     pub cap_dwell_ms: u32,
 }
 
-/// The S25 Ultra profile for load accounting and native thermal backoff.
-pub fn is_s25_ultra(facts: &crate::hw::HostFacts) -> bool {
-    // SM8750 alone also matches the base S25. Require the Ultra's model or board.
-    crate::hw::host_find("galaxy-s25-ultra").is_some_and(|device| {
+/// Whether the host is `name` in the host table, by its model or board. The SoC alone also matches smaller models.
+fn is_device(facts: &crate::hw::HostFacts, name: &str) -> bool {
+    crate::hw::host_find(name).is_some_and(|device| {
         device.models.iter().any(|prefix| facts.model.starts_with(prefix))
             || device.devices.iter().any(|name| facts.device.eq_ignore_ascii_case(name))
     })
+}
+
+/// The S25 Ultra profile for native thermal backoff.
+pub fn is_s25_ultra(facts: &crate::hw::HostFacts) -> bool {
+    is_device(facts, "galaxy-s25-ultra")
+}
+
+/// The phones whose log names the processes and threads behind the host CPU line.
+pub(super) fn names_processes(facts: &crate::hw::HostFacts) -> bool {
+    is_s25_ultra(facts) || is_device(facts, "galaxy-s24-ultra")
 }
 
 impl Options {
@@ -275,7 +284,7 @@ impl Shared {
         let page = xh_core::sys::page_size();
         br_info!("thermal: {}", HostLoad::line(&run.load, &now, Some(&run.now.raw), page));
         if let Some(previous) = &run.procs {
-            // Which processes the host CPU went to (procs.rs): iOS's task processes are not in xnuhost's share. The
+            // Which processes the host CPU went to (procs.rs): iOS's processes are not in xnuhost's share. The
             // threads of the processes that were busy in the last interval are read with it (the busy threads line).
             let root = &self.sensors.root;
             let mut procs = Procs::read(root, &run.watch);
@@ -488,8 +497,9 @@ impl Thermal {
         let load_ms = if o.load_ms != 0 { o.load_ms } else { LOAD_MS };
         let mut battery_units = Units::for_current(if o.environment { Units::current_override() } else { None });
         let (load, stat_text) = HostLoad::read_with_stat(&sensors.root, &mut battery_units);
-        // Restrict additional /proc and cpufreq reads to the measured SM-S938 profile.
-        let detailed = o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| is_s25_ultra(&facts));
+        // The additional /proc and cpufreq reads: one pass a load period (30 s), on the profiled phones.
+        let detailed =
+            o.environment && crate::hw::host_read("", &sensors.root).is_ok_and(|facts| names_processes(&facts));
         let procs = detailed.then(|| Procs::read(&sensors.root, &[]));
         let clocks = Clocks::sample(&sensors.root, stat_text.as_deref(), None, detailed);
         let shared = Shared {
