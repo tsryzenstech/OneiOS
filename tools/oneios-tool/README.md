@@ -238,6 +238,9 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   For the first Face ID install include `--passcode FILE --face-id FILE --face-unlock FILE` together.
   `--face-model [FILE]` copies the faceprint model 24C69 lacks from this Mac (macOS 27.3) into the stopped guest.
   A later update can reuse the remaining helpers when their runtime hashes match.
+  `--guest-parts headset` builds the opt-in [AirPods Max look for one headset](../../userland/headset/README.md)
+  (`out/ikernel-headset`). Install it with `phone ikernel update --headset FILE`, with `--ikernel FILE` the first time,
+  or add `--with-ikernel-headset` to `build all --with-ikernel`.
   `phone ikernel update --compat DIR` replaces the Apple ID and App Store shims (`build guest compat --out DIR`) in every
   staged boot add-on, with `DIR/oneios-fairplayd` when present, and updates `runtime.json` to match.
   While iOS is stopped, `oneios-tool phone passcode reset` clears the software passcode

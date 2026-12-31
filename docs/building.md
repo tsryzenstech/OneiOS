@@ -599,6 +599,7 @@ oneios-tool build ikernel jailbreak
 oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
+oneios-tool build ikernel guest --guest-parts headset --out out/ikernel-headset # opt-in AirPods Max look for one headset
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -723,6 +724,14 @@ stage the matching runtime first, or add `--runtime-file bin/oneios-tool=PATH` w
 On 24C69, run `oneios-tool phone ikernel update --face-model` once per guest root, from a Mac with macOS 27.3
 (or `--face-model FILE` with its `facerec_fp3.1.3b_fa1.3.espresso.weights_nonane`). Face ID cannot enroll without it.
 There is no protection against photos ([native runtime](native-runtime.md#native-iphone-passcode-state)).
+
+To show one Bluetooth headset as AirPods Max, build iKernel and the opt-in
+[headset library](../userland/headset/README.md) with
+`oneios-tool build ikernel rust guest --guest-parts headset --out out/ikernel-headset`.
+With iOS stopped, install both with
+`oneios-tool phone ikernel update --ikernel out/ikernel-headset/bin/ikernel --headset out/ikernel-headset/guest/usr/local/lib/liboneios-headset.dylib`.
+An iKernel without the insertion rule never loads the library. For a complete local package add
+`--with-ikernel-headset` to `oneios-tool build all --with-ikernel`; it combines with the passcode and Face ID options.
 
 With a full macOS SDK, these source builds also select `bundle-mac`, `audio-mac`, `dns-mac` and `mac-input`.
 On Linux, put the complete SDK directory under `out/macos-sdk/` (for example

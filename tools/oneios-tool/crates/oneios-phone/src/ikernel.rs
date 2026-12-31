@@ -462,6 +462,9 @@ pub enum Command {
         /// Install the signed Face ID daemon with the UI library and passcode helper.
         #[arg(long, value_name = "FILE")]
         face_unlock: Option<PathBuf>,
+        /// Install the signed headset library (userland/headset) in the runtime and stopped guest.
+        #[arg(long, value_name = "FILE")]
+        headset: Option<PathBuf>,
         /// Replace the Apple ID and App Store shims in the staged boot add-ons with DIR's (`build guest compat`).
         #[arg(long, value_name = "DIR")]
         compat: Option<PathBuf>,
@@ -2033,6 +2036,9 @@ fn face_model_item(path: &Path) -> Result<UpdateItem> {
 }
 
 const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
+/// Guest helpers a kit may leave out. A root keeps exactly those of the runtime it was prepared from.
+const OPTIONAL_HELPERS: [&str; 4] =
+    [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK, pack::IKERNEL_HEADSET];
 
 pub fn collect_update_items(
     gpuhost: Option<&Path>,
@@ -2049,13 +2055,16 @@ pub fn collect_update_items(
         valid_rel_path(rel, "runtime file")?;
         // The dedicated flags and --runtime-file share one path. prepare-v54
         // reconciles the root from the runtime, so a root-only copy would vanish.
-        if let Some(guest) =
-            rel.strip_prefix(pack::IKERNEL_GUEST).and_then(|p| p.strip_prefix('/')).filter(|p| AUTH_HELPERS.contains(p))
+        if let Some(guest) = rel
+            .strip_prefix(pack::IKERNEL_GUEST)
+            .and_then(|p| p.strip_prefix('/'))
+            .filter(|p| OPTIONAL_HELPERS.contains(p))
         {
             let bytes = fs::read(local).with_context(|| local.display().to_string())?;
             let (option, identifier) = match guest {
                 pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
                 pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
+                pack::IKERNEL_HEADSET => ("--headset", "org.oneios.Headset"),
                 _ => ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID),
             };
             if guest == pack::IKERNEL_FACE_UNLOCK {
@@ -2170,7 +2179,7 @@ pub fn collect_update_items(
     }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock or --face-model"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock, --face-model or --headset"
         );
     }
     Ok(items)
@@ -2951,6 +2960,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         passcode,
         face_id,
         face_unlock,
+        headset,
         compat,
         face_model,
     } = command
@@ -2958,9 +2968,12 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         return Ok(Vec::new());
     };
     let mut files = runtime_files.clone();
-    for (path, rel) in
-        [(passcode, pack::IKERNEL_PASSCODE), (face_id, pack::IKERNEL_FACE_ID), (face_unlock, pack::IKERNEL_FACE_UNLOCK)]
-    {
+    for (path, rel) in [
+        (passcode, pack::IKERNEL_PASSCODE),
+        (face_id, pack::IKERNEL_FACE_ID),
+        (face_unlock, pack::IKERNEL_FACE_UNLOCK),
+        (headset, pack::IKERNEL_HEADSET),
+    ] {
         if let Some(path) = path {
             let path = path.to_str().context("guest helper path is not UTF-8")?;
             files.push(format!("{}/{rel}={path}", pack::IKERNEL_GUEST));
@@ -5683,6 +5696,7 @@ esac
             ("--passcode", "org.oneios.Passcode", 6),
             ("--face-id", "org.oneios.FaceID", 6),
             ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID, 2),
+            ("--headset", "org.oneios.Headset", 6),
         ] {
             let src = dir.join(id);
             fs::write(&src, signed_macho(id, kind, true, b"fixture").0).unwrap();
@@ -5695,8 +5709,8 @@ esac
         let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_PASSCODE);
         args.extend(["--runtime-file".into(), format!("{rel}={}", args[3])]);
         let items = plan(&args).unwrap();
-        assert_eq!(items.len(), 6);
-        for name in AUTH_HELPERS {
+        assert_eq!(items.len(), 8);
+        for name in OPTIONAL_HELPERS {
             let root = items.iter().find(|i| i.in_root && i.rel == name).unwrap();
             let kit = items.iter().find(|i| !i.in_root && i.rel == format!("{}/{name}", pack::IKERNEL_GUEST)).unwrap();
             assert_eq!((&root.sha256, root.mode), (&kit.sha256, "0755"));

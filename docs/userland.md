@@ -1215,6 +1215,14 @@ For a stopped iKernel session, stage it with
 iKernel binary if the installed runtime lacks the insertion rule. VPN consent
 and tunnel activation need verification on the guest.
 
+## One headset shown as AirPods Max
+
+The opt-in `headset` guest part ([userland/headset](../userland/headset/README.md)) is inserted by iKernel into
+SpringBoard, Settings and `audioaccessoryd` on iPhone iOS 27 when the file is in the guest. It adds a switch to a
+headset's page in Settings > Bluetooth. For the one headset chosen there, it changes the symbol, shows the AirPods Max
+connection banner and limits media volume. It leaves `bluetoothd` and Apple services alone. Noise control is not
+offered, because the headset's commands are not known. Host-tested, not yet run on a phone.
+
 ## 6. Boot contract: what the booter and kernel must provide
 
 `boot-contract.json` (schema 1). The booter builds the device tree from `adt`; the kernel implements

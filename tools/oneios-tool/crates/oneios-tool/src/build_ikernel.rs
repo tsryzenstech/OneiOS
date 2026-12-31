@@ -76,6 +76,7 @@ pub enum GuestPart {
     BootGuard,
     Passcode,
     FaceId,
+    Headset,
     StatusBar,
     CameraZoom,
     OneiosApp,
@@ -104,6 +105,7 @@ const V54_PARTS: [GuestPart; 11] = [
 
 pub(crate) const PASSCODE_OUT: &str = "out/ikernel-passcode";
 pub(crate) const FACE_ID_OUT: &str = "out/ikernel-faceid";
+pub(crate) const HEADSET_OUT: &str = "out/ikernel-headset";
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
@@ -1161,6 +1163,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         pack::IKERNEL_INSTALLER,
         pack::IKERNEL_PASSCODE,
         pack::IKERNEL_FACE_ID,
+        pack::IKERNEL_HEADSET,
         pack::IKERNEL_FACE_UNLOCK,
     ] {
         if source.join(optional).is_file() {
@@ -1517,6 +1520,8 @@ pub fn main(args: Args, root: &Path) -> i32 {
         FACE_ID_OUT
     } else if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
         PASSCODE_OUT
+    } else if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Headset) {
+        HEADSET_OUT
     } else {
         "out/ikernel"
     };
