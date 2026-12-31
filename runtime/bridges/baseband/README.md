@@ -41,8 +41,8 @@ The S25 Ultra enables this path by default. The S26 Ultra uses `s26-cellular=1`.
 The S23 Ultra, [S24 Ultra](../../../docs/cellular.md#s24-ultra-packet-data-in-ikernel)
 and named or automatic NX809J profiles require explicit `native-cellular=1`.
 Each needs a matching physical board. The S24 Ultra check requires `SM-S928*`,
-`e3q` and `SM8650` together and has only been host-tested. These profiles use
-the worker's modem DNS and bearer identity when Wi-Fi drops.
+`e3q` and `SM8650` together. Its bearer came up on a phone on 2026-12-31. These
+profiles use the worker's modem DNS and bearer identity when Wi-Fi drops.
 `ONEIOS_S25_PDN=0` restores legacy link discovery.
 
 The worker copies the optional `native-cellular-apn` at session creation. It is used
