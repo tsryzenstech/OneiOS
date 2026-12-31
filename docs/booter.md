@@ -3779,6 +3779,12 @@ unchanged; issue #444, host-tested, not phone-booted on Fold5). Set
 takes precedence over the inherited `IKERNEL_SWAP_PACING` value. The
 [native runtime](native-runtime.md) describes the timeout and counters.
 
+`ikernel-resident-frames=1` (default 0) keeps the frame code that `backboardd`, SpringBoard
+and the GPU host have used in memory (`IKERNEL_RESIDENT_FRAMES=1` in both children), so
+that a memory shortage does not make them read it from flash again. It reads nothing in
+advance and ends with the processes. See the
+[measurements](gpu.md#missed-frames-on-the-s24-ultra-31-december-2026).
+
 On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
 unless inherited, so the window's copy is queued behind the frame's
 submitted writers. `ikernel-features=-queued-present` sets it to `0`:

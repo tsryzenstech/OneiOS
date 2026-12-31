@@ -4258,6 +4258,7 @@ struct SwapNote {
     timeouts: u64,
     queue_max_ns: u64,
     present_max_ns: u64,
+    major_faults: u64,
     arrival_ns: u64,
     longest_ns: u64,
     late: u64,
@@ -4289,6 +4290,9 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     }
     n.last_ns = swap.queued_ns;
     n.parsed = parsed;
+    let faults = crate::loader::resident::major_faults();
+    let major_faults = faults.saturating_sub(n.major_faults);
+    n.major_faults = faults;
     let n = *n;
     hold.note.longest_ns = 0;
     hold.note.late = 0;
@@ -4300,7 +4304,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
     drop(hold);
     let fourcc = layout.pixel_format.to_be_bytes().map(|c| if c.is_ascii_graphic() { c } else { b'.' });
     logf!(
-        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
+        "framebuffer: swaps parsed %llu, swap %u surface %u fourcc %.4s (0x%08x) plane_count %u, waits %u+%u unresolved, signals %u+%u unresolved, %u not ports, GPU presents %llu attempted %llu ok %llu failed, IDFB %llu publications, %llu coalesced, queue %llu max-us, present %llu max-us, %llu major faults, SwapBegin %llu paced %llu timed out, SwapEnd %llu >12.5ms, %llu max-us",
         parsed as c_ulonglong,
         swap.id,
         surface_id,
@@ -4319,6 +4323,7 @@ fn swap_note(swap: &Swap, surface_id: u32, layout: iosurface::Props, result: Swa
         n.coalesced as c_ulonglong,
         (n.queue_max_ns / 1000) as c_ulonglong,
         (n.present_max_ns / 1000) as c_ulonglong,
+        major_faults as c_ulonglong,
         n.paced as c_ulonglong,
         n.timeouts as c_ulonglong,
         n.late as c_ulonglong,
@@ -4359,6 +4364,7 @@ static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
         timeouts: 0,
         queue_max_ns: 0,
         present_max_ns: 0,
+        major_faults: 0,
         arrival_ns: 0,
         longest_ns: 0,
         late: 0,
@@ -4627,6 +4633,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     // SwapEnd starts this worker once per process. Publish readiness outside the frame loop.
     if program_name() == b"backboardd\0" {
         crate::proc::backboard_swaps_started();
+        crate::loader::resident::keep_render_code();
     }
     boost_interactive_thread();
     let mut shown: Vec<SwapEvent> = Vec::new(); // the signals of the swap on the glass

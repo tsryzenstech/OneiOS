@@ -3662,6 +3662,43 @@ the next gesture. This leaves visible blur correctness, sustained
 120 FPS and cool operation unverified. One UI returned in place with
 SELinux enforcing and the original runtime hashes matched.
 
+#### Missed frames on the S24 Ultra, 31 December 2026
+
+Measured on the SM-S928B in one session with runtime 0.1.129 (session clock 52223 to 53141 s). Of 651
+reports with motion the mean was 88.6 fps.
+
+- **The display side misses nothing.** The guest's SwapEnd line counts 10523 gaps over 12.5 ms, KMS 9709 between
+  commits. No present was dropped, unshown or refused, and none waited for a buffer (2 of 4 held). Compression, KMS and
+  the number of buffers are not the cause: each gap is already there when the render server hands over the frame.
+- **About half of the gaps are content.** In 225 reports TikTok finished a 30 or 60 fps video beside a slower ticker:
+  30 + 15 updates a second make 45 commits, 60 + 30 make 90. That pattern is regular (25/33/8 ms, 8/8/16 ms) and
+  nothing waits.
+- **103 reports have late CPU threads** (70 fps, 1245 of the 2036 waits in SwapBegin). The GPU ran about 300 ms of each
+  second, but the GPU host saw the end of its work up to 30 to 189 ms late. 56 of them lie between 52950 and 53070 s,
+  with 0.9 to 1.35 GB available, the host CPU at 530 to 616 % (sys 292 to 395 %) and the case at 46 to 49 C.
+- Only 9 reports were limited by the GPU itself.
+
+In that memory shortage the kernel drops file pages: a native session runs with swappiness 0, so anonymous memory
+stays. 47 minutes into the session SpringBoard's main thread had 53,625 major faults and 7.6 s of waits for flash in
+`/proc/TID/sched`, `backboardd`'s render thread 3,884 and 0.55 s, and the GPU host's window, queue, submit and completion
+threads 3,410 together and 0.7 s. 19 MB of Reims code were mapped with 8 MB left in memory. The counters run on after
+the log above, and a file search of ours over the guest root ran for the last minutes of them, so they do not say how
+many of the misses were theirs.
+
+`ikernel-resident-frames=1` keeps that code. `backboardd`, SpringBoard and the GPU host mark their own frame code
+(Core Animation, Metal, UIKit, SpringBoard's frameworks, Reims, Turnip, iKernel and the C libraries) with
+`mlock2(MLOCK_ONFAULT)`. Nothing is read in advance; a page stays from its first use until the process ends. At most
+192 MiB of address space per guest process and 64 MiB in the GPU host are marked, and only used pages cost memory.
+The price is that much less room for other file pages, so the default stays 0 until an A/B boot on the phone.
+
+With it on, the log has one `resident frames:` line from each of the three processes. With either setting the
+`framebuffer: swaps parsed` line counts the render server's major faults since the last line, and the GPU host's
+`delivery` line the pages it read back; `oneios-tool phone ikernel bench` sums the former.
+
+What this does not explain: the completion thread (`m2v-complete`) was blocked in the kernel for 11.6 s in all, 110 ms
+at the longest, with only 29 ms of that for flash. The waits for a free core were at most 17 ms. What held it is open.
+This was read from the counters after the fact; the switch is host-tested, not booted.
+
 #### S24 Ultra release check on 15 December 2026
 
 The [0.1.92 package](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)

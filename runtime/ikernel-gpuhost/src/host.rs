@@ -5118,7 +5118,8 @@ impl Host {
         self.say(&format!(
             "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
              over a {:.1} s window, the GPU ran {:.1} ms, placed samples seen this long after the GPU ended it: p50 \
-             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected",
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected; the GPU host \
+             read {} pages back from flash",
             c.shared.name,
             c.lat_count,
             (now - c.lat_first_ns) as f64 / 1e9,
@@ -5128,7 +5129,8 @@ impl Host {
             p99,
             c.lat_max_ms,
             c.lat_sum_ms / c.lat_count.max(1),
-            c.lat_rejected
+            c.lat_rejected,
+            crate::resident::major_faults()
         ));
         c.lat_first_ns = now;
         c.lat_ms.fill(0);
@@ -7193,11 +7195,14 @@ mod tests {
 
         let lines = DELIVER_LINES.lock().unwrap().clone();
         assert_eq!(lines.len(), 1);
-        assert_eq!(
-            lines[0],
-            "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
+        assert!(
+            lines[0].starts_with(
+                "delivery (an upper bound: a buffer split between encoders counts its later parts): SpringBoard: 4 \
              completions over a 1.0 s window, the GPU ran 14.0 ms, placed samples seen this long after the GPU ended \
-             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected"
+             it: p50 0 ms, p95 255 ms, p99 255 ms, max 400 ms, mean 101 ms; 1 placements rejected; the GPU host read "
+            ),
+            "{}",
+            lines[0]
         );
         // Window reset retains lat_first_ns = now and zeros counters/buckets.
         assert_eq!(client.lat_first_ns, t1);

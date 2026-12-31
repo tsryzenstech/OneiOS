@@ -361,6 +361,9 @@ pub fn gpu_host_env_for_settings(
     if !settings.scanout_ubwc {
         set_env_var(&mut out, "IKERNEL_SCANOUT_UBWC", "0");
     }
+    if settings.resident_frames {
+        set_env_var(&mut out, "IKERNEL_RESIDENT_FRAMES", "1");
+    }
     out
 }
 
@@ -415,6 +418,9 @@ pub fn ikernel_env(
     }
     if !settings.vsync {
         set_env_var(&mut out, "IKERNEL_VSYNC", "0");
+    }
+    if settings.resident_frames {
+        set_env_var(&mut out, "IKERNEL_RESIDENT_FRAMES", "1");
     }
     if !settings.swap_release {
         set_env_var(&mut out, "IKERNEL_SWAP_RELEASE", "0");
@@ -2112,6 +2118,7 @@ mod tests {
         assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_REFRESH_LEGACY=")));
         assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_GPU_DEADLINE_SUBMIT=")));
         assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC=")));
+        assert!(!gpu_default.iter().chain(&ik_default).any(|e| e.starts_with("IKERNEL_RESIDENT_FRAMES=")));
 
         // Disabling each switch sets the exact rollback environment variable on the right child process.
         let mut rolled_back = Settings::default();
@@ -2120,6 +2127,7 @@ mod tests {
         rolled_back.set("ikernel-refresh-source", "legacy").unwrap();
         rolled_back.set("ikernel-gpu-deadline-submit", "0").unwrap();
         rolled_back.set("ikernel-scanout-ubwc", "0").unwrap();
+        rolled_back.set("ikernel-resident-frames", "1").unwrap();
 
         let ik_rb = ikernel_env(&base, &rolled_back, None, 0);
         assert!(ik_rb.contains(&"IKERNEL_VSYNC=0".to_owned()));
@@ -2132,6 +2140,9 @@ mod tests {
         assert!(gpu_rb.contains(&"IKERNEL_REFRESH_LEGACY=1".to_owned()));
         assert!(gpu_rb.contains(&"IKERNEL_GPU_DEADLINE_SUBMIT=0".to_owned()));
         assert!(gpu_rb.contains(&"IKERNEL_SCANOUT_UBWC=0".to_owned()));
+        for env in [&ik_rb, &gpu_rb] {
+            assert!(env.contains(&"IKERNEL_RESIDENT_FRAMES=1".to_owned()));
+        }
         assert!(!gpu_rb.iter().any(|e| e.starts_with("IKERNEL_VSYNC=")));
         assert!(!gpu_rb.iter().any(|e| e.starts_with("IKERNEL_SWAP_RELEASE=")));
     }

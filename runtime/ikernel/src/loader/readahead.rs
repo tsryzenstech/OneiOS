@@ -408,6 +408,21 @@ fn cache_segments(mh: u64, scratch: &mut [u8]) -> Option<Segments> {
     segments(table, h.ncmds)
 }
 
+/// The text and constant segments of the cache images called `names`: how many of them the cache has, and the ranges.
+pub(super) fn frame_ranges(names: &[&[u8]]) -> (usize, Vec<(u64, u64)>) {
+    // SAFETY: the single-threaded loader alone changes the index, before the guest runs and at an exec.
+    let Some(index) = (unsafe { &*INDEX.get() }) else { return (0, Vec::new()) };
+    let mut scratch = vec![0; 65536];
+    let mut ranges = Vec::new();
+    let mut found = 0;
+    for image in names.iter().filter_map(|&n| cache_segments(*index.get(n)?, &mut scratch)) {
+        found += 1;
+        let constants = image.data[..2].iter().copied().flatten().filter(|&(a, n)| in_data(a, n) || in_ro(a, n));
+        ranges.extend(image.text.filter(|&(a, n)| in_ro(a, n)).into_iter().chain(constants));
+    }
+    (found, ranges)
+}
+
 fn prefetch(direct: &[u64]) {
     let page = vm::host_page();
     let mut budget = CACHE_BUDGET;

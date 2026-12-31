@@ -20,6 +20,7 @@ pub(crate) mod airplay;
 pub(crate) mod preflight;
 pub(crate) mod radio;
 pub(crate) mod readahead;
+pub(crate) mod resident;
 pub(crate) mod tsd;
 
 #[repr(C)]
