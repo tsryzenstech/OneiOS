@@ -14,6 +14,21 @@ use oneios_switches::{check, Place, C_SPACE};
 /// xnuhost's limit of boot-args-add= (config.rs `text(value, BOOT_ARGS_SIZE)`).
 pub const BOOT_ARGS_ADD_MAX: usize = 4095;
 
+/// The keys of this file that the S24 Ultra's standalone image reads in its service (scripts/treble/oneios-s24u-init.sh)
+/// and the values they take. xnuhost reads past them with a warning.
+pub const STANDALONE: [(&str, &[&str]); 3] = [
+    ("standalone-runtime", &["data", "system"]),
+    ("standalone-end", &["poweroff", "stay"]),
+    ("standalone-boot-pace", &["1", "0"]),
+];
+
+/// None: not one of [`STANDALONE`]. Otherwise whether it takes the value.
+fn standalone(key: &str, value: Option<&str>) -> Option<Result<(), String>> {
+    let (_, takes) = STANDALONE.iter().find(|(name, _)| *name == key)?;
+    let bad = value.filter(|v| !takes.contains(v));
+    Some(bad.map_or(Ok(()), |v| Err(format!("{key}={v}: {key} takes {}", takes.join(" or ")))))
+}
+
 /// One finding, at a line (1-based; 0: the file as a whole).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
@@ -100,6 +115,12 @@ pub fn parse(cat: &Catalog, text: &str) -> Parsed {
             Known::Switch(s) => (Some(&s.rule), false),
             Known::Key(k) => (Some(&k.rule), k.many),
             Known::Prefix => (None, false),
+            Known::None if standalone(key, None).is_some() => {
+                if let Some(Err(message)) = standalone(key, Some(value)) {
+                    p.errors.push(Note { line: n, message });
+                }
+                continue;
+            }
             Known::None => {
                 p.errors.push(Note {
                     line: n,
@@ -283,9 +304,10 @@ pub fn edit(cat: &Catalog, text: &str, changes: &[Change]) -> Result<String, Str
             Known::Key(_) => {
                 return Err(format!("{name}: not changed by `conf set` (edit the whole file: `conf write`)"))
             }
-            Known::Prefix | Known::None => {
-                return Err(format!("{name}: not a switch of the catalog (`oneios-tool switches`)"))
-            }
+            Known::Prefix | Known::None => match standalone(name, value.as_deref()) {
+                Some(taken) => taken.map(|()| Place::Conf)?,
+                None => return Err(format!("{name}: not a switch of the catalog (`oneios-tool switches`)")),
+            },
         };
         if let Some(v) = value.as_deref().filter(|v| v.contains(['\n', '\r'])) {
             return Err(format!("{name}: a value of one line ({v:?})"));
@@ -382,6 +404,25 @@ mod tests {
     }
 
     const SAMPLE: &str = "# the S24 Ultra\npen=auto\n\n  encoder=auto  \nboot-args-add=-v oneios-pool-cut=0 serial=3\n# gpu-down=bottom\ngpu-down=governor\n";
+
+    #[test]
+    fn the_standalone_images_own_settings_can_be_set() {
+        let set = |k: &str, v: Option<&str>| edit(&cat(), "engine=ikernel\n", &[(k.into(), v.map(String::from))]);
+        assert_eq!(set("standalone-end", Some("stay")).unwrap(), "engine=ikernel\nstandalone-end=stay\n");
+        assert_eq!(set("standalone-end", None).unwrap(), "engine=ikernel\n");
+        assert!(set("standalone-end", Some("later")).unwrap_err().contains("poweroff or stay"));
+        assert!(set("standalone-else", Some("1")).is_err());
+
+        let p = parse(&cat(), "standalone-runtime=system\nstandalone-boot-pace=0\n");
+        assert!(p.errors.is_empty() && p.unknown.is_empty(), "{p:?}");
+        assert_eq!(parse(&cat(), "standalone-runtime=both\n").errors.len(), 1);
+
+        // Each one is a word of the service's script.
+        let script = include_str!("../../../../../scripts/treble/oneios-s24u-init.sh");
+        for (key, _) in STANDALONE {
+            assert!(script.contains(&format!("conf_get {key})")), "{key}");
+        }
+    }
 
     #[test]
     fn reads_as_xnuhost_does() {

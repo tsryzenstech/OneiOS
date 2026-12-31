@@ -38,7 +38,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Stage iKernel runtime (with verified runtime.sha256), prepare iOS 27.3 (24C69) root, and write Treble xnuhost.conf
+    /// Stage iKernel runtime (with verified runtime.sha256), write Treble xnuhost.conf, and prepare iOS 27.3 (24C69) root
     Stage {
         /// Local runtime stage directory containing bin/xnuhost, bin/ikernel, bin/ikernel-gpuhost, and libs
         #[arg(long, value_name = "DIR")]
@@ -55,6 +55,9 @@ pub enum Command {
         /// Optional xnuhost.conf file to push (otherwise defaults engine=ikernel, hw-backend=auto, hw-backend-fallback=1)
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// App Store service kit to place as STAGE/sapd-kit (`sapd kit-fetch --out DIR`, or a copy of a phone's sapd-kit)
+        #[arg(long, value_name = "DIR")]
+        sapd_kit: Option<PathBuf>,
         /// Skip `ikernel --check-root` after preparing the root (not recommended)
         #[arg(long)]
         skip_root_check: bool,
@@ -171,15 +174,9 @@ pub enum Command {
 pub fn run(serial: Option<&str>, command: Command) -> Result<()> {
     match command {
         Command::Probe { json } => probe(serial, json),
-        Command::Stage { runtime, profile, firmware, image, config, skip_root_check } => stage(
-            serial,
-            &runtime,
-            &profile,
-            firmware.as_deref(),
-            image.as_deref(),
-            config.as_deref(),
-            !skip_root_check,
-        ),
+        Command::Stage { runtime, profile, firmware, image, config, sapd_kit, skip_root_check: _ } => {
+            stage(serial, &profile, &stage_steps(&runtime, firmware, image, config, sapd_kit))
+        }
         Command::Flash { image, slot, vbmeta, disable_verity, delete_product, allow_slot_a, reboot, dry_run } => {
             flash(serial, &image, slot, vbmeta, disable_verity, delete_product, allow_slot_a, reboot, dry_run)
         }
@@ -387,47 +384,113 @@ fn probe(serial: Option<&str>, json: bool) -> Result<()> {
             }
         );
         println!(
-            "next step:          oneios-tool phone -s {} gsi flash --image out/treble/oneios-ikernel-27.3-gsi.img --slot b",
-            fb.serial
+            "next step:          oneios-tool phone -s {} gsi flash --image {}",
+            fb.serial,
+            // Without a second slot the flash replaces Android: the S24 Ultra's own image.
+            if fb.is_ab() {
+                "out/treble/oneios-ikernel-27.3-gsi.img --slot b"
+            } else {
+                "IMG --vbmeta VBMETA --disable-verity --allow-slot-a --dry-run"
+            }
         );
     }
     Ok(())
 }
 
-fn stage(
-    serial: Option<&str>,
-    runtime_dir: &Path,
-    profile: &str,
-    firmware_dir: Option<&Path>,
-    image_dir: Option<&Path>,
-    config_file: Option<&Path>,
-    check_root: bool,
-) -> Result<()> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum StageStep {
+    Runtime(PathBuf),
+    Kit(PathBuf),
+    Config(PathBuf),
+    DefaultConfig,
+    Image(PathBuf),
+    Root(Option<PathBuf>),
+}
+
+/// What `phone gsi stage` does, in order. The configuration comes before the root: `prepare-v54` reads it to choose
+/// what it installs in iOS (cellular profile, Home Screen grid, volume display), and a root prepared before it keeps
+/// the defaults until somebody prepares it again.
+fn stage_steps(
+    runtime: &Path,
+    firmware: Option<PathBuf>,
+    image: Option<PathBuf>,
+    config: Option<PathBuf>,
+    kit: Option<PathBuf>,
+) -> Vec<StageStep> {
+    let mut steps = vec![StageStep::Runtime(runtime.to_owned())];
+    steps.extend(kit.map(StageStep::Kit));
+    steps.push(config.map_or(StageStep::DefaultConfig, StageStep::Config));
+    if firmware.is_some() {
+        steps.push(StageStep::Root(firmware));
+    } else if let Some(image) = image {
+        steps.extend([StageStep::Image(image), StageStep::Root(None)]);
+    }
+    steps
+}
+
+/// Everything that can be wrong on this side, before the phone is touched. Returns the parts the runtime lacks that
+/// stop iOS on the S24 Ultra, for the phone's model to decide.
+fn check_stage_steps(steps: &[StageStep]) -> Result<Option<String>> {
+    let mut stops_s24u = None;
+    for step in steps {
+        match step {
+            StageStep::Runtime(dir) => {
+                if !dir.is_dir() {
+                    bail!("runtime stage directory not found: {}", dir.display());
+                }
+                match oneios_gsi::kit::check(dir) {
+                    Ok(lacks) => lacks.iter().for_each(|text| eprintln!("warning: {text}")),
+                    Err(e) => stops_s24u = Some(e.to_string()),
+                }
+            }
+            StageStep::Kit(dir) => {
+                ikernel::gsi_kit_files(dir)?;
+            }
+            StageStep::Config(file) => {
+                let text = fs::read_to_string(file).with_context(|| file.display().to_string())?;
+                phone::validate_user_conf(&text, false)?;
+            }
+            StageStep::Root(Some(dir)) | StageStep::Image(dir) if !dir.is_dir() => {
+                bail!("not a directory: {}", dir.display())
+            }
+            _ => {}
+        }
+    }
+    Ok(stops_s24u)
+}
+
+fn stage(serial: Option<&str>, profile: &str, steps: &[StageStep]) -> Result<()> {
     validate_ios_build(profile)?;
-    if !runtime_dir.is_dir() {
-        bail!("runtime stage directory not found: {}", runtime_dir.display());
-    }
+    let lacks = check_stage_steps(steps)?;
     let adb = ikernel::connect_with_treble(serial, true)?;
-    println!("gsi stage: staging iKernel runtime from {} to {}", runtime_dir.display(), adb.serial);
-    ikernel::stage_runtime_for_gsi(&adb, runtime_dir)?;
-
-    if let Some(fw) = firmware_dir {
-        println!("gsi stage: preparing fresh iOS 27.3 ({profile}) iKernel root directly from {}", fw.display());
-        let _ = check_root;
-        ikernel::prepare_24c69_root_for_gsi(&adb, Some(fw), false)?;
-    } else if let Some(img) = image_dir {
-        println!("gsi stage: staging image set from {} and preparing iKernel root", img.display());
-        phone::stage(&adb, "image", &img.display().to_string())?;
-        let _ = check_root;
-        ikernel::prepare_24c69_root_for_gsi(&adb, None, false)?;
-    } else {
-        println!("gsi stage: no --firmware or --image given; keeping existing on-device ikernel-root");
+    if let Some(text) = lacks {
+        // Other phones may use a different GPU path, with other files.
+        if adb.shell("getprop ro.product.model")?.out.trim().starts_with("SM-S928") {
+            bail!("{text}");
+        }
+        eprintln!("warning: {text}");
     }
-
-    if let Some(cfg) = config_file {
-        phone::conf_push(&adb, &cfg.display().to_string(), false)?;
-    } else {
-        ensure_treble_ikernel_conf(&adb)?;
+    for step in steps {
+        match step {
+            StageStep::Runtime(dir) => {
+                println!("gsi stage: staging iKernel runtime from {} to {}", dir.display(), adb.serial);
+                ikernel::stage_runtime_for_gsi(&adb, dir)?;
+            }
+            StageStep::Kit(dir) => ikernel::stage_kit_for_gsi(&adb, dir)?,
+            StageStep::Config(file) => phone::conf_push(&adb, &file.display().to_string(), false)?,
+            StageStep::DefaultConfig => ensure_treble_ikernel_conf(&adb)?,
+            StageStep::Image(dir) => {
+                println!("gsi stage: staging image set from {}", dir.display());
+                phone::stage(&adb, "image", &dir.display().to_string())?;
+            }
+            StageStep::Root(firmware) => {
+                println!("gsi stage: preparing the iOS 27.3 ({profile}) iKernel root");
+                ikernel::prepare_24c69_root_for_gsi(&adb, firmware.as_deref(), false)?;
+            }
+        }
+    }
+    if !steps.iter().any(|s| matches!(s, StageStep::Root(_))) {
+        println!("gsi stage: no --firmware or --image given; keeping existing on-device ikernel-root");
     }
     println!("gsi stage: ready for iOS 27.3 ({profile}) iKernel + Project Treble drivers");
     Ok(())
@@ -1072,6 +1135,45 @@ echo "gsi standalone: restored HWC and Android framework"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_places_the_configuration_before_it_prepares_ios() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let at = |steps: &[StageStep], want: fn(&StageStep) -> bool| steps.iter().position(want).unwrap();
+        for steps in [
+            stage_steps(Path::new("rt"), p("fw"), None, p("c.conf"), p("kit")),
+            stage_steps(Path::new("rt"), None, p("img"), p("c.conf"), p("kit")),
+            stage_steps(Path::new("rt"), p("fw"), None, None, p("kit")),
+        ] {
+            let conf = at(&steps, |s| matches!(s, StageStep::Config(_) | StageStep::DefaultConfig));
+            assert_eq!(at(&steps, |s| matches!(s, StageStep::Runtime(_))), 0);
+            assert!(conf < at(&steps, |s| matches!(s, StageStep::Root(_))), "{steps:?}");
+            assert_eq!(at(&steps, |s| matches!(s, StageStep::Kit(_))), 1);
+        }
+        // Without a source the root on the phone stays, and still gets its configuration.
+        let steps = stage_steps(Path::new("rt"), None, None, None, None);
+        assert_eq!(steps, [StageStep::Runtime("rt".into()), StageStep::DefaultConfig]);
+    }
+
+    #[test]
+    fn stage_checks_its_inputs_before_it_touches_the_phone() {
+        let dir = std::env::temp_dir().join(format!("oneios-gsi-stage-inputs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rt")).unwrap();
+        let conf = dir.join("x.conf");
+        let check = |text: &str, firmware: &str| {
+            fs::write(&conf, text).unwrap();
+            check_stage_steps(&stage_steps(&dir.join("rt"), Some(dir.join(firmware)), None, Some(conf.clone()), None))
+        };
+        // The service's own settings pass, and what an S24 Ultra would not start with is told.
+        let lacks = check("engine=ikernel\nstandalone-end=stay\n", "rt").unwrap().unwrap();
+        assert!(lacks.contains("bin/xnuhost"), "{lacks}");
+        assert!(check("engine=ikernel\n", "no-such").is_err());
+        assert!(check("standalone-end=later\n", "rt").is_err());
+        let none = stage_steps(&dir.join("rt"), None, None, None, Some(dir.join("rt")));
+        assert!(check_stage_steps(&none).unwrap_err().to_string().contains("not a complete"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn flashed_service_requires_gsi_and_only_controls_oneios_treble() {

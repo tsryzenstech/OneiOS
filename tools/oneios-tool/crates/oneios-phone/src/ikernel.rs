@@ -1147,6 +1147,8 @@ fn install_jailbreak(adb: &Adb, archive: &Path, replace: bool) -> Result<()> {
 
 /// Temporary push staging folder for `stage_runtime_for_gsi`.
 const GSI_RUNTIME_PUSH: &str = "/data/local/tmp/oneios-gsi-runtime-push";
+/// The same for `stage_kit_for_gsi`.
+const GSI_KIT_PUSH: &str = "/data/local/tmp/oneios-gsi-kit-push";
 
 /// Collect every regular file under a built OneiOS runtime directory (such as `out/runtime`)
 /// for Treble / GSI staging into `/data/local/tmp/oneios/runtime`. Requires `bin/xnuhost` and
@@ -1180,31 +1182,7 @@ pub fn gsi_runtime_files(dir: &Path) -> Result<Vec<StageFile>> {
         }
     }
 
-    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
-        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
-        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|n| anyhow!("{}: the name {n:?} is not UTF-8", here.display()))?;
-            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                bail!("refusing symlink in GSI runtime directory: {path}");
-            }
-            if kind.is_dir() {
-                walk(top, &path, out)?;
-            } else if kind.is_file() {
-                out.push(path);
-            }
-        }
-        Ok(())
-    }
-
-    let mut rels = Vec::new();
-    walk(dir, "", &mut rels)?;
-    rels.sort();
+    let rels = gsi_tree(dir)?;
     for required in ["bin/xnuhost", "bin/ikernel"] {
         if !rels.iter().any(|r| r == required) {
             bail!(
@@ -1229,6 +1207,100 @@ pub fn gsi_runtime_files(dir: &Path) -> Result<Vec<StageFile>> {
         files.push(StageFile { rel, size, sha256, exec });
     }
     Ok(files)
+}
+
+/// The names of every regular file below `dir`, sorted. A symlink is refused.
+fn gsi_tree(dir: &Path) -> Result<Vec<String>> {
+    fn walk(top: &Path, rel: &str, out: &mut Vec<String>) -> Result<()> {
+        let here = if rel.is_empty() { top.to_path_buf() } else { top.join(rel) };
+        for entry in fs::read_dir(&here).with_context(|| here.display().to_string())? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|n| anyhow!("{}: the name {n:?} is not UTF-8", here.display()))?;
+            let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                bail!("refusing symlink in {}: {path}", top.display());
+            }
+            if kind.is_dir() {
+                walk(top, &path, out)?;
+            } else if kind.is_file() {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut rels = Vec::new();
+    walk(dir, "", &mut rels)?;
+    rels.sort();
+    Ok(rels)
+}
+
+/// What the App Store services cannot be set up without: the kit's public files and the four files of Apple's
+/// that `sapd kit-fetch` adds.
+const GSI_KIT_NEEDED: [&str; 11] = [
+    "sapd-ios",
+    "oneios-init",
+    "lib/libhakios-mescal.dylib",
+    "lib/libhakios-store.dylib",
+    "lib/liboneios-activation.dylib",
+    "lib/liboneios-appleid.dylib",
+    "lib/liboneios-fairplay.dylib",
+    "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceKit",
+    "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CommerceCore",
+    "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CoreFP",
+    "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/CoreFP.icxs",
+];
+
+/// The files of an App Store service kit (`sapd kit-fetch --out DIR`, or a copy of a phone's `sapd-kit`).
+pub fn gsi_kit_files(dir: &Path) -> Result<Vec<StageFile>> {
+    let rels = gsi_tree(dir)?;
+    let mut files = Vec::with_capacity(rels.len());
+    for rel in rels {
+        crate::adb::plain(&rel, "a kit file's name")?;
+        let (size, sha256) = oneios_common::sha256_file(&dir.join(&rel))?;
+        let exec = !rel.contains("sapd-home/") && rel != "NOTICE";
+        files.push(StageFile { rel, size, sha256, exec });
+    }
+    let missing: Vec<&str> =
+        GSI_KIT_NEEDED.into_iter().filter(|need| !files.iter().any(|f| f.rel == *need && f.size > 0)).collect();
+    if !missing.is_empty() {
+        bail!("{} is not a complete App Store service kit, it lacks: {}", dir.display(), missing.join(", "));
+    }
+    Ok(files)
+}
+
+/// Root's script that puts a pushed kit at `/data/local/tmp/oneios/sapd-kit`, checked as the runtime is. A kit that is
+/// there stays until the new one is complete.
+pub fn gsi_kit_stage_script(files: &[StageFile]) -> String {
+    let mut s = format!("set -e\numask 077\nK={}/sapd-kit; P={GSI_KIT_PUSH}\n", crate::adb::STAGE);
+    s += "rm -rf \"$K.new\" \"$K.prev\"; mkdir -p \"$K.new\"\n";
+    for f in files {
+        s += &format!(
+            "mkdir -p \"$(dirname \"$K.new/{rel}\")\" && cp \"$P/{rel}\" \"$K.new/{rel}\" && chmod {mode} \"$K.new/{rel}\"\n\
+             [ \"$(sha256sum < \"$K.new/{rel}\" | cut -d' ' -f1)\" = {sha} ] || {{ echo \"@@BAD {rel}: not the file sent\"; exit 3; }}\n",
+            rel = f.rel,
+            mode = if f.exec { "0755" } else { "0644" },
+            sha = f.sha256
+        );
+    }
+    s += "[ ! -d \"$K\" ] || mv \"$K\" \"$K.prev\"\nmv \"$K.new\" \"$K\"\n";
+    s += &format!("rm -rf \"$K.prev\" \"$P\"; sync; echo \"@@STAGED {}\"\n", files.len());
+    s
+}
+
+/// Stage the App Store service kit on a phone without the OneiOS app, which places it on One UI.
+pub fn stage_kit_for_gsi(adb: &Adb, dir: &Path) -> Result<()> {
+    let files = gsi_kit_files(dir)?;
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    adb.root_ok(&format!("rm -rf {GSI_KIT_PUSH}"), "clearing the transfer folder")?;
+    adb.push(dir.display().to_string().trim_end_matches('/'), GSI_KIT_PUSH)?;
+    print!("{}", adb.root_ok(&gsi_kit_stage_script(&files), "staging the App Store service kit")?);
+    println!("staged {} kit files in {}/sapd-kit", files.len(), crate::adb::STAGE);
+    Ok(())
 }
 
 /// Root shell script for staging a standalone OneiOS iKernel runtime into
@@ -5654,6 +5726,46 @@ esac
         std::os::unix::fs::symlink(dir.join("bin/ikernel"), dir.join("bin/link")).unwrap();
         assert!(gsi_runtime_files(&dir).unwrap_err().to_string().contains("symlink"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gsi_kit_replaces_the_old_one_only_when_complete_and_checked() {
+        let dir = std::env::temp_dir().join(format!("oneios-gsi-kit-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (kit, stage) = (dir.join("kit"), dir.join("stage"));
+        for rel in GSI_KIT_NEEDED.iter().skip(1).chain(["NOTICE"].iter()) {
+            fs::create_dir_all(kit.join(rel).parent().unwrap()).unwrap();
+            fs::write(kit.join(rel), rel).unwrap();
+        }
+        let err = gsi_kit_files(&kit).unwrap_err().to_string();
+        assert!(err.contains("lacks: sapd-ios") && !err.contains("CoreFP"), "{err}");
+        fs::write(kit.join("sapd-ios"), "daemon").unwrap();
+        let files = gsi_kit_files(&kit).unwrap();
+        assert!(files.iter().all(|f| f.exec == !(f.rel == "NOTICE" || f.rel.starts_with("sapd-home/"))));
+
+        fs::create_dir_all(stage.join("sapd-kit")).unwrap();
+        fs::write(stage.join("sapd-kit/old"), "old").unwrap();
+        let run = || {
+            let script = gsi_kit_stage_script(&files)
+                .replace(GSI_KIT_PUSH, &dir.join("push").display().to_string())
+                .replace(crate::adb::STAGE, &stage.display().to_string());
+            std::process::Command::new("sh").arg("-c").arg(script).output().unwrap()
+        };
+        // Damaged on the way: the old kit stays.
+        assert!(std::process::Command::new("cp").arg("-R").arg(&kit).arg(dir.join("push")).status().unwrap().success());
+        fs::write(dir.join("push/oneios-init"), "damaged").unwrap();
+        let out = run();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("@@BAD oneios-init"));
+        assert!(stage.join("sapd-kit/old").exists() && !stage.join("sapd-kit/sapd-ios").exists());
+
+        fs::copy(kit.join("oneios-init"), dir.join("push/oneios-init")).unwrap();
+        let out = run();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(fs::read_to_string(stage.join("sapd-kit/sapd-ios")).unwrap(), "daemon");
+        for gone in ["stage/sapd-kit/old", "stage/sapd-kit.prev", "stage/sapd-kit.new", "push"] {
+            assert!(!dir.join(gone).exists(), "{gone}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
