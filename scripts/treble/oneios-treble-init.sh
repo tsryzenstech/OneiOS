@@ -264,11 +264,46 @@ fi
 klog "launching xnuhost (engine=${engine}, display=drm, hw-backend=auto, log=${XNUHOST_LOG})"
 log_line "argv: $XNUHOST_BIN $*"
 
-if "$XNUHOST_BIN" "$@" </dev/null >"$XNUHOST_LOG" 2>&1; then
+# With One UI (or any other Android) behind the session, its switch watches session/return.request and ends iOS. Here
+# nothing else does, and xnuhost writes that file, without stopping by itself, when the battery reaches 55 C or when iOS
+# asks to go back. A request left by an earlier session must not end this one.
+RETURN_REQUEST=$SESSION_DIR/return.request
+rm -f "$RETURN_REQUEST"
+
+guard_return() {
+	guard_pid=""
+	while :; do
+		sleep "${ONEIOS_GUARD_TICK:-3}"
+		[ -n "$guard_pid" ] || guard_pid=$(cat "$SESSION_DIR/xnuhost.pid" 2>/dev/null || true)
+		[ -n "$guard_pid" ] || continue
+		kill -0 "$guard_pid" 2>/dev/null || return 0
+		[ -e "$RETURN_REQUEST" ] || continue
+		klog "return requested: $(head -n 1 "$RETURN_REQUEST" 2>/dev/null || true); stopping iOS (pid ${guard_pid})"
+		kill -TERM "$guard_pid" 2>/dev/null || return 0
+		guard_left=${ONEIOS_GUARD_GRACE:-20}
+		while [ "$guard_left" -gt 0 ] && kill -0 "$guard_pid" 2>/dev/null; do
+			sleep 1
+			guard_left=$((guard_left - 1))
+		done
+		if kill -0 "$guard_pid" 2>/dev/null; then
+			klog "xnuhost did not end after SIGTERM; killing it"
+			kill -KILL "$guard_pid" 2>/dev/null || true
+		fi
+		return 0
+	done
+}
+guard_return &
+guard_job=$!
+
+# The shell that writes the pid file becomes xnuhost, in the foreground (a background job would ignore SIGINT/SIGQUIT).
+# shellcheck disable=SC2016 # $$ and $1 belong to the inner shell
+if sh -c 'echo $$ >"$1" || exit 70; shift; exec "$@"' xnuhost "$SESSION_DIR/xnuhost.pid" "$XNUHOST_BIN" "$@" \
+	</dev/null >"$XNUHOST_LOG" 2>&1; then
 	rc=0
 else
 	rc=$?
 fi
+kill "$guard_job" 2>/dev/null || true
 
 klog "xnuhost exited (engine=${engine}, rc=${rc}); adbd remains active for diagnostics"
 exit "$rc"

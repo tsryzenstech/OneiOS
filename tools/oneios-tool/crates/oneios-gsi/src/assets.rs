@@ -150,4 +150,78 @@ mod tests {
         assert!(init.contains("REFUSING engine=gunyah"));
         assert!(init.contains("session-mode=takeover"));
     }
+
+    /// Runs the rendered init script against a fake phone: `xnuhost` is `body`, nothing outside `dir` is touched.
+    #[cfg(unix)]
+    fn run_init(tag: &str, body: &str) -> (i32, String, std::time::Duration) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oneios-treble-init-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let exe = |path: std::path::PathBuf, text: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for tool in ["getprop", "setprop", "start", "stop", "sync"] {
+            exe(dir.join("stub").join(tool), "#!/bin/sh\nexit 0\n");
+        }
+        exe(dir.join("stage/runtime/bin/xnuhost"), &format!("#!/bin/sh\nS={}/stage/session\n{body}\n", dir.display()));
+        exe(dir.join("stage/runtime/bin/ikernel"), "#!/bin/sh\n");
+        exe(dir.join("stage/ikernel-root/sbin/launchd"), "#!/bin/sh\n");
+        fs::create_dir_all(dir.join("stage/session")).unwrap();
+        fs::write(dir.join("stage/session/return.request"), "left by an earlier session\n").unwrap();
+        let fake = dir.join("fake").display().to_string();
+        let script = render_treble_init(GsiEngine::Ikernel)
+            .replace("STAGE=/data/local/tmp/oneios", &format!("STAGE={}/stage", dir.display()))
+            .replace("/sys/", &format!("{fake}/sys/"))
+            .replace("/proc/", &format!("{fake}/proc/"))
+            .replace("/dev/kmsg", &format!("{fake}/kmsg"))
+            .replace("/config/usb_gadget", &format!("{fake}/usb_gadget"));
+        fs::write(dir.join("init.sh"), script).unwrap();
+        let path = format!("{}:{}", dir.join("stub").display(), std::env::var("PATH").unwrap());
+        let begun = std::time::Instant::now();
+        let status = std::process::Command::new("sh")
+            .arg(dir.join("init.sh"))
+            .env("PATH", path)
+            .env("ONEIOS_GUARD_TICK", "1")
+            .env("ONEIOS_GUARD_GRACE", "2")
+            .status()
+            .unwrap();
+        let log = fs::read_to_string(dir.join("stage/logs/treble-init.log")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        (status.code().unwrap_or(-1), log, begun.elapsed())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_init_ends_ios_on_a_return_request() {
+        // What the battery safeguard does at 55 C: write the request and keep running until somebody stops it.
+        let (rc, log, _) = run_init(
+            "return",
+            "trap 'exit 0' TERM\necho 'battery' > $S/return.request\nn=0\nwhile [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nexit 9",
+        );
+        assert_eq!(rc, 0, "{log}");
+        assert!(log.contains("return requested: battery; stopping iOS"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_init_kills_an_xnuhost_that_ignores_the_stop() {
+        let (rc, log, took) = run_init(
+            "stuck",
+            "trap '' TERM\necho 'battery' > $S/return.request\nn=0\nwhile [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nexit 9",
+        );
+        assert_eq!(rc, 137, "{log}");
+        assert!(log.contains("killing it"), "{log}");
+        assert!(took < std::time::Duration::from_secs(25));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_init_ignores_an_old_request_and_keeps_the_exit_code() {
+        let (rc, log, _) = run_init("old", "sleep 2.5\nexit 5");
+        assert_eq!(rc, 5, "{log}");
+        assert!(!log.contains("return requested"), "{log}");
+        assert!(log.contains("rc=5"), "{log}");
+    }
 }

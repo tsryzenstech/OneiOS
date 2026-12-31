@@ -347,7 +347,9 @@ hosted-XNU `A64T` flow has been removed from Treble init, `oneios-tool phone gsi
 - **55 °C Battery Safeguard (`runtime/xnuhost/src/ikernel_host/thermal_link.rs`)**: enforced by default inside
   `ThermalAlsLink` in `session-mode=takeover` (standalone GSI and OneOS takeover alike), requesting return and
   latching a 60% CPU ceiling (`uclamp.max = 614`) at >= 55.0 °C battery temperature even when the case is cool or
-  another cap is active.
+  another cap is active. `oneios-treble-init` watches `session/return.request` itself (no One UI switch runs behind a
+  flashed GSI) and ends xnuhost on it: SIGTERM, then SIGKILL after 20 s. iOS stays stopped until the service is
+  started again. Before 2026-12-31 the request had no reader there and only the CPU ceiling applied.
 - **Mi A3 validation, 2026-12-21.** Flashed slot `_b` with Android retained on `_a`.
   Treble init verified `os_version=27.3 os_build=24C69` on encrypted data. The updated runtime
   ran from `/data/local/tmp/oneios/runtime`. The iOS log showed `Successfully spawned runningboardd[26]`
