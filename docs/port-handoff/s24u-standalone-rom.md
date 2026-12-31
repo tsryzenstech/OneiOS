@@ -125,7 +125,7 @@ adb shell "su -c 'secilc /data/local/tmp/plat.cil -m -M true -G -N -c 33 \
 ```
 
 `rc=0` is needed. The options are the ones Android's init uses, written from knowledge of its source and not run here.
-Every type, class and permission in the added rules exists in this phone's policy (checked by reading it).
+The builder refuses a base whose policy lacks a type, class or permission of the added rules.
 33 is the phone's `/sys/fs/selinux/policyvers`, 34.0 its `/vendor/etc/selinux/plat_sepolicy_vers.txt`.
 
 ### Flash with fastbootd
