@@ -180,7 +180,11 @@ phone; `record` needs a file there):
 | What | Measured | State |
 |---|---|---|
 | The switch script's loops (`sh` and the processes they start) | about 620 s of CPU in 2670 s, 23 % of a core at all times; 1200 page faults a second for each one-second loop | Fixed: `pause` and `-ef` in the shell. On the phone 100 turns of the old watcher cost 5.4 s of CPU, of the new one 0.04 s |
+| A leftover OneOS watchdog feeder (`oneos_wdog_feeder.sh`, its script deleted, its Android guest gone) | 795 s in 8734 s, 9 % of a core; in the light use below 30 %, 285,000 page faults in 12.5 s: when the answer of `/dev/watchdog` changes it runs `ls` and `grep` on every process | Fixed: `--feed`, which does the same work, ends it |
 | `bird` (iCloud Drive) asserting and starting again, 11 times in 14 minutes, each with a 240 line `kev`/`knote` report | the reports are its crash reports, printed on a breakpoint or a segmentation fault only, about 35 ms each | Fixed: `fchmod_extended` takes `KAUTH_UID_NONE` for no owner |
 
 Not booted yet with these fixes. The proof on the next boot: the quiet `host CPU` line falls by about 20 points, and no
 `iCloudDriveCore.framework/bird` breakpoint line is in `xnuhost.log`.
+
+Light use (12.5 s, 170 % of 800 busy): the script's loops 4.3 s and the leftover feeder 3.8 s of 21.3 s of CPU,
+38 %, and 98 % of the page faults of the processes that lived through it; backboardd 3.9 s, the GPU host 1.3 s, xnuhost 1.1 s, SpringBoard 0.9 s.

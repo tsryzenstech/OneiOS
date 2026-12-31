@@ -346,6 +346,9 @@ started a `sleep` and one to four of `readlink`, `stat`, `printf` and `getprop`:
 whole session, screen off included (docs/s24-ultra-performance-validation.md, "Host CPU of a session"). The watcher
 still reads xnuhost's namespace name every tenth second, and at once when the short comparison fails.
 
+`--feed` also ends a leftover OneOS watchdog feeder (`oneos_wdog_feeder.sh`), once its own writes to the watchdog went
+through: only one whose script file is gone, so whose Android guest is gone too. `control/watchdog_feeder.log` says so.
+
 **The stop loop, both modes** (stage 2a, takeover-stages 2026-11-23). `oneios_switch.sh --stop-loop XNUHOST` keeps
 zygote, zygote_secondary, `bootanim` and every name of `control/base/stopped` stopped. It runs `XNUHOST --prop-wait 60
 init.svc.NAME=running ...` ([docs/booter.md](../docs/booter.md) 2.9d), which sleeps on init's property area until one

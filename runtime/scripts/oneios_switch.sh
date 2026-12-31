@@ -151,6 +151,16 @@ pause() { # <seconds>
     sleep "$1"
 }
 
+# OneOS's own watchdog feeder (guest_prepare.sh) outlives its Android guest when the guest's stage is deleted: it kicks
+# the node --feed kicks, and when the answer changes it runs ls and grep on every process of the phone (S24 Ultra,
+# 2026-12-31: 9 % of a core for hours). Ends the ones whose script file is gone; a feeder with its script is a guest's.
+end_stray_feeders() {
+    for sf in $(pgrep -f oneos_wdog_feeder.sh 2>/dev/null); do
+        sfs=$(tr "\0" "\n" 2>/dev/null < "$P/$sf/cmdline" | grep "^/.*/oneos_wdog_feeder\.sh$")
+        [ -n "$sfs" ] && [ ! -e "$sfs" ] && kill "$sf" 2>/dev/null &&
+            echo "$(date +%T) ended a leftover OneOS watchdog feeder (pid $sf): its script is gone"
+    done
+}
 # --- THE WAY BACK'S OWN HELPERS ---------------------------------------------
 # The watcher and the key readers must run whatever the guest does. They are
 # One UI-side processes in init's mount namespace; this puts the calling shell
@@ -2788,6 +2798,11 @@ case "$MODE" in
         [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
         inner_cgroup_setup
         exit 0 ;;
+    --stray-feeders)
+        # The tests' way in.
+        [ -n "$T" ] || { echo "$MODE: for the tests only"; exit 2; }
+        end_stray_feeders
+        exit 0 ;;
     --feed)
         # One UI's system_server opened Samsung's software watchdog (100 s) and
         # kicked it; stopped, it leaves the timer running and the phone panics
@@ -2795,7 +2810,7 @@ case "$MODE" in
         # is the magic close where the driver allows it, and a kick otherwise.
         [ -z "$T" ] || exit 3
         L="$CTL/watchdog_feeder.log"
-        was=""
+        was=""; stray=1
         pause_start
         # The driver looks for a V anywhere in one write, so the shell's own echo does (printf is a process on
         # Android). A refused write goes through the old way, which has the reason for the log.
@@ -2823,6 +2838,11 @@ case "$MODE" in
                 wd_kick "$d" kicked
             done
             [ "$now" = "$was" ] || { echo "$(date +%T)$now" >> "$L"; was=$now; }
+            # Only once every kick of ours went through.
+            case "$stray$now" in
+                1*refused*) ;;
+                1*written*) stray=0; end_stray_feeders >> "$L" ;;
+            esac
             pause 2
         done
         exit 0

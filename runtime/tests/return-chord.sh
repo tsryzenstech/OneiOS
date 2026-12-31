@@ -159,3 +159,25 @@ chmod 700 "$S/runtime/bin/xnuhost"
 run native yes "$S/runtime/bin/xnuhost"
 run stale-native no "$S/runtime/bin/xnuhost"
 run split yes "$S/runtime/bin/xnuhost"
+
+# --feed ends a leftover OneOS watchdog feeder only when its script file is gone.
+stray() { # <name> <script exists: yes|no> <ended: yes|no>
+    script="$T/$1/oneos_wdog_feeder.sh"
+    mkdir -p "$T/$1"
+    [ "$2" = no ] || : > "$script"
+    sleep 30 & stray_pid=$!
+    mkdir -p "$T/proc/$stray_pid"
+    printf 'busybox\0sh\0%s\0' "$script" > "$T/proc/$stray_pid/cmdline"
+    printf '#!/bin/sh\necho %s\n' "$stray_pid" > "$T/bin/pgrep"
+    chmod 700 "$T/bin/pgrep"
+    out=$(PATH="$T/bin:$PATH" sh "$SW" --stray-feeders)
+    case "$out" in *"(pid $stray_pid)"*) ended=yes ;; *) ended=no ;; esac
+    kill "$stray_pid" 2>/dev/null && alive=yes || alive=no
+    wait "$stray_pid" 2>/dev/null || true
+    rm -f "$T/bin/pgrep"
+    [ "$ended" = "$3" ] || { echo "return-chord: stray feeder $1: ended=$ended, want $3"; exit 1; }
+    [ "$3" = yes ] || [ "$alive" = yes ] || { echo "return-chord: stray feeder $1: was ended"; exit 1; }
+    echo "return-chord: OK: stray feeder $1"
+}
+stray orphan no yes
+stray guest yes no
