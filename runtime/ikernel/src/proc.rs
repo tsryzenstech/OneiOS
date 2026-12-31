@@ -2772,6 +2772,7 @@ struct ShedEntry {
 
 const kCooldownCap: usize = 512;
 const kCooldownNs: i64 = 20_000_000_000;
+const kReturnsAtOnce: u8 = 2;
 static g_shed_last_ns: AtomicI64 = AtomicI64::new(0);
 struct ShedHistory([ShedEntry; kCooldownCap]);
 static SHED: std::sync::Mutex<ShedHistory> = std::sync::Mutex::new(ShedHistory::new());
@@ -2787,7 +2788,11 @@ impl ShedHistory {
 
     // The usual pass prefers paths which have stayed away. Under pressure
     // on the One UI reserve, retain a second chance at the old 20 s floor.
-    // This preserves the whole existing relief budget before moving up a tier.
+    // A path that came straight back twice gives nothing by being killed
+    // again: what shows it (SpringBoard, its wallpaper) starts it at once.
+    // Where the reserve is above the pressure level (2 GiB of 11), every
+    // pass is one on the reserve, so such a path keeps its longer wait there
+    // too, until pressure is severe.
     fn pass(&self, hash: u64, now: i64, severe: bool, reserve: bool) -> Option<bool> {
         let Some(e) = self.0.iter().find(|e| e.hash == hash) else { return Some(false) };
         let elapsed = now.saturating_sub(e.at_ns);
@@ -2797,7 +2802,7 @@ impl ShedHistory {
         if severe || elapsed >= kCooldownNs << e.again {
             return Some(false);
         }
-        reserve.then_some(true)
+        (reserve && e.again < kReturnsAtOnce).then_some(true)
     }
 
     fn record(&mut self, hash: u64, now: i64) {
@@ -2809,7 +2814,7 @@ impl ShedHistory {
                 let wait = kCooldownNs << e.again;
                 if elapsed >= 2 * wait {
                     e.again = 0;
-                } else if elapsed >= wait {
+                } else {
                     e.again = (e.again + 1).min(5);
                 }
                 e.at_ns = now;
@@ -2844,10 +2849,12 @@ fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool
             let bundle = path[..end].rsplit(|&b| b == b'/').next()?;
             // On iOS, PhotosPosterProvider.appex serves interactive photo-wallpaper selection,
             // editing, and active custom photo wallpapers; spare it from early widget/poster jetsam
-            // just like macOS wallpaper providers (iDroid #4292).
-            let photos_poster =
-                path.starts_with(b"/System/Library/ExtensionKit/Extensions/") && bundle == b"PhotosPosterProvider";
-            if photos_poster {
+            // just like macOS wallpaper providers (iDroid #4292). MercuryPosterExtension draws iOS 27's
+            // own default wallpapers: SpringBoard shows it behind the Home Screen and starts it again
+            // the moment it dies, for a new render of the whole picture.
+            let live_poster = path.starts_with(b"/System/Library/ExtensionKit/Extensions/")
+                && matches!(bundle, b"PhotosPosterProvider" | b"MercuryPosterExtension");
+            if live_poster {
                 return reserve_at_risk.then_some(2);
             }
             if mac {
@@ -2976,6 +2983,11 @@ fn shed_under_pressure() {
             }
             if fallback && (!reserve_at_risk || severe) {
                 continue;
+            }
+            // What was shed first shows in the next second's look. The wallpaper and the attached
+            // panes go only when there was nothing else to give.
+            if tier == 2 && killed > 0 {
+                break;
             }
             for v in victims.iter() {
                 if killed >= budget {
@@ -5578,9 +5590,13 @@ pub(crate) mod tests {
             assert_eq!(history.pass(k, now + wait - 1, false, false), None);
             assert_eq!(history.pass(k, now + kCooldownNs - 1, true, true), None);
             assert_eq!(history.pass(k, now + kCooldownNs, true, false), Some(false));
-            if exponent > 0 {
-                assert_eq!(history.pass(k, now + kCooldownNs, false, true), Some(true));
-            }
+            // The One UI reserve gets its second chance at 20 s only until the path has come back twice.
+            let on_reserve = match exponent {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            };
+            assert_eq!(history.pass(k, now + kCooldownNs, false, true), on_reserve);
             now += wait;
         }
         // Emergency use before normal expiry preserves the wait. After
@@ -5599,6 +5615,23 @@ pub(crate) mod tests {
         assert_eq!(history.pass(1, now + 1024, true, true), None);
     }
 
+    /// 2026-12-31, S24 Ultra: with the reserve at 2 GiB of 11 every pass was one on the reserve, and the renderer of the
+    /// Home Screen's wallpaper was killed every 20 s, nine times in 200 s, for a new render each time.
+    #[test]
+    fn a_path_that_comes_straight_back_is_not_killed_every_twenty_seconds() {
+        let mut history = ShedHistory::new();
+        let k = ShedHistory::key(b"/MercuryPosterExtension.appex/MercuryPosterExtension");
+        let mut kills = Vec::new();
+        for second in 0..600i64 {
+            let now = second * 1_000_000_000;
+            if history.pass(k, now, false, true).is_some() {
+                history.record(k, now);
+                kills.push(second);
+            }
+        }
+        assert_eq!(kills, [0, 20, 40, 120, 280]);
+    }
+
     #[test]
     fn mac_keeps_the_wallpaper_and_interactive_extensions_attached() {
         for bundle in ["Wallpaper", "WallpaperImageExtension", "WallpaperAerialsExtension", "PrivacySettings"] {
@@ -5612,13 +5645,18 @@ pub(crate) mod tests {
             let path = format!("/Applications/X.app/PlugIns/{bundle}.appex/{bundle}");
             assert_eq!(pressure_tier_for(path.as_bytes(), false, false, true), Some(0));
         }
-        // PhotosPosterProvider is spared from early widget/poster jetsam on both iOS and macOS (iDroid #4292).
-        let photos = b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
-        for mac in [false, true] {
-            assert_eq!(pressure_tier_for(photos, false, false, mac), None);
-            assert_eq!(pressure_tier_for(photos, false, true, mac), Some(2));
-            assert_eq!(pressure_tier_for(photos, true, false, mac), Some(0));
+        // The photo and the default wallpapers are spared from early widget/poster jetsam on both iOS and macOS
+        // (iDroid #4292). Posters nobody shows (LoadingPoster) still go first on iOS.
+        for bundle in ["PhotosPosterProvider", "MercuryPosterExtension"] {
+            let path = format!("/System/Library/ExtensionKit/Extensions/{bundle}.appex/{bundle}");
+            for mac in [false, true] {
+                assert_eq!(pressure_tier_for(path.as_bytes(), false, false, mac), None);
+                assert_eq!(pressure_tier_for(path.as_bytes(), false, true, mac), Some(2));
+                assert_eq!(pressure_tier_for(path.as_bytes(), true, false, mac), Some(0));
+            }
         }
+        let loading = b"/System/Library/ExtensionKit/Extensions/LoadingPoster.appex/LoadingPoster";
+        assert_eq!(pressure_tier_for(loading, false, false, false), Some(0));
     }
 
     #[test]

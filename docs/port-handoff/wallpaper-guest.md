@@ -48,6 +48,19 @@ eight-victim batch. Compare `ikernel: jetsam:` lines (now including the
 band), poster GPU client PIDs and the first second of scanout after each
 wake on a phone. No new image is needed.
 
+On 2026-12-31 an SM-S928B (11 GB, 2 GiB One UI reserve) with TikTok in front stayed at 7 to
+11% of available memory for 200 seconds. The reserve is 18% of that phone's memory, so every
+sample under the 12% threshold is also one on the reserve. The second chance at 20 seconds
+then overrode the longer waits: MercuryPosterExtension, which SpringBoard starts again within
+half a second, was killed nine times, about every 20 seconds, for a new render each time.
+
+A path that has come back twice in a row now keeps its longer wait (80, 160, 320, then 640
+seconds) on the reserve too. Under steady pressure that is five kills in ten minutes instead of
+thirty. MercuryPosterExtension joins PhotosPosterProvider in the last tier, and that tier goes
+only in a sample that found nothing else to give. Severe pressure (below 6%) keeps the 20-second
+floor for everything. The thresholds, the budgets and the reserve are unchanged. Posters nobody
+shows, such as LoadingPoster, still go first.
+
 Each IOSurface create, lookup or temporary hold increases a shared reference count. A
 killed process loses its local mapping table before it can detach. IPC previously released
 only Mach port references, so the backing allocation could survive every restart.
