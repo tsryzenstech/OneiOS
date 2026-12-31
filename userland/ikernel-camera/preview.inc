@@ -60,8 +60,10 @@ static id oneios_transport_ports(id self, SEL cmd) {
 // follow the delivered lens, otherwise BW crops an already-telephoto image as
 // though it came from the wide sensor.
 static float oneios_mux_camera_base_zoom(float base, uint32_t role) {
-  if (role == ONEIOS_ROLE_TELE3) return base * 3.0f;
-  if (role == ONEIOS_ROLE_TELE5) return base * 5.0f;
+  if (role == ONEIOS_ROLE_TELE3 || role == ONEIOS_ROLE_TELE5) return base * oneios_lens_base(role);
+  // Left at the wide base, every zoom from 0.5x to 0.95x showed the ultra-wide's
+  // whole field, and the picture then jumped to the wide lens.
+  if (role == ONEIOS_ROLE_ULTRAWIDE && oneios_lens_covers(ONEIOS_ROLE_ULTRAWIDE, 1)) return base * oneios_lens_base(role);
   if (role == ONEIOS_ROLE_FRONT) return base * ONEIOS_FRONT_UI_BASE_ZOOM;
   return base;
 }
@@ -76,7 +78,7 @@ static float oneios_graph_stream_base(id stream, float base) {
   if ([@"PortTypeFront" isEqual:oneios_still_get(stream, "portType")])
     return oneios_mux_camera_base_zoom(base, ONEIOS_ROLE_FRONT);
   uint32_t role = __atomic_load_n(&g_oneios_mux_frame_role, __ATOMIC_RELAXED);
-  if ((role != ONEIOS_ROLE_TELE3 && role != ONEIOS_ROLE_TELE5) ||
+  if ((role != ONEIOS_ROLE_TELE3 && role != ONEIOS_ROLE_TELE5 && role != ONEIOS_ROLE_ULTRAWIDE) ||
       ![@"PortTypeBack" isEqual:oneios_still_get(stream, "portType")]) return base;
   return oneios_mux_camera_base_zoom(base, role);
 }
@@ -126,7 +128,7 @@ static id oneios_select_master(id self, SEL cmd, id current, id stats, float zoo
       BOOL multiplex = st->physicalRole == ONEIOS_ROLE_WIDE && st->groupWideBase > 0;
       if (multiplex && st->clientZoom != zoom) {
         st->clientZoom = zoom;
-        oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase);
+        oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
       }
       oneios_unlock_active_stream(st);
       if (multiplex) return current;

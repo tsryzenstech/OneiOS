@@ -34,6 +34,9 @@ The shared rear output can be larger than the input without adding detail.
   directions, lock and release AE/AF, then switch lenses. Compare the
   requested bias, HAL compensation and EXIF. Check a zoom change immediately
   after shutter release for an unintended crop.
+- [ ] **Check the zoom.** Drag the dial slowly from 1x past 3x and 5x and back
+  to 0.5x. Count the `switching active role` lines per sweep (three on
+  2026-12-31) and the longest pause. Then compare `ikernel-camera-zoom=fused`.
 - [ ] **Check repeated shots and video.** Count shutter requests, renders
   and saved files during rapid taps. Measure preview pauses, recording
   resolution and cadence, focus tracking, audio sync and thermal pressure.

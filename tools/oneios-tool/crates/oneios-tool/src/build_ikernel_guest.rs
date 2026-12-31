@@ -375,6 +375,9 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  bool formatRestartPending;\n",
             "  float zoomFactor;\n",
             "  float groupWideBase, clientZoom;\n",
+            "  uint8_t pendingRole; // Lens to change to once the zoom rests, 0 = none.\n",
+            "  float opticalZoom; // Relative to the wide lens.\n",
+            "  uint64_t zoomMovedAt, lensAskedAt;\n",
             "  uint16_t exposureBiasQ8; // Fig linear gain, zero means unset.\n",
             "  int32_t iso;\n",
             "  int64_t exposureDurationNs;\n",
@@ -626,6 +629,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  // not undo the BW zoom hook's 5x switch. The hook also handles zooming back out.\n",
             "  if (state->role == ONEIOS_ROLE_TELE5 && role == ONEIOS_ROLE_TELE3) return;\n",
             "  state->role = role;\n",
+            "  state->pendingRole = 0;\n",
             "  state->zoomFactor = 1.0f;\n",
             "  if (fd >= 0) oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, role);\n",
             "}\n",
@@ -800,42 +804,7 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "  out[4] = 1000;\n",
             "  return true;\n",
             "}\n",
-            "static void oneios_apply_rear_zoom_and_lens_locked(struct StreamState *state, int fd, float totalZoom, float wideBase) {\n",
-            "  // A standalone ultra-wide or tele stream reports lens-relative zoom, including 1x at its native FOV.\n",
-            "  if (state->front || (wideBase <= 0 && state->physicalRole != ONEIOS_ROLE_WIDE)) {\n",
-            "    float z = totalZoom < 1.0f ? 1.0f : (totalZoom > 10.0f ? 10.0f : totalZoom);\n",
-            "    state->zoomFactor = z;\n",
-            "    oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
-            "    return;\n",
-            "  }\n",
-            "  float optical = wideBase > 0 ? totalZoom / wideBase : totalZoom;\n",
-            "  uint8_t targetRole = state->role ? state->role : ONEIOS_ROLE_WIDE;\n",
-            "  float lensZoom = optical;\n",
-            "  if (optical < 0.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_ULTRAWIDE;\n",
-            "    lensZoom = optical / 0.5f;\n",
-            "    if (lensZoom < 1.0f) lensZoom = 1.0f;\n",
-            "  } else if (optical < 2.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_WIDE;\n",
-            "    lensZoom = optical;\n",
-            "  } else if (optical < 4.95f) {\n",
-            "    targetRole = ONEIOS_ROLE_TELE3;\n",
-            "    lensZoom = optical / 3.0f;\n",
-            "  } else {\n",
-            "    targetRole = ONEIOS_ROLE_TELE5;\n",
-            "    lensZoom = optical / 5.0f;\n",
-            "  }\n",
-            "  if (lensZoom < 1.0f) lensZoom = 1.0f;\n",
-            "  if (lensZoom > 20.0f) lensZoom = 20.0f;\n",
-            "  if (targetRole != state->role) {\n",
-            "    state->role = targetRole;\n",
-            "    oneios_send_u8_ctrl(fd, ONEIOS_OP_SELECT_ROLE, targetRole);\n",
-            "  }\n",
-            "  state->zoomFactor = lensZoom;\n",
-            "  // Let the camera graph crop the native lens frame; sending lensZoom to the\n",
-            "  // HAL as well double-crops stills (and works differently per physical sensor).\n",
-            "  oneios_send_u32_ctrl(fd, ONEIOS_OP_ZOOM, 1000u);\n",
-            "}\n",
+            include_str!("../../../../../userland/ikernel-camera/lens.inc"),
             "static int stream_copy(CFTypeRef o, CFStringRef k, CFAllocatorRef a,\n",
             "                       CFTypeRef *out) {"
         ),
@@ -1469,6 +1438,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
+            "      if (active && tag == 0) oneios_settle_lens_locked(state, fd, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));\n",
             "      // Fig can enable a video-data output or swap a pool while preview runs.\n",
             "      if (active && (!outputs || state->outputsChanged)) {\n",
             "        previous = outputs;\n",
@@ -1739,6 +1709,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  state->outputWrites = 0;\n",
             "  state->standbyPort = false;\n",
             "  state->clientZoom = 0;\n",
+            "  state->pendingRole = 0;\n",
             "  if (state->role != state->physicalRole) {\n",
             "    state->role = state->physicalRole;\n",
             "    state->zoomFactor = 1.0f;\n",
@@ -2394,7 +2365,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  int fd = -1;\n",
             "  struct StreamState *st = oneios_lock_active_stream(&fd);\n",
             "  if (st && !st->clientZoom && isfinite(zoom) && zoom > 0.0f) {\n",
-            "    oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, (float)wideBase);\n",
+            "    oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, (float)wideBase,\n",
+            "        clock_gettime_nsec_np(CLOCK_UPTIME_RAW));\n",
             "    oneios_unlock_active_stream(st);\n",
             "  } else if (st) {\n",
             "    oneios_unlock_active_stream(st);\n",
@@ -2676,7 +2648,10 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  if (!err) {\n",
             "    struct DeviceStorage *ds = CMBaseObjectGetDerivedStorage(*out);\n",
             "    ds->streams = CFArrayCreateCopy(alloc, (CFArrayRef)streams);\n",
-            "    NSMutableDictionary *byPort = [NSMutableDictionary dictionary];\n",
+                        "    oneios_set_ultrawide_ratio(\n",
+            "        [lensByRole[@(ONEIOS_ROLE_ULTRAWIDE)][@\"FocalLengthIn35mmFilm\"] doubleValue],\n",
+            "        [lensByRole[@(ONEIOS_ROLE_WIDE)][@\"FocalLengthIn35mmFilm\"] doubleValue]);\n",
+"    NSMutableDictionary *byPort = [NSMutableDictionary dictionary];\n",
             "    for (id s in streams) {\n",
             "      struct StreamState *ss = CMBaseObjectGetDerivedStorage((CFTypeRef)s);\n",
             "      if (ss) ss->lensByRole = [lensByRole copy];\n",
@@ -5958,12 +5933,13 @@ struct StreamState {
   uint64_t session;
   bool pumping, hasStillOutput, formatRestartPending;
   uint16_t exposureBiasQ8;
-  uint8_t afMode, role, physicalRole;
+  uint8_t afMode, role, physicalRole, pendingRole;
   bool hasAfMode, hasFocusPosition, hasAfRegion, front;
   bool smoothFocus, nearFocus;
   bool hasAeRegion, aeFollowsFocus;
   int32_t afRegion[5], aeRegion[5];
-  float zoomFactor;
+  float zoomFactor, opticalZoom;
+  uint64_t zoomMovedAt, lensAskedAt;
 };
 static int sends[256], last[256];
 static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
@@ -5975,10 +5951,16 @@ static void record(int fd, int op, int value) { sends[op]++; last[op] = value; }
             section("#define ONEIOS_ROLE_WIDE", "#include <objc/message.h>"),
             section("static bool oneios_reuse_transport", "static BOOL oneios_can_keep_transport_locked"),
             section("static int32_t oneios_bias_milli_ev", "static void oneios_replay_controls_locked"),
-            section("static void oneios_apply_rear_zoom_and_lens_locked", "static int oneios_stream_copy_impl"),
+            section("#define ONEIOS_LENS_REST_NS", "static int oneios_stream_copy_impl"),
             section("static float oneios_mux_camera_base_zoom", "typedef float (*OneIOSStreamBaseZoom)"),
             section("enum { STILL_WIDE", "static unsigned oneios_still_port(id"),
             r#"
+static void zoom_to(struct StreamState *s, float zoom, float base, uint64_t now) {
+  oneios_apply_rear_zoom_and_lens_locked(s, 1, zoom, base, now);
+}
+static void frames(struct StreamState *s, uint64_t *now, int count) {
+  while (count--) oneios_settle_lens_locked(s, 1, *now += 33000000);
+}
 int main(void) {
   // Photo -> Video -> Photo on the same 1080p transport. Never reuse
   // across a rate or size change, or when Stop has begun draining.
@@ -6085,50 +6067,97 @@ int main(void) {
   s.nearFocus = false;
   oneios_auto_focus_locked(&s, 1, false, region);
   assert(s.afMode == 1 && sends[ONEIOS_OP_AF_TRIGGER] == 5);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
+  const uint64_t ms = 1000000;
+  uint64_t now = 1000 * ms;
+  zoom_to(&s, 6, 2, now);
   assert(s.zoomFactor == 6 && last[ONEIOS_OP_ZOOM] == 1000 && !sends[ONEIOS_OP_SELECT_ROLE]);
   s.front = false;
-  s.physicalRole = ONEIOS_ROLE_WIDE;
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 2);
-  assert(s.role == ONEIOS_ROLE_ULTRAWIDE);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1.5f, 2);
-  assert(last[ONEIOS_OP_ZOOM] == 1000 && s.zoomFactor == 1.5f);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 2, 2);
-  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 4, 2);
-  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 6, 2);
-  assert(s.role == ONEIOS_ROLE_TELE3);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 10, 2);
-  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000 &&
-         sends[ONEIOS_OP_SELECT_ROLE] == 4);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 20, 2);
-  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 2 && last[ONEIOS_OP_ZOOM] == 1000);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 1);
-  assert(s.role == ONEIOS_ROLE_WIDE);
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 3, 1);
-  assert(s.role == ONEIOS_ROLE_TELE3 && s.zoomFactor == 1);
-  s.physicalRole = s.role = ONEIOS_ROLE_ULTRAWIDE;
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 0);
-  assert(s.role == ONEIOS_ROLE_ULTRAWIDE && sends[ONEIOS_OP_SELECT_ROLE] == 6);
-  s.physicalRole = s.role = ONEIOS_ROLE_TELE3;
-  oneios_apply_rear_zoom_and_lens_locked(&s, 1, 1, 0);
-  assert(s.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 6);
+  s.physicalRole = s.role = ONEIOS_ROLE_WIDE;
+  // The log of 2026-12-31: a dial at one step a frame, 1.0x to 3.2x and back
+  // to 0.9x (x2 on the wire), opened the tele, the wide and the ultra-wide in
+  // turn. The wide covers all of it but the end, and is left once.
+  for (float z = 2; z < 6.4f; z += 0.4f) {
+    zoom_to(&s, z, 2, now += 33 * ms);
+    assert(s.role == ONEIOS_ROLE_WIDE && fabsf(s.zoomFactor - z / 2) < 1e-4f);
+  }
+  assert(s.pendingRole == ONEIOS_ROLE_TELE3);
+  for (float z = 6; z >= 1.5f; z -= 0.4f) zoom_to(&s, z, 2, now += 33 * ms);
+  assert(!sends[ONEIOS_OP_SELECT_ROLE] && s.pendingRole == ONEIOS_ROLE_ULTRAWIDE);
+  frames(&s, &now, 3);
+  assert(sends[ONEIOS_OP_SELECT_ROLE] == 1 && s.role == ONEIOS_ROLE_ULTRAWIDE && !s.pendingRole);
+  // An ultra-wide of unknown field cannot stand in for the wide lens.
+  zoom_to(&s, 2.2f, 2, now += 33 * ms);
+  frames(&s, &now, 3);
+  assert(sends[ONEIOS_OP_SELECT_ROLE] == 2 && s.role == ONEIOS_ROLE_WIDE);
+  // A rested zoom changes lens once, after 200 ms, with no further report.
+  zoom_to(&s, 6, 2, now += 33 * ms);
+  frames(&s, &now, 5);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 3);
+  frames(&s, &now, 3);
+  assert(s.role == ONEIOS_ROLE_TELE3 && s.zoomFactor == 1 && sends[ONEIOS_OP_SELECT_ROLE] == 3);
+  // Tapping 5x goes past the 3x lens, not through it, and 1x comes straight back.
+  s.role = ONEIOS_ROLE_WIDE;
+  for (float z = 2; z <= 10; z += 1) zoom_to(&s, z, 2, now += 33 * ms);
+  frames(&s, &now, 8);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 1 && sends[ONEIOS_OP_SELECT_ROLE] == 4);
+  for (float z = 9; z >= 2; z -= 1.75f) zoom_to(&s, z, 2, now += 33 * ms);
+  frames(&s, &now, 8);
+  assert(s.role == ONEIOS_ROLE_WIDE && s.zoomFactor == 1 && sends[ONEIOS_OP_SELECT_ROLE] == 5);
+  // Leaving the view of the tele cannot wait for a slow finger.
+  zoom_to(&s, 6, 2, now += 33 * ms);
+  frames(&s, &now, 8);
+  for (float z = 5.8f; z > 5.3f; z -= 0.07f) zoom_to(&s, z, 2, now += 33 * ms);
+  assert(s.role == ONEIOS_ROLE_WIDE && sends[ONEIOS_OP_SELECT_ROLE] == 7);
+  // Deeper zoom stays on the longest lens, and a base of 1 maps the same way.
+  zoom_to(&s, 20, 2, now += 33 * ms);
+  frames(&s, &now, 8);
+  assert(s.role == ONEIOS_ROLE_TELE5 && s.zoomFactor == 2);
+  zoom_to(&s, 3, 1, now += 33 * ms);
+  frames(&s, &now, 8);
+  assert(s.role == ONEIOS_ROLE_TELE3 && s.zoomFactor == 1 && last[ONEIOS_OP_ZOOM] == 1000);
+  // With its field known, the ultra-wide is cropped up to the wide lens. The
+  // same ratio is the graph's zoom base, so 0.7x is not the 0.5x picture.
+  oneios_set_ultrawide_ratio(14, 22);
+  assert(fabsf(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) - 2 * 0.636f) < 1e-5f);
+  s.role = ONEIOS_ROLE_ULTRAWIDE;
+  int before = sends[ONEIOS_OP_SELECT_ROLE];
+  zoom_to(&s, 2, 2, now += 33 * ms);
+  assert(s.role == ONEIOS_ROLE_ULTRAWIDE && fabsf(s.zoomFactor - 1 / 0.636f) < 1e-4f);
+  zoom_to(&s, 1.4f, 2, now += 33 * ms);
+  assert(!s.pendingRole && fabsf(s.zoomFactor - 0.7f / 0.636f) < 1e-4f);
+  zoom_to(&s, 2, 2, now += 33 * ms);
+  frames(&s, &now, 8);
+  assert(s.role == ONEIOS_ROLE_WIDE && sends[ONEIOS_OP_SELECT_ROLE] == before + 1);
+  oneios_set_ultrawide_ratio(24, 22);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
+  oneios_set_ultrawide_ratio(14, 0);
+  assert(oneios_mux_camera_base_zoom(2, ONEIOS_ROLE_ULTRAWIDE) == 2);
+  // Standalone ultra-wide and tele streams never leave their sensor.
+  before = sends[ONEIOS_OP_SELECT_ROLE];
+  for (uint8_t role = ONEIOS_ROLE_ULTRAWIDE; role <= ONEIOS_ROLE_TELE3; ++role) {
+    s.physicalRole = s.role = role;
+    zoom_to(&s, 1, 0, now += 33 * ms);
+    frames(&s, &now, 8);
+    assert(s.role == role && sends[ONEIOS_OP_SELECT_ROLE] == before);
+  }
+  memset(sends, 0, sizeof(sends));
   // A pre-start group write may arrive while the front camera owns the transport.
   struct StreamState front = { .front = true, .role = ONEIOS_ROLE_FRONT };
   struct StreamState rear = { .role = ONEIOS_ROLE_WIDE, .physicalRole = ONEIOS_ROLE_WIDE };
   oneios_group_role_locked(&front, 1, ONEIOS_ROLE_ULTRAWIDE);
   oneios_group_role_locked(&rear, -1, ONEIOS_ROLE_ULTRAWIDE);
   assert(front.role == ONEIOS_ROLE_FRONT && rear.role == ONEIOS_ROLE_ULTRAWIDE);
-  assert(sends[ONEIOS_OP_SELECT_ROLE] == 6);
+  assert(!sends[ONEIOS_OP_SELECT_ROLE]);
   oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_WIDE);
   oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_WIDE);
-  assert(sends[ONEIOS_OP_SELECT_ROLE] == 7 && last[ONEIOS_OP_SELECT_ROLE] == ONEIOS_ROLE_WIDE);
-  oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 10, 2);
+  assert(sends[ONEIOS_OP_SELECT_ROLE] == 1 && last[ONEIOS_OP_SELECT_ROLE] == ONEIOS_ROLE_WIDE);
+  zoom_to(&rear, 10, 2, now += 33 * ms);
+  frames(&rear, &now, 8);
   oneios_group_role_locked(&rear, 1, ONEIOS_ROLE_TELE3);
-  assert(rear.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 8);
-  oneios_apply_rear_zoom_and_lens_locked(&rear, 1, 6, 2);
-  assert(rear.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 9);
+  assert(rear.role == ONEIOS_ROLE_TELE5 && sends[ONEIOS_OP_SELECT_ROLE] == 2);
+  zoom_to(&rear, 6, 2, now += 33 * ms);
+  frames(&rear, &now, 8);
+  assert(rear.role == ONEIOS_ROLE_TELE3 && sends[ONEIOS_OP_SELECT_ROLE] == 3);
 }
 "#,
         ]
@@ -6590,7 +6619,7 @@ int main(void) {
             "oneios_install_preview();",
             "port->standbyPort = grouped",
             "oneios_install_transport_ports();",
-            "oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase)",
+            "oneios_apply_rear_zoom_and_lens_locked(st, fd, zoom, st->groupWideBase, clock_gettime_nsec_np(CLOCK_UPTIME_RAW))",
             "if (multiplex) return current;",
             "SynchronizedStreamsIsPrimaryStream",
             "TotalSensorCropRect",
