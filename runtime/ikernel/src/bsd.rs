@@ -4,6 +4,7 @@
 
 pub(crate) mod exec_pipes;
 pub(crate) mod macos;
+mod nosigpipe;
 pub(crate) mod sandbox;
 mod sendfile;
 
@@ -1156,6 +1157,8 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
             }
             7..=10 | 90..=93 => bsd_lock::do_fcntl_lock(fd, cmd, arg),
             63 => Sys::ok(4),
+            73 => nosigpipe::set(fd, arg as c_int != 0),
+            74 => nosigpipe::get(fd),
             _ => {
                 ilog!(kMissing, "fcntl cmd %d", cmd);
                 Sys::fail(d::EINVAL_)
@@ -2790,9 +2793,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 t[m] = 0;
                 logf!("  write fd %d: %s", fd, t.as_ptr().cast::<c_char>());
             }
-            let mut r = write(fd, gp(a[1]), a[2] as usize);
+            let send = || write(fd, gp(a[1]), a[2] as usize);
+            let mut r = nosigpipe::write(fd, send);
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
-                r = write(fd, gp(a[1]), a[2] as usize);
+                r = nosigpipe::write(fd, send);
             }
             if r < 0 && errno() == EBADF && (a[0] == 1 || a[0] == 2) {
                 // stdout/stderr closed by the guest's setup: keep the text in the kernel log.
@@ -2833,7 +2837,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            transfer(fd, true, written(fd, write(fd, gp(a[2]), a[3] as usize)), 0, 0)
+            transfer(fd, true, written(fd, nosigpipe::write(fd, || write(fd, gp(a[2]), a[3] as usize))), 0, 0)
         },
         B_guarded_pwrite_np => unsafe {
             if a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
@@ -2909,9 +2913,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     logf!("  writev fd %d: %s", fd, t.as_ptr().cast::<c_char>());
                 }
             }
-            let mut r = writev(fd, vectors.as_ptr(), cnt);
+            let send = || writev(fd, vectors.as_ptr(), cnt);
+            let mut r = nosigpipe::write(fd, send);
             if r < 0 && bsd_net::net_lo_reconnect(fd) {
-                r = writev(fd, vectors.as_ptr(), cnt);
+                r = nosigpipe::write(fd, send);
             }
             transfer(fd, true, written(fd, r), 0, 0)
         },

@@ -239,6 +239,9 @@ and uses AVFoundation's front camera with Vision faceprints. During enrollment t
 pictures come from Settings: iOS gives the camera to one process at a time and
 Apple's enrollment screen holds it for its preview, so the library adds a second
 output to that session and the daemon asks for one picture at a time over its socket.
+Such an output needs `F_SETNOSIGPIPE` on a pipe: CoreMedia's queue to the app gives up without it, so before
+iKernel had it (`runtime/ikernel/src/bsd/nosigpipe.rs`) no app got pictures from an
+`AVCaptureVideoDataOutput`, only the preview.
 The daemon runs
 only when both files are installed. Settings selects its pane from the
 `PearlIDCapability` answer in MobileGestalt's cache. A launchd job sets that
