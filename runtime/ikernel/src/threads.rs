@@ -101,6 +101,11 @@ pub enum ProcessSchedTier {
     UiFloor,
     /// Foreground apps (`/Applications/*`, `/var/containers/Bundle/Application/*`, excluding `.appex/`).
     ForegroundApp,
+    /// `launchd` and `runningboardd`: what every opening app waits for. As an app, so that the daemons that start
+    /// beside it do not hold it up.
+    LaunchPath,
+    /// `WidgetRenderer_*`: an app bundle that draws widgets behind the app being opened. As a daemon.
+    WidgetRenderer,
     /// Heavy wallpaper/poster extensions (`*PosterExtension*`, `PosterBoard`): capped at nice >= +4.
     BackgroundPoster,
     /// All other daemons and `.appex` extensions (`WidgetRenderer_`, `iconservicesagent`, etc.).
@@ -112,9 +117,9 @@ impl ProcessSchedTier {
     pub fn baseline_nice(self) -> c_int {
         match self {
             ProcessSchedTier::CompositorOrShell | ProcessSchedTier::UiFloor => -8,
-            ProcessSchedTier::ForegroundApp => -4,
+            ProcessSchedTier::ForegroundApp | ProcessSchedTier::LaunchPath => -4,
             ProcessSchedTier::BackgroundPoster => 4,
-            ProcessSchedTier::Default => 0,
+            ProcessSchedTier::WidgetRenderer | ProcessSchedTier::Default => 0,
         }
     }
 }
@@ -135,22 +140,45 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     if contains_bytes(base, b"PosterExtension") || base == b"PosterBoard" {
         return ProcessSchedTier::BackgroundPoster;
     }
+    if matches!(path, b"/sbin/launchd" | b"/usr/libexec/runningboardd") {
+        return ProcessSchedTier::LaunchPath;
+    }
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
         || path.starts_with(b"/private/var/containers/Bundle/Application/");
     let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU") || base.starts_with(b"com.apple.WebKit.WebContent");
+    if is_app_bundle && !contains_bytes(path, b".appex/") && base.starts_with(b"WidgetRenderer_") {
+        return ProcessSchedTier::WidgetRenderer;
+    }
     if (is_app_bundle && !contains_bytes(path, b".appex/")) || is_webkit_fg {
         return ProcessSchedTier::ForegroundApp;
     }
     ProcessSchedTier::Default
 }
 
+/// The tier without `app-open`, the switch of `LaunchPath` and `WidgetRenderer`.
+pub fn without_app_open(tier: ProcessSchedTier) -> ProcessSchedTier {
+    match tier {
+        ProcessSchedTier::LaunchPath => ProcessSchedTier::Default,
+        ProcessSchedTier::WidgetRenderer => ProcessSchedTier::ForegroundApp,
+        tier => tier,
+    }
+}
+
 pub fn current_process_is_app() -> bool {
-    current_process_sched_tier() == ProcessSchedTier::ForegroundApp
+    matches!(current_process_sched_tier(), ProcessSchedTier::ForegroundApp | ProcessSchedTier::WidgetRenderer)
+}
+
+/// XNU gives the main thread of an app-type job the user interactive class (`task_compute_main_thread_qos`).
+/// SpringBoard is such a job outside the app folders; backboardd is an interactive daemon and keeps the default class.
+pub fn main_thread_is_interactive() -> bool {
+    current_process_is_app() || SHELL.load(Ordering::Relaxed)
 }
 
 static UI_FLOOR: AtomicBool = AtomicBool::new(false);
 static PROCESS_TIER: AtomicI32 = AtomicI32::new(ProcessSchedTier::Default as i32);
+/// This process runs SpringBoard (and `app-open` is on).
+static SHELL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_ui_nice_floor(enabled: bool) {
     UI_FLOOR.store(enabled, Ordering::Relaxed);
@@ -159,7 +187,12 @@ pub fn set_ui_nice_floor(enabled: bool) {
 // Fork inherits the parent's tier. Recompute only at image replacement,
 // instead of scanning the executable path on every workqueue dispatch.
 pub fn select_process_tier(path: &[u8]) {
+    let open = features::on(Feature::AppOpen);
     let mut tier = classify_process_sched_tier(path);
+    if !open {
+        tier = without_app_open(tier);
+    }
+    SHELL.store(open && path == crate::home_cores::kSpringBoard, Ordering::Relaxed);
     if tier == ProcessSchedTier::CompositorOrShell && UI_FLOOR.load(Ordering::Relaxed) {
         tier = ProcessSchedTier::UiFloor;
     }
@@ -171,6 +204,8 @@ fn current_process_sched_tier() -> ProcessSchedTier {
         v if v == CompositorOrShell as i32 => CompositorOrShell,
         v if v == UiFloor as i32 => UiFloor,
         v if v == ForegroundApp as i32 => ForegroundApp,
+        v if v == LaunchPath as i32 => LaunchPath,
+        v if v == WidgetRenderer as i32 => WidgetRenderer,
         v if v == BackgroundPoster as i32 => BackgroundPoster,
         _ => Default,
     }
@@ -216,6 +251,12 @@ pub fn nice_for_qos(tier: ProcessSchedTier, qos: u32, is_manager: bool) -> c_int
             kQosMaintenance => 14,
             _ => 0,
         },
+        ProcessSchedTier::LaunchPath => match eff_qos {
+            kQosUtility => 4,
+            kQosBackground => 10,
+            kQosMaintenance => 15,
+            _ => -4,
+        },
         ProcessSchedTier::BackgroundPoster => match eff_qos {
             kQosUserInteractive | kQosUserInitiated | kQosLegacy | 0 => 4,
             kQosUtility => 8,
@@ -223,7 +264,7 @@ pub fn nice_for_qos(tier: ProcessSchedTier, qos: u32, is_manager: bool) -> c_int
             kQosMaintenance => 16,
             _ => 4,
         },
-        ProcessSchedTier::Default => match eff_qos {
+        ProcessSchedTier::WidgetRenderer | ProcessSchedTier::Default => match eff_qos {
             kQosUserInteractive => -2,
             kQosUserInitiated | kQosLegacy | 0 => 0,
             kQosUtility => 5,
@@ -433,7 +474,7 @@ pub fn reset_own_state() {
 
 /// exec: initialize the main thread's QoS state and host nice from its advertised main-thread class (iDroid #4230).
 pub fn reset_own_state_exec() {
-    reset_own_state_with_qos(qos::main_class(current_process_is_app()));
+    reset_own_state_with_qos(qos::main_class(main_thread_is_interactive()));
 }
 
 pub fn reset_own_state_with_qos(initial_qos: u32) {
@@ -1819,12 +1860,56 @@ mod tests {
     }
 
     #[test]
+    fn what_opens_an_app_runs_as_one_and_widgets_do_not() {
+        use ProcessSchedTier::*;
+        for path in [&b"/sbin/launchd"[..], b"/usr/libexec/runningboardd"] {
+            let tier = classify_process_sched_tier(path);
+            assert_eq!(tier, LaunchPath);
+            assert_eq!(nice_for_qos(tier, kQosLegacy, false), -4);
+            assert_eq!(nice_for_qos(tier, kQosUserInitiated, false), -4);
+            assert!(nice_for_qos(tier, kQosUtility, false) > 0);
+            assert!(nice_for_qos(tier, kQosBackground, false) >= 10);
+            assert_eq!(without_app_open(tier), Default);
+        }
+        let widget = classify_process_sched_tier(b"/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default");
+        assert_eq!(widget, WidgetRenderer);
+        for qos in 0..=6 {
+            assert_eq!(nice_for_qos(widget, qos, false), nice_for_qos(Default, qos, false));
+        }
+        assert_eq!(without_app_open(widget), ForegroundApp);
+        for tier in [CompositorOrShell, UiFloor, ForegroundApp, BackgroundPoster, Default] {
+            assert_eq!(without_app_open(tier), tier);
+        }
+    }
+
+    #[test]
+    fn the_shells_main_thread_is_interactive_and_the_compositors_is_not() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        for (path, interactive, app) in [
+            (crate::home_cores::kSpringBoard, true, false),
+            (b"/usr/libexec/backboardd", false, false),
+            (b"/sbin/launchd", false, false),
+            (b"/Applications/Preferences.app/Preferences", true, true),
+            (b"/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default", true, true),
+        ] {
+            select_process_tier(path);
+            assert_eq!((main_thread_is_interactive(), current_process_is_app()), (interactive, app));
+        }
+        let nice = |interactive| nice_for_qos(ProcessSchedTier::CompositorOrShell, qos::main_class(interactive), false);
+        assert_eq!((nice(true), nice(false)), (-8, -6));
+    }
+
+    #[test]
     fn qos_nice_protects_compositor_and_demotes_background_launch_work() {
         // Every mapped nice value must stay within RLIMIT_NICE = 28 (-8..=19).
         for tier in [
             ProcessSchedTier::CompositorOrShell,
             ProcessSchedTier::ForegroundApp,
             ProcessSchedTier::BackgroundPoster,
+            ProcessSchedTier::LaunchPath,
+            ProcessSchedTier::WidgetRenderer,
             ProcessSchedTier::Default,
         ] {
             for qos in 0..=6 {
