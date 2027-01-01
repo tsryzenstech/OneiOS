@@ -1,6 +1,6 @@
 //! OneiOS APK assembly and release host-test lanes.
 
-use super::{Args, Lane};
+use super::{signing::Key, Args, Lane};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -12,6 +12,9 @@ use std::{
 const BUILD_TOOLS: &str = "build-tools/37.0.0";
 const FIRST_ONEIOS_CODE: u32 = 143;
 const APK_SOURCE: &str = "app/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk";
+/// The rootless setup archive inside the APK, and where `build ikernel jailbreak` leaves it.
+const SETUP_ASSET: &str = "assets/oneios/jb.tgz";
+const SETUP_ARCHIVE: &str = "out/ikernel-cache/jailbreak/jb.tar.gz";
 
 fn file_error(path: &Path, error: io::Error) -> String {
     format!("{}: {error}", path.display())
@@ -21,7 +24,7 @@ fn is_nonempty(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-fn normalize_digest(digest: &str) -> Option<String> {
+pub(super) fn normalize_digest(digest: &str) -> Option<String> {
     let digest = digest.trim().replace(':', "");
     (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
 }
@@ -40,7 +43,7 @@ fn verify_signers(certs: &str, expected: &str) -> Result<(), String> {
             continue;
         }
         if normalize_digest(fingerprint).as_deref() != Some(expected) {
-            return Err("APK signer does not match the release debug keystore".into());
+            return Err("APK signer does not match the release key".into());
         }
         found = true;
     }
@@ -98,16 +101,48 @@ fn contains_bytes(mut reader: impl Read, needle: &[u8]) -> io::Result<bool> {
     }
 }
 
+/// A prebuilt APK (CI builds it without the setup archive) must be the app commit checked out here.
+fn check_source(lane: &Lane, name: &str, code: u32) -> Result<(), String> {
+    let fork = oneios_phone::app::Fork { dir: lane.ctx.root.join("app"), how: "submodule" };
+    let want = oneios_phone::app::source_version(&fork).map_err(|e| format!("{e:#}"))?;
+    let named =
+        name == want.name || want.series.as_ref().is_some_and(|series| name == format!("{}-{series}", want.name));
+    if !named || want.code != u64::from(code) {
+        return Err(format!(
+            "the APK is {name} ({code}), app/ is at {} ({}): not the same commit",
+            want.name, want.code
+        ));
+    }
+    Ok(())
+}
+
+/// Put the setup archive into an APK that was built without it, and align the result for signing.
+fn add_setup(lane: &Lane, bt: &Path, apk: &Path) -> Result<(), String> {
+    let work = lane.ctx.out.join("apk-setup");
+    let asset = work.join(SETUP_ASSET);
+    let parent = asset.parent().expect("an asset below the work directory");
+    fs::create_dir_all(parent).map_err(|error| file_error(parent, error))?;
+    fs::copy(lane.ctx.root.join(SETUP_ARCHIVE), &asset).map_err(|error| file_error(&asset, error))?;
+    let mut zip = lane.exec("zip", &["-q", "-X"]);
+    lane.run(zip.current_dir(&work).arg(apk).arg(SETUP_ASSET))?;
+    let aligned = work.join("aligned.apk");
+    lane.run(lane.command(bt.join("zipalign")).args(["-f", "-P", "16", "4"]).arg(apk).arg(&aligned))?;
+    fs::rename(&aligned, apk).map_err(|error| file_error(apk, error))?;
+    fs::remove_dir_all(&work).map_err(|error| file_error(&work, error))
+}
+
+fn has_entry(lane: &Lane, apk: &Path, entry: &str) -> Result<bool, String> {
+    let names = lane.capture(lane.exec("unzip", &["-Z1"]).arg(apk))?;
+    Ok(names.lines().any(|name| name == entry))
+}
+
 pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     lane.phase("Check Android SDK, OneiOS app commit and signing key");
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let sdk = lane.ctx.sdk.as_deref().ok_or("no Android SDK with build-tools 37.0.0 (set ANDROID_HOME)")?;
     let sdk = sdk.canonicalize().map_err(|error| file_error(sdk, error))?;
     let bt = sdk.join(BUILD_TOOLS);
-    let keystore = lane.ctx.root.join("secrets/oneios-debug.keystore");
-    if !keystore.is_file() {
-        return Err(format!("missing {} (see docs/releases.md, The debug key)", keystore.display()));
-    }
+    let key = Key::load(&lane.ctx.root)?;
+    let digest = key.digest(lane)?;
 
     if !lane.ctx.root.join("app/.git").exists() {
         return Err("app/ is not initialized; run git submodule update --init --recursive".into());
@@ -119,21 +154,67 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
     let branch = lane.capture(&mut branch)?.trim().to_owned();
     let mut app_head = lane.exec("git", &["-C", "app", "rev-parse", "HEAD"]);
     let app_head = lane.capture(&mut app_head)?.trim().to_owned();
-    let mut fetch = lane.exec("git", &["-C", "app", "fetch", "-q", "origin", &branch]);
-    lane.run(&mut fetch)?;
-    let mut upstream = lane.exec("git", &["-C", "app", "merge-base", "--is-ancestor", &app_head, "FETCH_HEAD"]);
-    lane.run(&mut upstream)
-        .map_err(|_| format!("app/ at {app_head} is not on the fork's origin/{branch}: push it first"))?;
+    // A local build may be of a commit that is not pushed yet. What is published must have its source public.
+    if !args.build_only {
+        let mut fetch = lane.exec("git", &["-C", "app", "fetch", "-q", "origin", &branch]);
+        lane.run(&mut fetch)?;
+        let mut upstream = lane.exec("git", &["-C", "app", "merge-base", "--is-ancestor", &app_head, "FETCH_HEAD"]);
+        lane.run(&mut upstream).map_err(|_| format!("app/ at {app_head} is not on origin/{branch}: push it first"))?;
+    }
 
     lane.line(false, &format!("OneiOS app commit: {app_head}"))?;
 
-    let mut keytool =
-        lane.exec("keytool", &["-list", "-v", "-storepass", "android", "-alias", "androiddebugkey", "-keystore"]);
-    keytool.arg(&keystore).env("LC_ALL", "C");
-    let key = lane.capture(&mut keytool)?;
-    let digest = key.lines().find_map(|line| line.trim().strip_prefix("SHA256: ").and_then(normalize_digest));
-    let digest = digest.ok_or("debug keystore has no androiddebugkey with the expected password")?;
+    let setup = env::var("ONEIOS_SKIP_JAILBREAK").as_deref() != Ok("1");
+    if setup {
+        lane.phase("Build rootless setup with Sileo");
+        lane.run(&mut lane.tool(&["build", "ikernel", "jailbreak"]))?;
+    }
+    let built = match &args.apk {
+        Some(apk) => lane.ctx.root.join(apk),
+        None => gradle(lane, args, &sdk)?,
+    };
+    let src = lane.ctx.out.join("app.apk");
+    fs::copy(&built, &src).map_err(|error| file_error(&built, error))?;
+    if setup && !has_entry(lane, &src, SETUP_ASSET)? {
+        lane.phase("Add the rootless setup to the APK");
+        add_setup(lane, &bt, &src)?;
+    }
+    lane.phase("Sign the APK");
+    key.sign(lane, &bt, &src)?;
 
+    lane.phase("Verify APK contents, signer and version");
+    let mut aapt = std::process::Command::new(bt.join("aapt2"));
+    let badging = lane.capture(aapt.args(["dump", "badging"]).arg(&src))?;
+    let (name, code) = apk_version(&badging)?;
+    check_source(lane, name, code)?;
+    let mut cert = std::process::Command::new(bt.join("apksigner"));
+    let certs = lane.capture(cert.args(["verify", "--print-certs"]).arg(&src))?;
+    verify_signers(&certs, &digest)?;
+    lane.line(false, &format!("signing certificate SHA-256: {digest}"))?;
+
+    let filename = format!("OneiOS-{name}-debug.apk");
+    let path = lane.ctx.files.join(&filename);
+    fs::rename(&src, &path).map_err(|error| file_error(&path, error))?;
+    let mut hash = Sha256::new();
+    let mut file = fs::File::open(&path).map_err(|error| file_error(&path, error))?;
+    io::copy(&mut file, &mut hash).map_err(|error| file_error(&path, error))?;
+    let sum = lane.ctx.files.join(format!("{filename}.sha256"));
+    fs::write(&sum, format!("{:x}  {filename}\n", hash.finalize())).map_err(|error| file_error(&sum, error))?;
+    let mut checks = lane.exec(".github/scripts/check-apk.sh", &[]);
+    if setup {
+        checks.env("ONEIOS_REQUIRE_SETUP", "1");
+    }
+    checks.arg(&path).arg("app/app-android/packages").env("ANDROID_HOME", &sdk);
+    lane.run(&mut checks)?;
+    let receipt = lane.ctx.out.join("apk.txt");
+    fs::write(&receipt, format!("{filename}\n{name}\n{code}\n")).map_err(|error| file_error(&receipt, error))?;
+    lane.phase(&format!("OneiOS {name} ({code}) verified"));
+    Ok(())
+}
+
+/// Build the full APK with Gradle. The caller signs it: Gradle only adds this machine's own debug signature.
+fn gradle(lane: &Lane, args: &Args, sdk: &Path) -> Result<PathBuf, String> {
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     let tracker_key = env::var("ONEIOS_TRACKER_KEY").ok().filter(|value| !value.is_empty()).unwrap_or_else(|| {
         fs::read_to_string(home.join(".oneios-tracker-key"))
             .map(|key| key.chars().filter(|ch| !ch.is_whitespace()).collect())
@@ -158,7 +239,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
 
     lane.phase("Build guest manager");
     let mut guest = lane.exec("app/scripts/build-guest-manager.sh", &["--debug"]);
-    guest.env("ANDROID_HOME", &sdk);
+    guest.env("ANDROID_HOME", sdk);
     lane.run(&mut guest)?;
     let src = lane.ctx.root.join(APK_SOURCE);
     match fs::remove_file(&src) {
@@ -167,36 +248,24 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
         Err(error) => return Err(file_error(&src, error)),
     }
 
-    if env::var("ONEIOS_SKIP_JAILBREAK").as_deref() != Ok("1") {
-        lane.phase("Build rootless setup with Sileo");
-        lane.run(&mut lane.tool(&["build", "ikernel", "jailbreak"]))?;
-    }
-    lane.phase("Assemble signed APK");
+    lane.phase("Assemble APK");
     let workers = lane.jobs();
     let mut gradle = lane.exec("./gradlew", &["--no-daemon"]);
     gradle
         .current_dir(lane.ctx.root.join("app/app-android"))
-        .env("ANDROID_HOME", &sdk)
+        .env("ANDROID_HOME", sdk)
         .env("ONEIOS_TRACKER_KEY", &tracker_key)
         .arg(format!("--max-workers={workers}"));
     if !args.skip_tests {
         gradle.arg("test");
     }
     gradle.arg("assembleFullDebug");
-    let mut store = std::ffi::OsString::from("-Pandroid.injected.signing.store.file=");
-    store.push(&keystore);
-    gradle.arg(store).args([
-        "-Pandroid.injected.signing.store.password=android",
-        "-Pandroid.injected.signing.key.alias=androiddebugkey",
-        "-Pandroid.injected.signing.key.password=android",
-    ]);
-    // Keep the signing settings and tracker key in the child only.
+    // Keep the tracker key in the child only.
     lane.run_redacted(&mut gradle, &tracker_key)?;
     if !is_nonempty(&src) {
         return Err(format!("missing {}", src.display()));
     }
 
-    lane.phase("Verify APK contents, signer and version");
     if !tracker_key.is_empty() {
         // No secret in argv or subprocess output passed to the lane logger.
         let mut cmd = lane.exec("unzip", &["-p"]);
@@ -217,31 +286,7 @@ pub(super) fn run(lane: &mut Lane, args: &Args) -> Result<(), String> {
         }
     }
 
-    let mut aapt = std::process::Command::new(bt.join("aapt2"));
-    let badging = lane.capture(aapt.args(["dump", "badging"]).arg(&src))?;
-    let (name, code) = apk_version(&badging)?;
-    let mut cert = std::process::Command::new(bt.join("apksigner"));
-    let certs = lane.capture(cert.args(["verify", "--print-certs"]).arg(&src))?;
-    verify_signers(&certs, &digest)?;
-
-    let filename = format!("OneiOS-{name}-debug.apk");
-    let path = lane.ctx.files.join(&filename);
-    fs::copy(&src, &path).map_err(|error| file_error(&path, error))?;
-    let mut hash = Sha256::new();
-    let mut file = fs::File::open(&path).map_err(|error| file_error(&path, error))?;
-    io::copy(&mut file, &mut hash).map_err(|error| file_error(&path, error))?;
-    let sum = lane.ctx.files.join(format!("{filename}.sha256"));
-    fs::write(&sum, format!("{:x}  {filename}\n", hash.finalize())).map_err(|error| file_error(&sum, error))?;
-    let mut checks = lane.exec(".github/scripts/check-apk.sh", &[]);
-    if env::var("ONEIOS_SKIP_JAILBREAK").as_deref() != Ok("1") {
-        checks.env("ONEIOS_REQUIRE_SETUP", "1");
-    }
-    checks.arg(&path).arg("app/app-android/packages").env("ANDROID_HOME", &sdk);
-    lane.run(&mut checks)?;
-    let receipt = lane.ctx.out.join("apk.txt");
-    fs::write(&receipt, format!("{filename}\n{name}\n{code}\n")).map_err(|error| file_error(&receipt, error))?;
-    lane.phase(&format!("OneiOS {name} ({code}) verified"));
-    Ok(())
+    Ok(src)
 }
 
 pub(super) fn tests(lane: &mut Lane) -> Result<(), String> {
@@ -293,14 +338,14 @@ mod tests {
     #[test]
     fn apk_version_requires_an_upgrade_and_a_safe_name() {
         assert_eq!(
-            apk_version("package: name='com.akshaynexus.oneios' versionCode='327' versionName='0.5.198'\n"),
+            apk_version("package: name='com.tsryzenstech.oneios' versionCode='327' versionName='0.5.198'\n"),
             Ok(("0.5.198", 327))
         );
-        for other in ["com.fahadali.oneos", "com.akshaynexus.oneios.probe", "unrelated"] {
+        for other in ["com.fahadali.oneos", "com.akshaynexus.oneios", "com.tsryzenstech.oneios.probe", "unrelated"] {
             assert!(apk_version(&format!("package: name='{other}' versionCode='327' versionName='0.5.198'")).is_err());
         }
-        assert!(apk_version("package: name='com.akshaynexus.oneios' versionCode='143' versionName='0.5.14'").is_err());
-        assert!(apk_version("package: name='com.akshaynexus.oneios' versionCode='327' versionName='../bad'").is_err());
+        assert!(apk_version("package: name='com.tsryzenstech.oneios' versionCode='143' versionName='0.5.14'").is_err());
+        assert!(apk_version("package: name='com.tsryzenstech.oneios' versionCode='327' versionName='../bad'").is_err());
     }
 
     #[test]

@@ -134,7 +134,7 @@ the client does not inherit your shell's PATH.
 
 Run the host tests separately before releasing. `oneios-tool release VERSION --skip-tests --build-only`
 builds and verifies the runtime, OneiOS APK and SAPD kit. It writes `notes.md` and, for the kit, `kit-notes.md`
-in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.akshaynexus.oneios` and produces
+in `out/release-local/VERSION/`. The APK lane checks the full application ID `com.tsryzenstech.oneios` and produces
 `OneiOS-<app-version>-debug.apk` with its SHA-256 checksum. The runtime lane compares all four shared compatibility libraries and `oneios-anisetted` and `oneios-fairplayd`
 in every runtime add-on against the archive-verified kit. A mismatch stops publication even if both
 copies pass their individual signature checks. The runtime includes Hosted
@@ -142,6 +142,12 @@ XNU, iKernel, Gunyah host files, the pinned kernels and guest plug-ins by defaul
 for the optional guest seed. Omit `--build-only` to
 [publish from a build machine](../../docs/releases.md#releasing-from-a-build-machine).
 The terminal shows live per-lane progress. Each lane also writes a log.
+
+`--base ARCHIVE` takes the kernels, Hosted XNU's plug-ins, Gunyah and Reims from upstream's published package, checked
+against its `.sha256`, and refuses when their sources have changed here (`--allow-stale-base` overrides it). `--apk FILE`
+takes an app that Actions built, adds the rootless setup and signs it with the fork's key instead of running Gradle.
+`ONEIOS_SIGNING_PROPERTIES` names the key's properties file (default `secrets/oneios-fork.properties`). See
+[Releasing from this fork](../../docs/releases.md#releasing-from-this-fork).
 
 Use `oneios-tool release VERSION --skip-tests --apk-only --no-kit` to publish just the Android app
 and checksum. Publishing the draft preserves the latest runtime release for existing clients.
@@ -1158,7 +1164,7 @@ leaves the renderer unknown, including on iKernel sessions with a hosted `gpu=2d
 
 **The committed copy at the repo root** (2026-12-03): `devices.json` is the same manifest, committed at the repo root
 so the OneOS app can fetch it from
-`https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` before any runtime is staged (its resolution
+`https://raw.githubusercontent.com/tsryzenstech/OneiOS/main/devices.json` before any runtime is staged (its resolution
 order: this fetch, the app's last-good cached copy, the staged runtime's `lib/devices.json`, the built-in app list).
 It is generated, never edited by hand: `devices.rs`'s
 `the_committed_devices_json_matches_the_table` (`cargo test -p oneios-phone`) fails with the refresh command when the
@@ -3639,8 +3645,8 @@ What each does:
   other key kept) and a manifest for both, through `manifest --stage`. Refused: a file that is not NGPUADD2, one over
   64 MiB, a set whose manifest lists no owner-trust.json. `--remove` deletes the sidecar and its lines. Tested on the
   stand-in phone (`tests/phone/run.sh`, "phone addon"); not run on the phone yet.
-- `switch` reads the versionCode from `dumpsys package com.akshaynexus.oneios`, with `com.fahadali.oneos`
-  as the legacy fallback. `status`, `app version` and `cycle` use the same order. Use `--version-code N`
+- `switch` reads the versionCode from `dumpsys package com.tsryzenstech.oneios`, then upstream's
+  `com.akshaynexus.oneios` and legacy `com.fahadali.oneos`. `status`, `app version` and `cycle` use the same order. Use `--version-code N`
   to override it. A refusal of the preflight (`@@REFUSED ...`) is printed and is exit status 1. If
   `setsid` lets adb go before the script answers, the new `epoch` line of `switch.log` is the proof it started.
 - `return` does nothing when no session is open. Otherwise it notes `return.log`'s length, writes the request,
@@ -4399,7 +4405,7 @@ by themselves).
 ## app
 
 `oneios-tool app [--oneos DIR] [--serial S] CMD` manages the Android app built from
-`akshaynexus/OneOS` branch `oneios`. The new manager (`com.akshaynexus.oneios`) requires a
+this repository's branch `oneos-app`. The manager (`com.tsryzenstech.oneios`) requires a
 [manual install alongside legacy OneOS](../../docs/building.md#install-the-oneios-android-manager)
 (`com.fahadali.oneos`). Keep the old app and grant root to OneiOS separately. The Android classes
 remain in the `com.fahadali.oneos` namespace. Host-tested with fake `adb` and `gh` only.
@@ -4413,7 +4419,7 @@ oneios-tool app version [--no-phone]     # applicationId, versionName, versionCo
 oneios-tool app doctor                   # JDK 21, an Android SDK with platform 37, the GitHub Packages login
 oneios-tool app build [--no-test]        # cd app-android && ./gradlew test assembleFullDebug; then the APK's path, size, sha256, version
 oneios-tool app install [APK]            # adb install -r of the build output (or APK)
-oneios-tool app install --release v0.1.121 [--repo akshaynexus/OneiOS] [--dir out/app]
+oneios-tool app install --release v0.1.130 [--repo tsryzenstech/OneiOS] [--dir out/app]
 oneios-tool app install --release 0.4.86 [--repo akshaynexus/OneOS]   # historical OneOS prerelease
 oneios-tool app stage-scripts            # the fork's oneios_switch.sh, oneios_return.sh and oneios_root.sh into the stage
 oneios-tool app dir                      # the checkout's path alone (for scripts; the suites' fork_dir)
@@ -4467,7 +4473,7 @@ oneios-tool app kb 24B156 [--check] [--repo .]   # one build's pairing files (as
 - `install` prints the APK's size, SHA-256, target package and certificate. It requires root and a closed session.
   It checks for a matching signing certificate **only on the target package** and never uninstalls either manager.
   A local build uses the checkout's application ID. An explicit APK path targets OneiOS.
-- `install --release v0.1.121` uses the exact tag in `akshaynexus/OneiOS`. It requires one
+- `install --release v0.1.130` uses the exact tag in `tsryzenstech/OneiOS`. It requires one
   `OneiOS-<app-version>-debug.apk` because the Android app version and the OneiOS tag are independent.
   Bare `--release 0.4.86` instead targets legacy OneOS and downloads `OneOS-oneios-0.4.86-debug.apk`
   from `akshaynexus/OneOS` tag `oneios-0.4.86`. Both forms accept `--repo OWNER/REPO` and use
@@ -5397,8 +5403,8 @@ oneios-tool sapd native --image IMAGE --root IKERNEL_ROOT --out SCRATCH_DIR [--k
 oneios-tool sapd kit-fetch --out DIR [--release TAG]
                                             #  the app, on the phone: the SAPD kit without a PC. Downloads
                                             #  sapd-kit-<VERSION>.tar.zst and its .sha256 from the release
-                                            #  sapd-kit-<VERSION> of akshaynexus/OneiOS (or the newest sapd-kit-* release
-                                            #  without --release), checks the digest before it unpacks anything, unpacks
+                                            #  sapd-kit-<VERSION> of tsryzenstech/OneiOS (or the newest sapd-kit-* release
+                                            #  without --release; upstream's when the fork has none), checks the digest before it unpacks anything, unpacks
                                             #  only the kit's own files (sapd-ios, lib/*.dylib, oneios-init, oneios-oslog,
                                             #  NOTICE; the zstd stream is read with ruzstd, so the phone needs no zstd
                                             #  program), then fetches Apple's four pinned SAP files from Apple's OS X 10.9

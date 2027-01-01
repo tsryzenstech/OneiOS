@@ -1,8 +1,10 @@
 //! Host-side release orchestration. Component builders still own their build and validation logic.
 mod apk;
+mod base;
 pub(crate) mod notes;
 mod publish;
 mod runtime;
+mod signing;
 
 use clap::Args as ClapArgs;
 use oneios_common::progress::{self, StageTracker};
@@ -17,7 +19,7 @@ use std::thread;
 
 use crate::build_progress::{Mode, PREFIX};
 
-const REPO: &str = "akshaynexus/OneiOS";
+const REPO: &str = oneios_common::repo::REPO;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(ClapArgs, Clone, Debug)]
@@ -37,6 +39,15 @@ pub struct Args {
     /// Skip the separate host and APK unit-test lanes, not asset checks
     #[arg(long)]
     skip_tests: bool,
+    /// Take the unchanged parts (kernels, Metal plug-ins, Reims, Gunyah host) from a published runtime package
+    #[arg(long, value_name = "ARCHIVE", conflicts_with_all = ["apk_only", "no_metal", "metal_rt", "metal_legacy", "gunyah_guest_kit"])]
+    base: Option<PathBuf>,
+    /// Accept a base whose sources changed since it was built
+    #[arg(long, requires = "base")]
+    allow_stale_base: bool,
+    /// Publish this built APK, signed again with the release key, instead of running Gradle
+    #[arg(long, value_name = "FILE", conflicts_with = "runtime_only")]
+    apk: Option<PathBuf>,
     /// Exclude the separate SAPD companion archive
     #[arg(long)]
     no_kit: bool,
@@ -520,12 +531,17 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
     let sha = checked_output(&mut git(root, &["rev-parse", "HEAD"]))?;
     let tag = format!("v{}", args.version);
     if !args.build_only {
+        let origin = checked_output(&mut git(root, &["remote", "get-url", "origin"]))?;
+        if !oneios_common::repo::is_remote_of(&origin, REPO) {
+            return Err(format!("the remote origin is not {REPO}"));
+        }
         git_ok(root, &["fetch", "-q", "origin", "main"])?;
         git_ok(root, &["merge-base", "--is-ancestor", &sha, "refs/remotes/origin/main"])
             .map_err(|_| format!("HEAD {sha} is not on origin/main"))?;
         let login = checked_output(Command::new("gh").args(["api", "user", "--jq", ".login"]))?;
-        if login != "akshaynexus" {
-            return Err("publishing requires gh authenticated as akshaynexus".into());
+        let owner = oneios_common::repo::owner();
+        if login != owner {
+            return Err(format!("publishing requires gh authenticated as {owner}"));
         }
         for candidate in
             std::iter::once(tag.clone()).chain((!args.no_kit).then(|| format!("sapd-kit-{}", args.version)))
@@ -620,10 +636,13 @@ fn kit(lane: &mut Lane, _: &Args, shared_compat: Option<&Path>) -> Result<()> {
 
 #[cfg(unix)]
 fn execute(root: &Path, args: &Args) -> Result<()> {
-    let mut ctx = preflight(root, args)?;
-    progress::set_progress_mode_flags(ctx.mode == Mode::Off, ctx.mode == Mode::Json);
     // Component builders also use shared repo outputs, so lock across versions.
     let _guard = lock(root, "active")?;
+    let mut args = args.clone();
+    let base = base::prepare(root, &mut args)?;
+    let args = &args;
+    let mut ctx = preflight(root, args)?;
+    progress::set_progress_mode_flags(ctx.mode == Mode::Off, ctx.mode == Mode::Json);
     if ctx.out.exists() {
         fs::remove_dir_all(&ctx.out).map_err(|e| format!("clear {}: {e}", ctx.out.display()))?;
     }
@@ -670,15 +689,16 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     let ctx = Arc::new(ctx);
     // Build the signed compatibility shims, oneios-anisetted and oneios-fairplayd once when both runtime and SAPD
     // kit pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
-    let shared_compat = if !args.apk_only && !args.no_metal && args.metal_dir.is_none() && !args.no_kit {
-        let mut compat_lane = Lane::new(ctx.clone(), "compat")?;
-        compat_lane.phase("Build shared compatibility shims, Anisette and FairPlay daemon");
-        let dir = runtime::prepare_compat(&mut compat_lane)?;
-        compat_lane.complete();
-        Some(dir)
-    } else {
-        None
-    };
+    let shared_compat =
+        if !args.apk_only && !args.no_metal && (args.metal_dir.is_none() || base.is_some()) && !args.no_kit {
+            let mut compat_lane = Lane::new(ctx.clone(), "compat")?;
+            compat_lane.phase("Build shared compatibility shims, Anisette and FairPlay daemon");
+            let dir = runtime::prepare_compat(&mut compat_lane)?;
+            compat_lane.complete();
+            Some(dir)
+        } else {
+            None
+        };
     let (sender, receiver) = mpsc::sync_channel::<Result<()>>(1);
     let (mut sender, mut receiver) = (Some(sender), Some(receiver));
     let mut errors = Vec::new();
@@ -698,6 +718,7 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                     let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
                     let shared_compat = shared_compat.clone();
                     let build_reporter = build_reporter.clone();
+                    let base = base.clone();
                     (
                         name,
                         scope.spawn(move || {
@@ -709,7 +730,9 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                                 lane.phase("Starting");
                                 match name {
                                     "gunyah" => runtime::prepare_gunyah(&mut lane, args),
-                                    "runtime" => runtime::run(&mut lane, args, prerequisite, shared_compat),
+                                    "runtime" => {
+                                        runtime::run(&mut lane, args, base.as_ref(), prerequisite, shared_compat)
+                                    }
                                     "apk" => apk::run(&mut lane, args),
                                     "kit" => kit(&mut lane, args, shared_compat.as_deref()),
                                     "tests" => apk::tests(&mut lane),

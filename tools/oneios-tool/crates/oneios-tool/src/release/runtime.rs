@@ -1,4 +1,4 @@
-use super::{Args, Lane};
+use super::{base::Base, Args, Lane};
 use oneios_package::pack;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -9,7 +9,8 @@ use std::{
     process::Command,
 };
 
-const REPO: &str = "akshaynexus/OneiOS";
+/// The pinned kernels are releases of the upstream project.
+const REPO: &str = oneios_common::repo::UPSTREAM;
 const PROFILES: [&str; 3] = ["24B156", "24A446", "24C69"];
 /// Builds that only the Gunyah guest kit carries (currently empty: 24C69 ships a hosted session kernel and add-on too).
 const GUNYAH_ONLY: [&str; 0] = [];
@@ -148,8 +149,11 @@ pub(super) fn validate(root: &Path, args: &Args) -> Result<(), String> {
         return Err("use --build-only for a runtime built with --no-metal".into());
     }
     if !args.build_only {
-        let prebuilt = env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-        check_mac_inputs(root, prebuilt.as_deref(), crate::build_ikernel::resolve_macos_sdk(root).is_ok())?;
+        // A base brings its own macOS guest, and check_package looks at the packed one.
+        if args.base.is_none() {
+            let prebuilt = env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+            check_mac_inputs(root, prebuilt.as_deref(), crate::build_ikernel::resolve_macos_sdk(root).is_ok())?;
+        }
     }
     Ok(())
 }
@@ -399,7 +403,7 @@ fn addon(lane: &mut Lane, dest: &Path, compat: &Path) -> Result<(), String> {
     )
 }
 
-fn allowed_member(name: &str) -> bool {
+pub(super) fn allowed_member(name: &str) -> bool {
     if name.is_empty() || name.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
         return false;
     }
@@ -492,6 +496,7 @@ pub(super) fn prepare_compat(lane: &mut Lane) -> Result<PathBuf, String> {
 pub(super) fn run(
     lane: &mut Lane,
     args: &Args,
+    base: Option<&Base>,
     gunyah_ready: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     shared_compat: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -502,7 +507,10 @@ pub(super) fn run(
     let amd_enabled = !args.no_metal_amd;
     let gunyah_enabled = !args.no_gunyah;
     let loaders_enabled = args.gunyah_loaders || args.gunyah_guest_kit;
-    let (kernel, more_kernels) = kernel_inputs(lane)?;
+    let (kernel, more_kernels) = match base {
+        Some(base) => base.kernels()?,
+        None => kernel_inputs(lane)?,
+    };
     verify_file(&root, "external/virglrenderer/src/drm/drm2kgsl/drm2kgsl_renderer.c", true)
         .map_err(|e| format!("{e}; run scripts/setup/get-references.sh virglrenderer"))?;
 
@@ -518,7 +526,17 @@ pub(super) fn run(
             if guest.join("NativeAdrenoMetal.gpuaddon").is_file() {
                 package_args.push(("METAL_BOOT_ADDON", "1".into()));
             }
-            more_metal = args.metal_more_dir.iter().map(|p| absolute(&root, p)).collect::<Result<_, _>>()?;
+            more_metal = args.metal_more_dir.iter().map(|p| absolute(&root, p)).collect::<Result<Vec<_>, _>>()?;
+            if base.is_some() {
+                // The plug-ins are the base's, but the add-on also carries the shims built from HEAD.
+                let compat = match shared_compat {
+                    Some(dir) => dir,
+                    None => prepare_compat(lane)?,
+                };
+                for dir in std::iter::once(&guest).chain(&more_metal) {
+                    addon(lane, dir, &compat)?;
+                }
+            }
         } else {
             let guest = out.join("guest");
             let mut compat = shared_compat.unwrap_or_else(|| guest.join("compat"));
@@ -617,6 +635,10 @@ pub(super) fn run(
     if let Some(ready) = gunyah_ready {
         lane.phase("Waiting for Gunyah outputs");
         await_gunyah(ready)?;
+    }
+    if let Some(base) = base {
+        package_args.push(("IKERNEL_DIR", super::base::ikernel(lane, base)?));
+        package_args.push(("PACKAGE_BASE_DIR", base.stage()));
     }
     // Construct the command after its producers finish so it gets the current CPU share.
     let mut package = lane.tool(&["build", "package", "--with-ikernel"]);
