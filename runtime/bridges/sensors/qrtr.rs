@@ -208,7 +208,7 @@ impl Socket {
     pub fn recv_many(&self, batch: &mut Batch) -> io::Result<usize> {
         batch.from = [SockaddrQrtr::default(); Batch::PACKETS];
         let mut io = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: MAX_PACKET }; Batch::PACKETS];
-        for (io, room) in io.iter_mut().zip(batch.data.chunks_exact_mut(MAX_PACKET)) {
+        for (io, room) in io.iter_mut().zip(batch.data.as_chunks_mut::<MAX_PACKET>().0) {
             io.iov_base = room.as_mut_ptr().cast();
         }
         // SAFETY: an all-zero mmsghdr is a valid empty one.
