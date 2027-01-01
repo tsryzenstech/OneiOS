@@ -1121,6 +1121,8 @@ in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a chan
   app and of the keyboard, the app switcher and the cover sheet. On an S24 Ultra the
   [Ultra helper](../userland/ultra-island/README.md#screen-corners) lowers that table to the registry's radius, keeps moving
   cards round, and makes the docked keyboard a rectangle inside its own process, InputUI.
+  ikernel inserts the helper into `/Applications/InputUI.app/InputUI` as it does into SpringBoard (`proc.rs`,
+  `wants_ultra_island_dylib`). No other program gets it.
   One UI's overlay for e3q (`framework-res__e3qxxx__auto_generated_rro_product.apk`) gives the S24 Ultra
   `rounded_corner_radius_top` and `_bottom` 2 dp. The value is 2 and never 0: `SBGridLayoutSwitcherModifier`,
   `SBMixedGridSwitcherModifier` and `SBDeckSwitcherModifier` compare it with 0 and then use a home-button phone's card

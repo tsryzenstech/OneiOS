@@ -116,13 +116,14 @@ These methods run where SpringBoard already asks for a radius. The library adds 
 
 **Keyboard.** The keyboard is drawn by `/Applications/InputUI.app/InputUI`, not by SpringBoard or the app. ikernel loads the
 library there too (`wants_ultra_island_dylib`), for one hook:
-`-[UIKBBackdropView _updateCornerRadiiIfNecessaryWithTopRadius:useDeviceCorners:]`. Letters, emoji, dictation and a third-party
-keyboard all lie on this one view. UIKit gives it 27 points at the top and the scene's radius at the bottom. Docked, it now
+`-[UIKBBackdropView _updateCornerRadiiIfNecessaryWithTopRadius:useDeviceCorners:]`. It is the only code in UIKit that gives the docked
+tray its corners. That emoji, dictation and a third-party keyboard lie on the same tray is a conclusion from that,
+not seen. UIKit gives it 27 points at the top and the scene's radius at the bottom. Docked, it now
 gets 0 at all four corners. The floating and the minimized keyboard pass `NO` for device corners and stay round, and so does the
 background of a lone shortcut bar. An app that draws the keyboard in its own process does not have the library: its bottom corners
 get 2 from the scene, its top corners stay at 27.
 
-**Side effects of a small radius** (every caller that computes with it was read). Spotlight's field keeps its lower limit of 8 points. The
+**Side effects of a small radius** (the callers that do arithmetic with it in SpringBoard, UIKit and 37 other UI frameworks). Spotlight's field keeps its lower limit of 8 points. The
 wallpaper gallery's cards get the display's 2 points and so look square.
 
 **The add button** of the Home Screen's editor computes its radius as the display's less 24, without a lower limit. The library
@@ -136,7 +137,7 @@ installed in InputUI` and, at the first keyboard, `oneios-corners: docked keyboa
 
 `oneios-tool phone conf set ikernel-corner-radius=iphone` turns all of it off from the next switch: with 62 in the registry
 there is nothing to lower. With both `ikernel-home-grid=0` and `ikernel-volume-right=0` SpringBoard does not get the library
-settings and keeps the iPhone's corners. Other Ultra models keep them too, until `ikernel-corner-radius` gives them a radius.
+settings and keeps the iPhone's corners, and only the keyboard is square. Other Ultra models keep them too, until `ikernel-corner-radius` gives them a radius.
 **Host-tested, not booted.**
 
 ## Before SpringBoard's main
