@@ -327,6 +327,9 @@ pub struct Settings {
     /// ikernel-camera-ring=1|0 (1): iOS reads camera previews out of the helper's shared ring. 0: every picture is copied
     /// through the camera socket
     pub camera_ring: bool,
+    /// ikernel-camera-warm=1|0 (1): a closed camera stays configured for 0.7 s, for the start that follows a change
+    /// between photo and video. 0: it is closed at once
+    pub camera_warm: bool,
     /// ikernel-jailbreak=0|1 (0): opt-in Procursus rootless /var/jb support (`ONEIOS_IKERNEL_JAILBREAK`)
     pub jailbreak: bool,
     /// ikernel-tweaks=0|1 (0): opt-in ElleKit tweak injection (`ONEIOS_IKERNEL_TWEAKS`; requires ikernel-jailbreak=1)
@@ -378,6 +381,7 @@ const KEYS: &[&str] = &[
     "ikernel-hdr",
     "ikernel-camera-zoom",
     "ikernel-camera-ring",
+    "ikernel-camera-warm",
     "ikernel-jailbreak",
     "ikernel-tweaks",
     "ikernel-hotspot",
@@ -423,6 +427,7 @@ impl Default for Settings {
             hdr: false,
             camera_fused_zoom: None,
             camera_ring: true,
+            camera_warm: true,
             jailbreak: false,
             tweaks: false,
             hotspot: None,
@@ -559,6 +564,7 @@ impl Settings {
                 };
             }
             "ikernel-camera-ring" => self.camera_ring = parse_bool(value)?,
+            "ikernel-camera-warm" => self.camera_warm = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-resident-frames" => self.resident_frames = parse_bool(value)?,
             "ikernel-hint-run-delay" => self.hint_run_delay = parse_bool(value)?,
@@ -635,6 +641,7 @@ impl Settings {
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-camera-zoom" => self.camera_fused_zoom = lower.camera_fused_zoom,
                 "ikernel-camera-ring" => self.camera_ring = lower.camera_ring,
+                "ikernel-camera-warm" => self.camera_warm = lower.camera_warm,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-resident-frames" => self.resident_frames = lower.resident_frames,
                 "ikernel-hint-run-delay" => self.hint_run_delay = lower.hint_run_delay,
@@ -1450,6 +1457,7 @@ mod tests {
         lower.set("ikernel-hdr", "1").unwrap();
         lower.set("ikernel-camera-zoom", "fused").unwrap();
         lower.set("ikernel-camera-ring", "0").unwrap();
+        lower.set("ikernel-camera-warm", "0").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
         lower.set("ikernel-resident-frames", "1").unwrap();
         lower.set("ikernel-hint-run-delay", "1").unwrap();

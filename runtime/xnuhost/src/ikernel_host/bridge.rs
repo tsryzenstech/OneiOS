@@ -94,6 +94,8 @@ pub struct Paths {
     pub camera_fused_zoom: bool,
     /// Previews in the helper's shared ring (`ikernel-camera-ring`)
     pub camera_ring: bool,
+    /// A closed camera stays configured for a moment (`ikernel-camera-warm`)
+    pub camera_warm: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
     pub bt_socket: String,
     /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`, empty to disable in tests)
@@ -171,6 +173,7 @@ impl Default for Paths {
             camera_socket: String::new(),
             camera_fused_zoom: false,
             camera_ring: true,
+            camera_warm: true,
             bt_socket: String::new(),
             brightness_socket: String::new(),
             gnss_socket: String::new(),
@@ -590,7 +593,7 @@ impl Bridge {
             *self.camera.lock().unwrap_or_else(|e| e.into_inner()) = CameraServer::start(
                 self.paths.camera_socket.clone(),
                 helper,
-                ServerOptions::new(self.paths.camera_fused_zoom, self.paths.camera_ring),
+                ServerOptions::new(self.paths.camera_fused_zoom, self.paths.camera_ring, self.paths.camera_warm),
             );
         }
         if let Some(control) = &self.control {

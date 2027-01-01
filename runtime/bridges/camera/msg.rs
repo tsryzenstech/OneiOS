@@ -505,6 +505,9 @@ pub const START_FLAG_FIXED_FPS: u64 = 2;
 /// The reader wants preview pictures the way a 90-degree sensor gives them (iOS's landscape-right). The helper then
 /// turns those of a 270-degree sensor (the front camera) in its one copy, and the reader has nothing to turn.
 pub const START_FLAG_UPRIGHT: u64 = 4;
+/// On a Stop: another start is likely to follow at once (photo to video). The helper stops the capture but keeps the
+/// camera configured for [`crate::core::KEEP_WARM`].
+pub const STOP_FLAG_KEEP: u64 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -666,6 +666,18 @@ pub const SWITCHES: &[Switch] = &[
         part: "ikernel",
         line: false,
         ..text(
+            conf("ikernel-camera-warm", BOOL, "1", None),
+            "iKernel",
+            "Keep the camera ready for a mode change",
+            "1: a camera that iOS closes stays configured for 0.7 s, so that the next start of the same one is quick. \
+             0: it is closed at once.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
             conf("ikernel-camera-ring", BOOL, "1", None),
             "iKernel",
             "Camera previews in shared memory",

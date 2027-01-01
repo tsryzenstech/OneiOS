@@ -400,6 +400,12 @@ impl Camera {
         self.shared.send_capture_change(&Msg::new(Kind::Stop))
     }
 
+    /// The same, when another start is likely at once: the helper keeps the camera configured for a moment
+    /// ([`msg::STOP_FLAG_KEEP`]). An older helper closes it.
+    pub fn stop_for_now(&self) -> Result<(), i32> {
+        self.shared.send_capture_change(&Msg { seq: msg::STOP_FLAG_KEEP, ..Msg::new(Kind::Stop) })
+    }
+
     /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
     pub fn set_torch(&self, role: u32, level_milli: u32) -> Result<(), i32> {
         self.shared.send_capture_change(&Msg { a: role, b: level_milli.min(1000), ..Msg::new(Kind::Torch) })

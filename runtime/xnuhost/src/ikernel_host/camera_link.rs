@@ -1421,11 +1421,13 @@ pub(super) struct ServerOptions {
     fused_zoom: bool,
     /// `ikernel-camera-ring`: previews stay in the helper's ring for a guest that can map it
     ring: bool,
+    /// `ikernel-camera-warm`: the helper keeps a closed camera configured for a moment
+    warm: bool,
 }
 
 impl ServerOptions {
-    pub(super) fn new(fused_zoom: bool, ring: bool) -> Self {
-        Self { fused_zoom, ring, ..Default::default() }
+    pub(super) fn new(fused_zoom: bool, ring: bool, warm: bool) -> Self {
+        Self { fused_zoom, ring, warm, ..Default::default() }
     }
 }
 
@@ -1437,6 +1439,7 @@ impl Default for ServerOptions {
             write_stall_ms: WRITE_STALL_TIMEOUT_MS,
             fused_zoom: false,
             ring: true,
+            warm: true,
         }
     }
 }
@@ -1460,11 +1463,12 @@ impl CameraServer {
         let factory: HelperFactory = Box::new(move || Camera::helper(&helper_path, None));
         let server = Self::start_with_factory(path.clone(), factory, options)?;
         logi!(
-            "ikernel: camera: listening on {} (helper {}, zoom={}, ring={})",
+            "ikernel: camera: listening on {} (helper {}, zoom={}, ring={}, warm={})",
             path,
             helper_for_log,
             if options.fused_zoom { "fused" } else { "lens" },
-            u8::from(options.ring)
+            u8::from(options.ring),
+            u8::from(options.warm)
         );
         Some(server)
     }
@@ -2790,8 +2794,10 @@ fn stream_peer(
     // Account for any in-flight Kind::Start reply (initial or dynamic SelectRole switch) so a delayed Start ack
     // is never mistaken for Stop and never leaks into the next connection.
     let target_seq = before_stop.max(expected_start_seq) + 1;
-    let stop_ok = session.camera.stop().is_ok()
-        && wait_stop_ack(&session.camera, &notify, stop, stopped, target_seq, timeouts.stop_ack_ms);
+    // Photo to video closes and opens the same camera: with `warm` the helper keeps it configured for that.
+    let stopping = if timeouts.warm { session.camera.stop_for_now() } else { session.camera.stop() };
+    let stop_ok =
+        stopping.is_ok() && wait_stop_ack(&session.camera, &notify, stop, stopped, target_seq, timeouts.stop_ack_ms);
     let pid = session.camera.pid();
     session.camera.listen(None);
     if !stop_ok {
