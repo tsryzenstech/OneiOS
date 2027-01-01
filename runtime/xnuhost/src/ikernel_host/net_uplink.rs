@@ -3163,6 +3163,13 @@ fn scan_reuse_window(joined: bool, mode: onebridges::switches::JoinedScan) -> Du
         SCAN_REUSE
     }
 }
+/// A wildcard request this soon after the last one comes from a client that could not use the answer. locationd drops
+/// networks seen before it asked and asks again every 6 s; wifid's own scans are about 35 s apart.
+const SCAN_RETRY: Duration = Duration::from_secs(12);
+/// While such requests last, the radio scans again once the networks are this old, each time later, then as ever
+/// ([`JOINED_SCAN_REUSE`]): Wi-Fi positioning gets a few fresh scans, and traffic is not interrupted for long.
+const RETRY_SCAN_REUSE: [Duration; 4] =
+    [SCAN_REUSE, Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(80)];
 /// The reused scan's SCAN_DONE comes this long after the request (IO80211 marks its scan pending around the ioctl).
 const SCAN_REUSE_DELAY: Duration = Duration::from_millis(20);
 /// A join with no result in this long fails as a timeout (DHCP is after the result).
@@ -3655,9 +3662,19 @@ struct ScanCache {
     /// Keep the latest directed request until a scan actually covers it.
     directed: Option<Vec<u8>>,
     busy: bool,
+    /// The last request, and the radio scans its run of [`SCAN_RETRY`] requests has had (None: no run).
+    asked_at: Option<Instant>,
+    retry_scans: Option<usize>,
 }
 
 impl ScanCache {
+    /// Counts a scan request in, before [`Self::can_reuse`] decides on it.
+    fn note_request(&mut self, now: Instant) {
+        let again = self.asked_at.is_some_and(|t| now.saturating_duration_since(t) < SCAN_RETRY);
+        self.retry_scans = again.then(|| self.retry_scans.unwrap_or(0));
+        self.asked_at = Some(now);
+    }
+
     /// Whether a wildcard scan request at `now` can reuse the last good scan without taking the radio off-channel.
     fn can_reuse(&self, now: Instant, joined: bool, mode: onebridges::switches::JoinedScan) -> bool {
         if self.directed.is_some() || self.good_until.is_none() {
@@ -3667,6 +3684,7 @@ impl ScanCache {
             return true;
         }
         let window = scan_reuse_window(joined, mode);
+        let window = self.retry_scans.and_then(|n| RETRY_SCAN_REUSE.get(n)).map_or(window, |&retry| retry.min(window));
         self.stored_at.is_some_and(|t| now.saturating_duration_since(t) < window)
     }
 
@@ -4021,12 +4039,17 @@ impl Ctl {
                 if ssid.is_some() {
                     cache.directed = ssid;
                 }
+                let now = Instant::now();
+                cache.note_request(now);
                 if cache.busy {
                     return Some((0, Vec::new()));
                 }
                 cache.busy = true;
                 let mode = onebridges::switches::wifi().joined_scan;
-                let reuse = cache.can_reuse(Instant::now(), joined, mode);
+                let reuse = cache.can_reuse(now, joined, mode);
+                if let Some(scans) = cache.retry_scans.as_mut().filter(|_| !reuse) {
+                    *scans += 1;
+                }
                 drop(cache);
                 queue.push_back(if reuse { Cmd::ScanReused } else { Cmd::Scan });
                 drop(queue);
@@ -7679,6 +7702,36 @@ unreachable default dev lo table 254 metric 4278198272\n";
 
         let directed = ScanCache { directed: Some(b"Hidden".to_vec()), ..cache };
         assert!(!directed.can_reuse(now + Duration::from_secs(1), true, JoinedScan::Cache));
+    }
+
+    #[test]
+    fn repeated_requests_get_fresh_scans_at_growing_intervals() {
+        use onebridges::switches::JoinedScan;
+
+        let start = Instant::now();
+        // One request every `period` for ten minutes, on networks already a minute old: when the radio scanned.
+        let scans = |period: u64| {
+            let mut cache =
+                ScanCache { stored_at: Some(start), good_until: Some(start + SCAN_REUSE), ..Default::default() };
+            let mut at = Vec::new();
+            for s in (60..660).step_by(period as usize) {
+                let now = start + Duration::from_secs(s);
+                cache.note_request(now);
+                if !cache.can_reuse(now, true, JoinedScan::Cache) {
+                    if let Some(n) = cache.retry_scans.as_mut() {
+                        *n += 1;
+                    }
+                    cache.stored_at = Some(now);
+                    cache.good_until = Some(now + SCAN_REUSE);
+                    at.push(s);
+                }
+            }
+            at
+        };
+        // locationd: the second request already, then 20, 40 and 80 s later, then the two minutes of any client.
+        assert_eq!(scans(6), [66, 90, 132, 216, 336, 456, 576]);
+        // wifid: as without retries.
+        assert_eq!(scans(35), [130, 270, 410, 550]);
     }
 
     #[test]

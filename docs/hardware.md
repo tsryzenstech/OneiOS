@@ -7069,6 +7069,20 @@ The native 24B156 display bridge reports the swap ID and Mach handoff time throu
 type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
 for the selector contract and lock-screen validation steps. Host-tested only.
 
+### Wi-Fi positioning beside a joined network
+
+locationd positions from Wi-Fi scans while GNSS looks for its first fix, and drops every network last seen before its
+request (`WifiScan, addAps, scan, returned, 7, ... keep, 0, ... stale, 7`). Joined, the host answered its requests
+from networks up to 120 s old (`wifi-joined-scan=cache`), so nearly every one was useless and locationd asked again
+every 6 s for the whole session. A wildcard request within 12 s of the last one now gets a radio scan once the
+networks are 8 s old, then 20, 40 and 80 s, and then the 120 s of every other client (`RETRY_SCAN_REUSE` in
+`runtime/xnuhost/src/ikernel_host/net_uplink.rs`). That is at most four extra scans in a run of requests. wifid's own
+scans, about 35 s apart, stay cached. The age of a network is never changed: a wrong age would give a wrong place.
+
+Host-tested, not booted. The 12 s comes from the requests seen in one day of logs, not from locationd's code. On the
+phone, look for several `wifi control: scan done` lines in the first two minutes of a location session, and `keep` or
+`insert` above 0 in the `addAps` lines of `ioslog`. Apple's positioning service must also know the networks.
+
 ### Native GNSS availability
 
 The [iKernel GPS daemon](userland.md#native-gps-daemon-selection) can serve CoreGPS
