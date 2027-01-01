@@ -10,6 +10,10 @@
 //! Byte 3 opts into RAW16 stills. Tag 3 carries sensor dimensions and the original
 //! Bayer samples, with the rotation for guest-side processing in the sensor metadata.
 //!
+//! Byte 4 says that the guest can read previews out of the helper's ring itself. Once it holds its first frame it gets
+//! the ring's descriptor (tag 5), says whether it could map it ([`OP_RING_MAPPED`]), and from then on a preview that
+//! needs no turning is a 41-byte note of where it lies (tag 4) in place of its pixels. Byte 5 ends the start options.
+//!
 //! Rotation matches Android `SENSOR_ORIENTATION` to iOS landscape-right (`(orientation + 270) % 360`):
 //! - `0°` (standard rear `90°` mount) with `stride == width`: send the ring reader's snapshot without repacking.
 //! - `90°` / `180°` (standard front `270°` mount) / `270°` (or row-padded `stride > width`): parallel multi-threaded
@@ -29,13 +33,13 @@ use onecamera::link::{Camera, Event};
 use onecamera::meta::{CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use onecamera::msg::{CameraControl, ControlState, ManualFocus, MeteringRegion};
 use onecamera::proto::{
-    OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_RAW16, OC_FRAME_BYTES_MAX,
-    OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5, OC_ROLE_ULTRAWIDE,
-    OC_ROLE_WIDE, PREVIEW_LENS_MASK, PREVIEW_LENS_SHIFT,
+    OcCamera, OcFrame, CAM_HELPER_PREVIEW_BYTES_MAX, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FMT_RAW16,
+    OC_FRAME_BYTES_MAX, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX, OC_ROLE_FRONT, OC_ROLE_TELE3, OC_ROLE_TELE5,
+    OC_ROLE_ULTRAWIDE, OC_ROLE_WIDE, PREVIEW_LENS_MASK, PREVIEW_LENS_SHIFT,
 };
 #[cfg(test)]
 use onecamera::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
-use onecamera::ring::ReadError;
+use onecamera::ring::{Place, ReadError};
 use xh_core::{loge, logi};
 
 pub const MODE_BACK: u8 = 5;
@@ -49,6 +53,13 @@ pub const CMD_STILL: u8 = 1;
 // receive the tag 2 record before a preview whose sensor state changed.
 const CMD_FEEDBACK: u8 = 2;
 const CMD_RAW_STILL: u8 = 3;
+/// The guest can map the helper's ring. Sent before every other option.
+const CMD_RING: u8 = 4;
+/// The guest has sent all its start options.
+const CMD_OPTIONS_END: u8 = 5;
+/// Records to the guest: a preview left in the ring, and the ring itself.
+const TAG_IN_RING: u8 = 4;
+const TAG_RING: u8 = 5;
 const START_OPTIONS_WINDOW: Duration = Duration::from_millis(40);
 pub const OP_SELECT_ROLE: u8 = 0x10;
 pub const OP_AF_MODE: u8 = 0x14;
@@ -71,8 +82,14 @@ pub const OP_FOCUS_POSITION: u8 = 0x23;
 pub const OP_RAW_RENDERED: u8 = 0x24;
 /// Optional pre-start requested frame rate `[fps: u32 LE]`.
 pub const OP_SET_FPS: u8 = 0x25;
+/// Answer to the ring's descriptor: 1 mapped, 0 not (the pixels go on over the socket).
+pub const OP_RING_MAPPED: u8 = 0x26;
+/// The frame of this HAL time was just handed to iOS's graph `[ts_ns: u64 LE]`, about once a second.
+pub const OP_DELIVERED: u8 = 0x27;
 
 const MAX_CTRL_PAYLOAD: usize = 64;
+/// Commands taken from the socket in one go.
+const MAX_BATCH: usize = 64;
 const DEFAULT_W: u32 = 1920;
 const DEFAULT_H: u32 = 1080;
 const DEFAULT_FPS: u32 = 30;
@@ -103,6 +120,11 @@ pub enum GuestCommand {
     SetSize(u32, u32),
     /// Guest-requested preview frame rate in frames per second.
     SetFps(u32),
+    /// The guest can map the ring (see [`CMD_RING`]).
+    Ring,
+    OptionsEnd,
+    RingMapped(bool),
+    Delivered(u64),
 }
 
 /// Stateful stream parser for mixed legacy 1-byte shutter (`0x01`) and extended length-prefixed
@@ -118,30 +140,42 @@ impl ControlStreamParser {
     // iKernel sends the mode before open() returns in the guest. A warm helper
     // can be ready before the provider sends its first options. Bound the wait
     // from the selector, including helper setup, and keep Stop interruptible.
+    //
+    // A provider that says when its options end is waited for until then: an option read after Start costs a
+    // second opening of the camera. The others get the one read they always had.
     fn initial_batch(&mut self, fd: RawFd, stop: RawFd, opened: Instant, out: &mut Vec<GuestCommand>) -> bool {
-        let left = START_OPTIONS_WINDOW.saturating_sub(opened.elapsed());
-        if !left.is_zero() {
-            let mut fds = [
-                libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
-            ];
-            // SAFETY: two valid stack descriptors, with a single bounded wait.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, left.as_millis() as i32) };
-            if fds[1].revents != 0 || (rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+        loop {
+            let left = START_OPTIONS_WINDOW.saturating_sub(opened.elapsed()).as_millis() as i32;
+            let mut ready = 0;
+            if left > 0 {
+                let mut fds = [
+                    libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: stop, events: libc::POLLIN, revents: 0 },
+                ];
+                // SAFETY: two valid stack descriptors, with a bounded wait.
+                ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, left) };
+                if fds[1].revents != 0 || (ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted)
+                {
+                    return false;
+                }
+            }
+            if !self.read_batch(fd, out) {
                 return false;
             }
+            let more = out.contains(&GuestCommand::Ring) && !out.contains(&GuestCommand::OptionsEnd);
+            if ready == 0 || !more || out.len() >= MAX_BATCH {
+                return true;
+            }
         }
-        self.read_batch(fd, out)
     }
 
     // Each byte can finish at most one command. Leave excess bytes in the
     // level-triggered socket and retain only the current partial payload.
     fn read_batch(&mut self, fd: RawFd, out: &mut Vec<GuestCommand>) -> bool {
-        const MAX_COMMANDS: usize = 64;
-        let mut buf = [0u8; MAX_COMMANDS];
+        let mut buf = [0u8; MAX_BATCH];
         let mut remaining = 4096usize;
-        while remaining > 0 && out.len() < MAX_COMMANDS {
-            let size = remaining.min(MAX_COMMANDS - out.len());
+        while remaining > 0 && out.len() < MAX_BATCH {
+            let size = remaining.min(MAX_BATCH - out.len());
             // SAFETY: size never exceeds the writable buffer.
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), size, libc::MSG_DONTWAIT) };
             if n < 0 {
@@ -168,6 +202,10 @@ impl ControlStreamParser {
                         out.push(GuestCommand::Feedback);
                     } else if b == CMD_RAW_STILL {
                         out.push(GuestCommand::RawStill);
+                    } else if b == CMD_RING {
+                        out.push(GuestCommand::Ring);
+                    } else if b == CMD_OPTIONS_END {
+                        out.push(GuestCommand::OptionsEnd);
                     } else if b >= 0x10 {
                         self.opcode = Some(b);
                         self.expected_len = None;
@@ -273,6 +311,8 @@ fn decode_extended_command(opcode: u8, payload: &[u8]) -> Option<GuestCommand> {
         OP_TORCH_LEVEL if payload.len() == 4 => Some(GuestCommand::Torch(read_u32_le(payload, 0).min(1000))),
         OP_RESET_CONTROLS if payload.is_empty() => Some(GuestCommand::Control(CameraControl::Reset)),
         OP_RAW_RENDERED if payload.len() == 1 && payload[0] <= 4 => Some(GuestCommand::RawRendered(payload[0])),
+        OP_RING_MAPPED if payload.len() == 1 => Some(GuestCommand::RingMapped(payload[0] == 1)),
+        OP_DELIVERED if payload.len() == 8 => Some(GuestCommand::Delivered(read_i64_le(payload, 0) as u64)),
         OP_SET_SIZE if payload.len() == 8 => {
             let w = read_u32_le(payload, 0);
             let h = read_u32_le(payload, 4);
@@ -386,6 +426,118 @@ fn same_uid(fd: RawFd) -> bool {
     }
 }
 
+/// How old a frame with this HAL time is now. Camera HALs stamp with the boot clock, or the monotonic one: the one
+/// that gives the smaller age that makes sense.
+fn frame_age(ts_ns: u64) -> Option<Duration> {
+    [libc::CLOCK_MONOTONIC, libc::CLOCK_BOOTTIME]
+        .into_iter()
+        .filter_map(|clock| {
+            let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: clock_gettime fills `now`.
+            let ok = unsafe { libc::clock_gettime(clock, &mut now) } == 0;
+            let ns = (now.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(now.tv_nsec as u64);
+            ok.then(|| ns.checked_sub(ts_ns)).flatten()
+        })
+        .map(Duration::from_nanos)
+        .filter(|age| *age < Duration::from_secs(10))
+        .min()
+}
+
+#[derive(Default)]
+struct Mean {
+    sum: Duration,
+    worst: Duration,
+    count: u32,
+}
+
+impl Mean {
+    fn add(&mut self, value: Duration) {
+        self.sum += value;
+        self.worst = self.worst.max(value);
+        self.count += 1;
+    }
+}
+
+impl std::fmt::Display for Mean {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.count == 0 {
+            return f.write_str("?");
+        }
+        write!(f, "{} ms (worst {})", (self.sum / self.count).as_millis(), self.worst.as_millis())
+    }
+}
+
+/// The viewfinder's delay, one log line every [`DELAY_PERIOD`] and one at the end: from the sensor's time stamp to this
+/// server sending the frame, and to the guest having handed it to iOS's graph.
+struct Delay {
+    since: Instant,
+    last_sequence: u64,
+    frames: u32,
+    skipped: u64,
+    in_ring: u32,
+    here: Mean,
+    graph: Mean,
+}
+
+const DELAY_PERIOD: Duration = Duration::from_secs(10);
+
+impl Delay {
+    fn new(last_sequence: u64) -> Self {
+        Self {
+            since: Instant::now(),
+            last_sequence,
+            frames: 0,
+            skipped: 0,
+            in_ring: 0,
+            here: Mean::default(),
+            graph: Mean::default(),
+        }
+    }
+
+    fn sent(&mut self, frame: &OcFrame, in_ring: bool) {
+        if self.last_sequence != 0 {
+            self.skipped += frame.sequence.saturating_sub(self.last_sequence + 1);
+        }
+        self.last_sequence = frame.sequence;
+        self.frames += 1;
+        self.in_ring += u32::from(in_ring);
+        if let Some(age) = frame_age(frame.timestamp_ns) {
+            self.here.add(age);
+        }
+        if self.since.elapsed() >= DELAY_PERIOD {
+            self.report(frame);
+        }
+    }
+
+    fn report(&mut self, frame: &OcFrame) {
+        if self.frames == 0 {
+            return;
+        }
+        logi!(
+            "ikernel: camera: delay {}x{}: {:.1} fps, sensor -> host {}, -> graph {}; {} skipped, {} of {} in the ring",
+            frame.width,
+            frame.height,
+            f64::from(self.frames) / self.since.elapsed().as_secs_f64().max(0.001),
+            self.here,
+            self.graph,
+            self.skipped,
+            self.in_ring,
+            self.frames
+        );
+        *self = Self::new(self.last_sequence);
+    }
+}
+
+/// Whether previews go to the guest as pixels or as places in the ring it has mapped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RingUse {
+    /// The guest never asked, could not map it, or has its answer pending.
+    No,
+    /// Hand it over after the next frame; `true` with the descriptor, `false` only to say that there is none.
+    Offer(bool),
+    Mapped,
+}
+
 /// Non-blocking, framing-preserving stream transmitter for `camera.sock`.
 ///
 /// Keep the current frame in its original buffer until the guest drains it. The
@@ -394,6 +546,7 @@ fn same_uid(fd: RawFd) -> bool {
 /// frames while controls, camera switches and shutdown remain responsive.
 struct StreamTx {
     feedback: bool,
+    ring: RingUse,
     raw_still: bool,
     fused_zoom: bool,
     sending_raw: bool,
@@ -413,6 +566,7 @@ impl StreamTx {
         Self {
             prefix: Vec::with_capacity(16 + 6 + HEADER_LEN),
             feedback: false,
+            ring: RingUse::No,
             raw_still: false,
             fused_zoom: false,
             sending_raw: false,
@@ -484,6 +638,73 @@ impl StreamTx {
         }
     }
 
+    fn push_feedback(&mut self, frame: &OcFrame) {
+        if !self.feedback {
+            return;
+        }
+        let last = self.last_feedback.map(|(role, _)| role);
+        let current = delivered_lens(frame.role, frame.reserved[1], self.fused_zoom, last);
+        if self.last_feedback != Some(current) {
+            self.prefix.extend_from_slice(&[2, current.0 as u8]);
+            self.prefix.extend_from_slice(&current.1.to_le_bytes());
+            self.last_feedback = Some(current);
+        }
+    }
+
+    /// Hands the ring over if that is due, in a message of its own: a descriptor comes with the first byte read from
+    /// its message. Nothing else may be in flight. Without room in the socket it is due again at the next frame.
+    fn offer_ring(&mut self, fd: RawFd, camera: &Camera) -> Result<(), ()> {
+        let RingUse::Offer(with_ring) = self.ring else { return Ok(()) };
+        let shared = with_ring.then(|| camera.share_ring()).flatten();
+        let size = shared.as_ref().map_or(0, |(_, size)| *size);
+        let mut record = [0u8; 9];
+        record[0] = TAG_RING;
+        record[1..].copy_from_slice(&size.to_le_bytes());
+        let mut iov = libc::iovec { iov_base: record.as_mut_ptr().cast(), iov_len: record.len() };
+        let mut control = [0u64; 4];
+        // SAFETY: a zeroed msghdr has no optional address or ancillary data.
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        if let Some((ring, _)) = &shared {
+            hdr.msg_control = control.as_mut_ptr().cast();
+            // SAFETY: CMSG_* compute inside `control`, whose 32 aligned bytes hold one header and one int.
+            unsafe {
+                hdr.msg_controllen = libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as _;
+                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+                libc::CMSG_DATA(cmsg).cast::<RawFd>().write_unaligned(ring.as_raw_fd());
+            }
+        }
+        // SAFETY: the record, the control block and the ring's descriptor stay live during the nonblocking send.
+        let n = unsafe { libc::sendmsg(fd, &hdr, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+        if n == record.len() as isize {
+            self.ring = RingUse::No; // until the guest says that it mapped it
+            return Ok(());
+        }
+        let retry = n < 0
+            && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock);
+        retry.then_some(()).ok_or(())
+    }
+
+    /// A preview that stays in the ring: its feedback, and where it is.
+    fn send_place(&mut self, fd: RawFd, frame: &OcFrame, place: Place, ts_ns: u64) -> Result<(), ()> {
+        self.push_feedback(frame);
+        self.prefix.push(TAG_IN_RING);
+        for word in [ts_ns, place.offset, frame.sequence] {
+            self.prefix.extend_from_slice(&word.to_le_bytes());
+        }
+        for word in [place.lock, frame.width, frame.height, 0] {
+            self.prefix.extend_from_slice(&word.to_le_bytes());
+        }
+        self.packed = false;
+        self.bytes = 0;
+        self.last_progress = Instant::now();
+        self.flush(fd)
+    }
+
     fn send_frame(&mut self, fd: RawFd, frame: &OcFrame, tag: u8, ts_ns: u64, target: (u32, u32)) -> Result<(), ()> {
         let rotation = sensor_to_guest_rotation(frame.orientation);
         if frame.format == OC_FMT_RAW16 {
@@ -513,14 +734,8 @@ impl StreamTx {
         let dims = rotated_dimensions(frame.width, frame.height, rotation);
         let used = (frame.bytes as usize).min(self.raw.len());
         let tight = frame.width as usize * frame.height as usize * 3 / 2;
-        if tag == 0 && self.feedback {
-            let last = self.last_feedback.map(|(role, _)| role);
-            let current = delivered_lens(frame.role, frame.reserved[1], self.fused_zoom, last);
-            if self.last_feedback != Some(current) {
-                self.prefix.extend_from_slice(&[2, current.0 as u8]);
-                self.prefix.extend_from_slice(&current.1.to_le_bytes());
-                self.last_feedback = Some(current);
-            }
+        if tag == 0 {
+            self.push_feedback(frame);
         }
         if dims == target && rotation == 0 && frame.stride == frame.width && used >= tight && tight > 0 {
             self.prefix.push(tag);
@@ -1198,12 +1413,22 @@ impl SharedCamera {
 }
 
 #[derive(Clone, Copy)]
-struct ServerOptions {
+pub(super) struct ServerOptions {
     start_ack_ms: i32,
     stop_ack_ms: i32,
     write_stall_ms: i32,
     /// `ikernel-camera-zoom=fused`
     fused_zoom: bool,
+    /// `ikernel-camera-ring`: previews stay in the helper's ring for a guest that can map it
+    ring: bool,
+    /// `ikernel-camera-warm`: the helper keeps a closed camera configured for a moment
+    warm: bool,
+}
+
+impl ServerOptions {
+    pub(super) fn new(fused_zoom: bool, ring: bool, warm: bool) -> Self {
+        Self { fused_zoom, ring, warm, ..Default::default() }
+    }
 }
 
 impl Default for ServerOptions {
@@ -1213,6 +1438,8 @@ impl Default for ServerOptions {
             stop_ack_ms: STOP_ACK_TIMEOUT_MS,
             write_stall_ms: WRITE_STALL_TIMEOUT_MS,
             fused_zoom: false,
+            ring: true,
+            warm: true,
         }
     }
 }
@@ -1227,20 +1454,21 @@ pub struct CameraServer {
 }
 
 impl CameraServer {
-    pub fn start(path: String, helper_path: String, fused_zoom: bool) -> Option<Self> {
+    pub(super) fn start(path: String, helper_path: String, options: ServerOptions) -> Option<Self> {
         if !std::path::Path::new(&helper_path).is_file() {
             logi!("ikernel: camera: helper {} not present (camera.sock disabled)", helper_path);
             return None;
         }
         let helper_for_log = helper_path.clone();
         let factory: HelperFactory = Box::new(move || Camera::helper(&helper_path, None));
-        let server =
-            Self::start_with_factory(path.clone(), factory, ServerOptions { fused_zoom, ..Default::default() })?;
+        let server = Self::start_with_factory(path.clone(), factory, options)?;
         logi!(
-            "ikernel: camera: listening on {} (helper {}, zoom={})",
+            "ikernel: camera: listening on {} (helper {}, zoom={}, ring={}, warm={})",
             path,
             helper_for_log,
-            if fused_zoom { "fused" } else { "lens" }
+            if options.fused_zoom { "fused" } else { "lens" },
+            u8::from(options.ring),
+            u8::from(options.warm)
         );
         Some(server)
     }
@@ -1741,6 +1969,7 @@ fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
         wake_fd,
     });
     let notify_cb = notify.clone();
+    session.camera.set_upright(true);
     session.camera.listen(Some(Arc::new(move |ev| {
         match ev {
             Event::Frame => notify_cb.frame_ready.store(true, Ordering::Release),
@@ -1803,6 +2032,7 @@ fn stream_peer(
     let mut initial_stills = 0u32;
     let mut feedback = false;
     let mut raw_still = false;
+    let mut ring = RingUse::No;
     for cmd in initial_cmds {
         match cmd {
             GuestCommand::SelectRole(r) => {
@@ -1821,7 +2051,12 @@ fn stream_peer(
             GuestCommand::Still => initial_stills = initial_stills.saturating_add(1),
             GuestCommand::Feedback => feedback = true,
             GuestCommand::RawStill => raw_still = raw_allowed,
-            GuestCommand::RawRendered(_) => {} // No still delivered on this connection yet.
+            GuestCommand::Ring => ring = RingUse::Offer(timeouts.ring),
+            // Nothing was delivered on this connection yet.
+            GuestCommand::RawRendered(_)
+            | GuestCommand::OptionsEnd
+            | GuestCommand::RingMapped(_)
+            | GuestCommand::Delivered(_) => {}
         }
     }
     let Some((mut role, mut req_w, mut req_h, default_orientation)) = selected else {
@@ -1888,6 +2123,8 @@ fn stream_peer(
     let mut still_frame = OcFrame::default();
     let mut tx = StreamTx::new();
     tx.feedback = feedback;
+    tx.ring = ring;
+    let mut delay = Delay::new(0);
     tx.raw_still = raw_still;
     tx.fused_zoom = timeouts.fused_zoom;
     let mut last_preview_ts_ns = 0u64;
@@ -2114,6 +2351,20 @@ fn stream_peer(
             for cmd in cmds.drain(..) {
                 match cmd {
                     GuestCommand::Feedback => tx.feedback = true,
+                    GuestCommand::Ring => tx.ring = RingUse::Offer(timeouts.ring),
+                    GuestCommand::OptionsEnd => {}
+                    GuestCommand::RingMapped(ok) => {
+                        logi!(
+                            "ikernel: camera: previews {}",
+                            if ok { "stay in the ring" } else { "go over the socket" }
+                        );
+                        tx.ring = if ok && timeouts.ring { RingUse::Mapped } else { RingUse::No };
+                    }
+                    GuestCommand::Delivered(ts_ns) => {
+                        if let Some(age) = frame_age(ts_ns) {
+                            delay.graph.add(age);
+                        }
+                    }
                     // A late opt-in applies at the next lens open. Do not interrupt preview.
                     GuestCommand::RawStill => tx.raw_still = raw_allowed,
                     GuestCommand::RawRendered(status) => {
@@ -2384,6 +2635,9 @@ fn stream_peer(
         if tx.is_busy() {
             continue;
         }
+        if header_sent && tx.offer_ring(peer.as_raw_fd(), session.camera.as_ref()).is_err() {
+            break;
+        }
         // Deliver any completed dedicated still frame matched by request tag before preview frames.
         if stream_started && header_sent && notify.still_ready.swap(false, Ordering::AcqRel) {
             if tx.read_still(&session.camera, role, &mut still_frame).is_ok()
@@ -2416,6 +2670,28 @@ fn stream_peer(
                 // Wait for Kind::State so negotiated still dimensions are known before emitting the header.
                 notify.frame_ready.store(true, Ordering::Release);
                 continue;
+            }
+            if header_sent && tx.ring == RingUse::Mapped && fallback_still_pending == 0 {
+                let fits = |f: &OcFrame| {
+                    f.status == 0
+                        && f.format == OC_FMT_NV12
+                        && (f.width, f.height) == header_prev_dims
+                        && f.stride == f.width
+                        && u64::from(f.bytes) == u64::from(f.width) * u64::from(f.height) * 3 / 2
+                        && sensor_to_guest_rotation(f.orientation) == 0
+                };
+                match session.camera.frame_in_place(role, &mut frame, fits) {
+                    Ok(Some(place)) => {
+                        let ts_ns = monotonic_frame_ts(frame.timestamp_ns, &mut last_preview_ts_ns);
+                        if tx.send_place(peer.as_raw_fd(), &frame, place, ts_ns).is_err() {
+                            break;
+                        }
+                        delay.sent(&frame, true);
+                        continue;
+                    }
+                    Ok(None) => {} // it has to be turned, packed or scaled: a copy
+                    Err(_) => continue,
+                }
             }
             let read_valid =
                 tx.read_preview(&session.camera, role, &mut frame).is_ok() && frame.status == 0 && frame.bytes > 0;
@@ -2451,7 +2727,8 @@ fn stream_peer(
             header_wait = None;
         }
         if !header_sent {
-            active_rotation = sensor_to_guest_rotation(frame.orientation);
+            // Metering goes by the sensor, the picture by what the helper has left to turn.
+            active_rotation = sensor_to_guest_rotation(frame.preview_mount());
             let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw {
                 rotated_dimensions(req_w, req_h, active_rotation)
             } else {
@@ -2475,16 +2752,17 @@ fn stream_peer(
             header_deadline = None;
             candidate_frame = None;
             logi!(
-                "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{})",
+                "ikernel: camera: role {} streaming {}x{} NV12 (sensor {}°, rotate {}° -> preview {}x{}, still {}x{}), {} ms after the open",
                 role,
                 frame.width,
                 frame.height,
-                frame.orientation,
-                active_rotation,
+                frame.preview_mount(),
+                sensor_to_guest_rotation(frame.orientation),
                 out_w,
                 out_h,
                 still_out_w,
-                still_out_h
+                still_out_h,
+                opened.elapsed().as_millis()
             );
         }
         let tag = if fallback_still_pending > 0 {
@@ -2501,7 +2779,9 @@ fn stream_peer(
         if tx.send_frame(peer.as_raw_fd(), &frame, tag, ts_ns, target_dims).is_err() {
             break;
         }
+        delay.sent(&frame, false);
     }
+    delay.report(&frame);
 
     // Stop Android camera capture and wait for helper's stop acknowledgement before reusing or closing so
     // HAL/NDK releases the device cleanly before a Back <-> Front switch or return to One UI. If the helper
@@ -2514,8 +2794,10 @@ fn stream_peer(
     // Account for any in-flight Kind::Start reply (initial or dynamic SelectRole switch) so a delayed Start ack
     // is never mistaken for Stop and never leaks into the next connection.
     let target_seq = before_stop.max(expected_start_seq) + 1;
-    let stop_ok = session.camera.stop().is_ok()
-        && wait_stop_ack(&session.camera, &notify, stop, stopped, target_seq, timeouts.stop_ack_ms);
+    // Photo to video closes and opens the same camera: with `warm` the helper keeps it configured for that.
+    let stopping = if timeouts.warm { session.camera.stop_for_now() } else { session.camera.stop() };
+    let stop_ok =
+        stopping.is_ok() && wait_stop_ack(&session.camera, &notify, stop, stopped, target_seq, timeouts.stop_ack_ms);
     let pid = session.camera.pid();
     session.camera.listen(None);
     if !stop_ok {
@@ -3234,6 +3516,7 @@ mod tests {
                         } else {
                             None
                         };
+                        core.set_upright(m.seq & msg::START_FLAG_UPRIGHT != 0);
                         let rc = match core.by_role(m.a) {
                             Some(i) => core.start_with_still(i, m.b as i32, m.c as i32, m.d as i32, still),
                             None => Err(libc::ENODEV),
@@ -3540,7 +3823,7 @@ mod tests {
                 start_ack_ms: 150,
                 stop_ack_ms: 150,
                 write_stall_ms: WRITE_STALL_TIMEOUT_MS,
-                fused_zoom: false,
+                ..Default::default()
             },
         )
         .expect("start CameraServer");
@@ -3602,7 +3885,7 @@ mod tests {
                 start_ack_ms: 150,
                 stop_ack_ms: 150,
                 write_stall_ms: WRITE_STALL_TIMEOUT_MS,
-                fused_zoom: false,
+                ..Default::default()
             },
         )
         .expect("start CameraServer");
@@ -3657,7 +3940,7 @@ mod tests {
                 start_ack_ms: 150,
                 stop_ack_ms: 150,
                 write_stall_ms: WRITE_STALL_TIMEOUT_MS,
-                fused_zoom: false,
+                ..Default::default()
             },
         )
         .expect("start CameraServer");
@@ -3969,6 +4252,135 @@ mod tests {
             assert!(!ControlStreamParser::default().read_batch(rx.as_raw_fd(), &mut cmds));
             assert!(cmds.is_empty());
         }
+    }
+
+    /// Plays the guest's pump: options in two pieces, the ring mapped and answered, pictures read in place.
+    #[test]
+    fn previews_stay_in_the_ring_for_a_guest_that_maps_it() {
+        use std::io::{Read, Write};
+        for (case, mode, ring, answer) in [
+            ("rear", MODE_BACK, true, 1u8),
+            ("front", MODE_FRONT, true, 1),
+            ("refused", MODE_BACK, true, 0),
+            ("off", MODE_BACK, false, 0),
+        ] {
+            let path = format!("/tmp/oneios-cam-link-test-{}-ring-{case}.sock", std::process::id());
+            let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (handles, spawns) = (joins.clone(), Arc::new(AtomicU64::new(0)));
+            let mut server = CameraServer::start_with_factory(
+                path.clone(),
+                Box::new(move || spawn_inproc_helper(false, spawns.clone(), Arc::default(), handles.clone())),
+                ServerOptions { ring, ..Default::default() },
+            )
+            .unwrap();
+            let mut client = connect_unix_client(&path);
+            client.write_all(&[mode, CMD_RING]).unwrap();
+            let mut size = vec![OP_SET_SIZE, 8];
+            size.extend_from_slice(&1280u32.to_le_bytes());
+            size.extend_from_slice(&720u32.to_le_bytes());
+            size.push(CMD_OPTIONS_END);
+            client.write_all(&size).unwrap();
+            let mut header = [0u8; 16];
+            client.read_exact(&mut header).unwrap();
+            assert_eq!((read_u32_le(&header, 0), read_u32_le(&header, 4)), (1280, 720), "{case}");
+
+            let mut pixels = vec![0u8; 8 + 1280 * 720 * 3 / 2];
+            let mut map: Option<(usize, usize)> = None;
+            let (mut copied, mut in_place, mut last) = (0, 0, 0u64);
+            while in_place < 5 && copied < 40 {
+                let mut tag = [0u8; 1];
+                let packet = recv_with_fds(client.as_fd(), &mut tag, 1, 0).unwrap();
+                assert_eq!(packet.length, 1, "{case}");
+                match tag[0] {
+                    0 => {
+                        client.read_exact(&mut pixels).unwrap();
+                        last = u64::from_le_bytes(pixels[..8].try_into().unwrap());
+                        copied += 1;
+                    }
+                    TAG_RING => {
+                        let mut bytes = [0u8; 8];
+                        client.read_exact(&mut bytes).unwrap();
+                        let length = u64::from_le_bytes(bytes) as usize;
+                        assert_eq!((packet.fds.len(), length != 0), (usize::from(ring), ring), "{case}");
+                        if let Some(fd) = packet.fds.first() {
+                            // SAFETY: a fresh read-only mapping of the ring's preview part; checked below.
+                            let at = unsafe {
+                                libc::mmap(
+                                    std::ptr::null_mut(),
+                                    length,
+                                    libc::PROT_READ,
+                                    libc::MAP_SHARED,
+                                    fd.as_raw_fd(),
+                                    0,
+                                )
+                            };
+                            assert_ne!(at, libc::MAP_FAILED);
+                            map = Some((at as usize, length));
+                        }
+                        client.write_all(&[OP_RING_MAPPED, 1, answer]).unwrap();
+                    }
+                    TAG_IN_RING => {
+                        let mut record = [0u8; 40];
+                        client.read_exact(&mut record).unwrap();
+                        let word = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+                        let (ts, offset) = (word(0), word(8) as usize);
+                        assert!(ts > last, "{case}");
+                        last = ts;
+                        assert_eq!((read_u32_le(&record, 28), read_u32_le(&record, 32)), (1280, 720));
+                        let (at, length) = map.unwrap();
+                        assert!(offset.is_multiple_of(4096) && offset + pixels.len() - 8 <= length);
+                        // SAFETY: the lock lies one page before the picture, inside the live mapping.
+                        let lock = unsafe { ((at + offset - 4096) as *const u32).read_volatile() };
+                        assert!(lock >= read_u32_le(&record, 24), "{case}");
+                        in_place += 1;
+                        let mut done = vec![OP_DELIVERED, 8];
+                        done.extend_from_slice(&ts.to_le_bytes());
+                        client.write_all(&done).unwrap();
+                    }
+                    other => panic!("{case}: tag {other}"),
+                }
+            }
+            assert_eq!(in_place >= 5, answer == 1, "{case}: {copied} copied");
+            if let Some((at, length)) = map {
+                // SAFETY: the mapping made above, unmapped once.
+                unsafe { libc::munmap(at as *mut _, length) };
+            }
+            drop(client);
+            server.stop();
+            for h in joins.lock().unwrap().drain(..) {
+                h.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn start_options_are_read_to_their_end_only_when_one_was_promised() {
+        use std::io::Write;
+        let stop = new_eventfd().unwrap();
+        let (mut guest, host) = std::os::unix::net::UnixStream::pair().unwrap();
+        guest.write_all(&[CMD_RING]).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            guest.write_all(&[OP_SET_FPS, 4, 30, 0, 0, 0, CMD_OPTIONS_END]).unwrap();
+            guest
+        });
+        let mut out = Vec::new();
+        let opened = Instant::now() + Duration::from_secs(1); // no time limit in the way
+        assert!(ControlStreamParser::default().initial_batch(host.as_raw_fd(), stop.as_raw_fd(), opened, &mut out));
+        assert_eq!(out, [GuestCommand::Ring, GuestCommand::SetFps(30), GuestCommand::OptionsEnd]);
+        let mut guest = writer.join().unwrap();
+        // An older provider makes no promise: what is there is all.
+        guest.write_all(&[CMD_RAW_STILL, CMD_FEEDBACK]).unwrap();
+        out.clear();
+        assert!(ControlStreamParser::default().initial_batch(host.as_raw_fd(), stop.as_raw_fd(), opened, &mut out));
+        assert_eq!(out, [GuestCommand::RawStill, GuestCommand::Feedback]);
+    }
+
+    #[test]
+    fn a_frame_age_ignores_the_clock_that_makes_no_sense() {
+        let age = frame_age(monotonic_now_ns() - 50_000_000).unwrap();
+        assert!(age >= Duration::from_millis(50) && age < Duration::from_secs(1));
+        assert_eq!(frame_age(1).is_some_and(|age| age >= Duration::from_secs(10)), false);
     }
 
     #[test]
@@ -4288,7 +4700,7 @@ mod tests {
                     None,
                 )
             }),
-            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 3_000, fused_zoom: false },
+            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 3_000, ..Default::default() },
         )
         .expect("start CameraServer");
 
@@ -4361,7 +4773,7 @@ mod tests {
         let mut server = CameraServer::start_with_factory(
             sock_path.clone(),
             Box::new(move || spawn_inproc_helper(false, spawns_f.clone(), live_f.clone(), joins_f.clone())),
-            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 150, fused_zoom: false },
+            ServerOptions { start_ack_ms: 5_000, stop_ack_ms: 2_000, write_stall_ms: 150, ..Default::default() },
         )
         .expect("start CameraServer");
 

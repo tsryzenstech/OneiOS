@@ -7471,6 +7471,56 @@ play back the saved file and switch front and back. Compare the selected
 guest format, the host's starting role, dimensions and rate, and the
 streaming acknowledgement. Check telephoto stills separately.
 
+### Camera delay (2027-01-01; host-tested, not booted)
+
+**The viewfinder's frame times.** The guest's pump (`patch_camera_provider`) took the arrival of the first frame as
+the zero of all later frame times. The first frame waits for the graph to start, so every later frame was stamped in
+the future, and the viewfinder's image queue holds a frame back until its time. iOS's own
+`FigCaptureFrameRateMonitor` lines of 2026-12-31 show it for the front camera at 3840x2160: average latency -62, then
+-112, then -128 to -133 ms. [userland/ikernel-camera/frames.inc](../userland/ikernel-camera/frames.inc) now takes the
+offset between the HAL's clock and iOS's from the frame that came through fastest. A correction is caught up with at
+twice the frame rate at most, so a recording keeps rising times. Proof on the phone: the same lines are at or above 0.
+
+**One copy out of the HAL buffer, turned on the way.** The helper's copy (`yuv_to_nv12`) started two to four threads
+for every frame, and xnuhost then turned each front picture by 180 degrees in a second pass over all of it. The copy
+now runs on a pool that stays (`cam-copy`), and turns the front camera's previews in the same pass when the reader asks
+(`START_FLAG_UPRIGHT`, sent by the native camera server only). The frame says what is left to turn (`orientation`) and
+how the sensor is mounted (`preview_mount()`), which metering goes by. Stills are turned as before. Proof on the
+phone: `streaming ... (sensor 270°, rotate 0° ...)` for the front camera.
+
+**No copy between the helper's ring and iOS's picture.** A preview was copied out of the ring into xnuhost, into the
+socket and out of it before the provider wrote it into its IOSurface. The provider now maps the ring and writes the
+IOSurface from there (`ikernel-camera-ring`, [wire](booter.md#native-camera-stream-changes)). Three copies less: an
+estimate of 1 to 4 ms per frame at 1920x1080 and 9 to 12 ms at 3840x2160, where they moved about 1.1 GB/s at 30 fps. Two
+copies are left, HAL buffer to ring and ring to IOSurface, both on several threads. Proof on the phone: `ikernel:
+camera: previews stay in the ring`.
+
+**The delay, measured.** Every 10 s of streaming, and at its end, `xnuhost.log` has one line: `ikernel: camera: delay
+WxH: F fps, sensor -> host A ms (worst B), -> graph C ms (worst D); N skipped, P of Q in the ring`. A is the age of a
+frame, by the sensor's own clock, when xnuhost takes it from the ring. C is its age when the provider has handed it
+to iOS's capture graph and xnuhost hears of it, sampled every thirtieth frame. `FigCaptureFrameRateMonitor` in iOS's log goes on from there. The `streaming` line
+says how long the camera took from the open to the first frame.
+
+**Photo to video without opening the camera again.** iOS stops and starts the camera for it (`Reconfiguring while
+running took 776.0ms`, 2026-12-31). Both modes ask for 1920x1080 and the same still, and differ in the frame rate alone,
+which a request carries. A stop now ends the requests and leaves the HAL session configured for 0.7 s (`KEEP_WARM`). A
+start for the same camera, sizes and still goes on with it, with the new rate and no controls set. No request runs in
+between, so the sensor gets no work. Every other start closes the session first, as do the torch, a photo still under
+way, a HAL error, a rate above 30 that differs, and the end of the 0.7 s. Only the HAL back end does this. Expected: a
+warm open took 220 to 390 ms to its acknowledgement and 130 to 150 ms more to the first frame; the first part goes away,
+and so does the closing before it. `ikernel-camera-warm=0` closes at once. Proof on the phone: `camera 0 stays open at
+30-30 fps (paused N ms)` instead of `hal: opening cam 0`.
+
+**Raw video frames reach the encoder without the sockets.** The guest's worker packs each frame for the encoder on
+several threads, and the packed frame then went through two sockets to `oneios-encoder`: six copies, each on one
+thread, 75 MB per frame at 3840x2160 NV12 (2.2 GB/s at 30 fps) and 19 MB at 1920x1080. Each encode session of 640x360
+and up now has a sealed memfd of three slots ([runtime/bridges/encoder/frames.rs](../runtime/bridges/encoder/frames.rs)),
+which the guest makes and packs into, and which the helper hands to MediaCodec. The helper's copy into MediaCodec's own
+buffer now runs on several threads too. Estimate at 5 to 8 GB/s per thread: 9 to 15 ms less per frame at 3840x2160 and 2 to
+4 ms at 1920x1080, and a quarter to a half of one core less at 4K30. A frame goes through the socket as before while no slot
+is free or the helper could not map the memory. `ikernel-encoder-frames=0` turns it off. Proof on the phone: `codec: session
+N closed: encode HEVC ... fed F (P in place)`, with P close to F.
+
 ### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
 
 - **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**

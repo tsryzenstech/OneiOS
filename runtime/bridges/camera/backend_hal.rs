@@ -1983,6 +1983,11 @@ impl StillPlan {
         Self { asks: std::collections::VecDeque::new(), armed: None, inflight: Vec::new(), metering_from: 0 }
     }
 
+    /// No photo is asked for or under way.
+    pub fn idle(&self) -> bool {
+        self.asks.is_empty() && self.armed.is_none() && self.inflight.is_empty()
+    }
+
     /// Whether a shutter press is waiting.
     pub fn pending(&self) -> bool {
         !self.asks.is_empty()

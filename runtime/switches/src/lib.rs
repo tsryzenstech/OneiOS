@@ -674,6 +674,42 @@ pub const SWITCHES: &[Switch] = &[
         part: "ikernel",
         line: false,
         ..text(
+            conf("ikernel-encoder-frames", BOOL, "1", None),
+            "iKernel",
+            "Share video frames with the encoder",
+            "1: the encoder reads each raw video frame where iOS's process wrote it. \
+             0: every frame is copied through two sockets.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-camera-warm", BOOL, "1", None),
+            "iKernel",
+            "Keep the camera ready for a mode change",
+            "1: a camera that iOS closes stays configured for 0.7 s, so that the next start of the same one is quick. \
+             0: it is closed at once.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
+            conf("ikernel-camera-ring", BOOL, "1", None),
+            "iKernel",
+            "Camera previews in shared memory",
+            "1: iOS reads the viewfinder's and the recorder's pictures straight out of the camera helper's memory. 0: \
+             every picture is copied through the camera socket, as before.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
             conf("ikernel-camera-zoom", Kind::Choice(&["auto", "lens", "fused"]), "auto", None),
             "iKernel",
             "Rear camera zoom",

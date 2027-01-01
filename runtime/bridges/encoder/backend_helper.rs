@@ -683,6 +683,31 @@ impl Session for HelperSession {
         self.send(m, frame, "did not take a frame").map_err(|_| libc::EIO)
     }
 
+    fn share_frames(&mut self, fd: OwnedFd, size: u64, slot: u64) -> bool {
+        let fits = crate::frames::slots(size, slot).is_some() && crate::frames::sealed(fd.as_fd(), size);
+        let (Ok(pts), Ok(a), true, true) = (i64::try_from(size), u32::try_from(slot), fits, self.live()) else {
+            return false;
+        };
+        let m = EncMsg { pts, a, ..EncMsg::new(ENC_MSG_FRAMES, self.id) };
+        let header = m.as_bytes();
+        let writer = lock(&self.shared.writer);
+        let Some(to) = writer.as_ref() else { return false };
+        let io = [std::io::IoSlice::new(header)];
+        match xh_core::fd::send_with_fds(to.as_fd(), &io, &[fd.as_fd()], libc::MSG_NOSIGNAL) {
+            Ok(n) if n == header.len() => true,
+            Ok(_) => {
+                let _ = to.shutdown(Shutdown::Both); // half a header: nothing after it can be read
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn feed_shared(&mut self, index: u32, pts_us: i64, force_key: bool) -> Result<(), i32> {
+        let m = EncMsg { pts: pts_us, a: u32::from(force_key), b: index, ..EncMsg::new(ENC_MSG_FEED_AT, self.id) };
+        self.send(m, &[], "did not take a frame").map_err(|_| libc::EIO)
+    }
+
     fn drain(&mut self) -> Result<(), i32> {
         self.send(EncMsg::new(ENC_MSG_DRAIN, self.id), &[], "did not take a drain").map_err(|_| libc::EIO)
     }

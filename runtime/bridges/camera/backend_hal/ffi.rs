@@ -353,6 +353,10 @@ struct Stream {
     session: *mut AIBinder,
     running: bool,
     submitting: bool,
+    /// no request is sent and no frame handed on, but the session and its buffers stay (`pause`)
+    paused: bool,
+    /// the HAL refused a request or reported a device error: this session cannot be resumed
+    failed: bool,
     hal_buffers: bool,
     still_hal_buffers: bool,
     width: usize,
@@ -473,6 +477,8 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     session: null_mut(),
     running: false,
     submitting: false,
+    paused: false,
+    failed: false,
     hal_buffers: false,
     still_hal_buffers: false,
     width: 0,
@@ -902,6 +908,7 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
                     Notify::Shutter { frame, time } => stream().stamps[(frame % 64) as usize] = (frame, time),
                     Notify::Error { frame, code } => {
                         let mut st = stream();
+                        st.failed |= code == 1;
                         if code != 1 && !st.running {
                             st.flushed = st.flushed.saturating_add(1);
                             continue;
@@ -927,7 +934,8 @@ extern "C" fn callback_transact(_: *mut AIBinder, code: u32, input: *const AParc
             let mut st = stream();
             let handles: Vec<Option<NativeHandle>> =
                 st.buffers.iter().map(|b| if b.state.sent { None } else { handle_of(b.buffer) }).collect();
-            let running = st.running;
+            // Requests from before a pause still get their buffers.
+            let running = st.running || st.paused;
             let mut states: Vec<BufferState> = st.buffers.iter().map(|b| b.state).collect();
             write_buffer_replies(&mut AParcelRef(out), &requests, running, &mut states, |i| handles[i].as_ref());
             for (b, s) in st.buffers.iter_mut().zip(states) {
@@ -1117,6 +1125,7 @@ fn submit() {
                 st.frame_slots.retain(|&(_, _, i)| i != b);
             }
             st.submitting = false;
+            st.failed = true;
             stream_error(st, libc::EIO);
             return;
         }
@@ -2677,6 +2686,7 @@ impl Backend for HalBackend {
                     (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
                     st.active_id = open_id.to_owned();
                     st.lock_err_logged = false;
+                    (st.paused, st.failed) = (false, false);
                     st.flushed = 0;
                     st.results_said = 0;
                     st.ae = ResultAe::default();
@@ -2742,8 +2752,8 @@ impl Backend for HalBackend {
     fn stop(&mut self) {
         let was = {
             let mut st = stream();
-            let was = st.running;
-            (st.running, st.submitting) = (false, false); // from here no frame is handed on
+            let was = st.running || st.paused;
+            (st.running, st.submitting, st.paused) = (false, false, false); // from here no frame is handed on
             WAKE.notify_all();
             was
         };
@@ -2758,6 +2768,64 @@ impl Backend for HalBackend {
         let flushed = std::mem::take(&mut stream().flushed);
         if flushed != 0 {
             cam_log!("hal: {flushed} flush notifications for in-flight requests at stop (normal)");
+        }
+    }
+
+    fn can_resume(&self) -> bool {
+        true
+    }
+
+    fn pause(&mut self) -> bool {
+        {
+            let mut st = stream();
+            // A light must go off now, and a photo still under way needs its stream.
+            let dark = st.torch_level == 0 && st.controls.flash_mode.unwrap_or(0) == 0;
+            let no_photo = st.stills.idle();
+            if !st.running || st.failed || st.session.is_null() || !dark || !no_photo {
+                return false;
+            }
+            (st.running, st.submitting, st.paused) = (false, false, true);
+            st.sink = None;
+            WAKE.notify_all();
+        }
+        if let Some(t) = self.submitter.take() {
+            let _ = t.join();
+        }
+        true
+    }
+
+    fn resume(&mut self, fps_lo: i32, fps_hi: i32, sink: Arc<dyn FrameSink>) -> bool {
+        {
+            let mut st = stream();
+            let no_photo = st.stills.idle();
+            if !(st.running || st.paused) || st.failed || !no_photo || !binder_is_alive(st.session) {
+                return false;
+            }
+            // Without the entry the camera runs at its own rate, as after a start.
+            let _ = set_i32(&mut st.base_settings, CAM_TAG_AE_TARGET_FPS_RANGE, &[fps_lo, fps_hi]);
+            st.controls = ControlState::default();
+            st.locked = ResultAe::default();
+            st.torch_level = 0;
+            st.pending_af_idle_reset = false;
+            st.ctrl_feedback_from = None;
+            // The HAL keeps the last request's settings: send all of them again. The idle trigger ends a scan.
+            let settings = build_control_settings_with_caps(&st.base_settings, &st.controls, 0, &st.caps, true)
+                .unwrap_or_else(|| st.base_settings.clone());
+            st.settings = settings;
+            st.stills.metering_from = st.next_frame;
+            st.sink = Some(sink);
+            (st.running, st.submitting, st.paused) = (true, true, false);
+            WAKE.notify_all();
+        }
+        if self.submitter.is_some() {
+            return true;
+        }
+        match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
+            Ok(t) => {
+                self.submitter = Some(t);
+                true
+            }
+            Err(_) => false, // stop() ends it
         }
     }
 

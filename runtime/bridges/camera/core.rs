@@ -2,7 +2,7 @@
 //! The camera helper's core: one back end, one running stream, its frames converted to NV12 straight into the ring.
 //! Also the test back end (a moving picture without a camera).
 use crate::cam_log;
-use crate::convert::{yuv_to_nv12, Yuv};
+use crate::convert::{yuv_to_nv12, yuv_to_nv12_turned, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
 #[cfg(test)]
@@ -75,6 +75,20 @@ pub trait Backend: Send {
     ) -> Result<(), i32>;
     /// Closes the camera; returns when no frame callback runs any more.
     fn stop(&mut self);
+    /// Whether [`Backend::pause`] and [`Backend::resume`] can work at all with the camera that is open now.
+    fn can_resume(&self) -> bool {
+        false
+    }
+    /// Stops asking for pictures and hands none on, but keeps the camera open and configured. False, with the stream
+    /// as it was, when that cannot be done now: [`Backend::stop`] it is then.
+    fn pause(&mut self) -> bool {
+        false
+    }
+    /// Goes on, paused or running, with the open camera and its streams as after a fresh start: no controls set, at
+    /// `fps_lo`-`fps_hi`. False: a stop and a start are needed.
+    fn resume(&mut self, _fps_lo: i32, _fps_hi: i32, _sink: Arc<dyn FrameSink>) -> bool {
+        false
+    }
     /// Requests an optional second YUV still output stream (`None` = preview-only) for the next `start`.
     fn set_still(&mut self, _size: Option<(i32, i32)>) {}
     fn set_raw_still(&mut self, _enabled: bool) {}
@@ -273,6 +287,18 @@ impl Backend for FallbackBackend {
         }
     }
 
+    fn can_resume(&self) -> bool {
+        !self.use_secondary && self.primary.can_resume()
+    }
+
+    fn pause(&mut self) -> bool {
+        !self.use_secondary && self.primary.pause()
+    }
+
+    fn resume(&mut self, fps_lo: i32, fps_hi: i32, sink: Arc<dyn FrameSink>) -> bool {
+        !self.use_secondary && self.primary.resume(fps_lo, fps_hi, sink)
+    }
+
     fn set_still(&mut self, size: Option<(i32, i32)>) {
         self.primary.set_still(size);
         self.secondary.set_still(size);
@@ -438,6 +464,8 @@ struct StreamState {
     running: bool,
     role: Role,
     orientation: u32,
+    /// turn previews of a 270-degree sensor ([`crate::msg::START_FLAG_UPRIGHT`])
+    upright: bool,
     fps: u32,
     /// of the newest frame; goes on over a stop and start
     sequence: u64,
@@ -481,7 +509,9 @@ impl FrameSink for Stream {
                 return;
             }
             let slot = s.ring.begin();
-            yuv_to_nv12(picture, s.ring.picture(slot), w);
+            let turned = s.upright && s.orientation == 270;
+            yuv_to_nv12_turned(picture, s.ring.picture(slot), w, turned);
+            let degrees = if turned { 180 } else { 0 };
             s.sequence += 1;
             let frame = OcFrame {
                 magic: OC_FRAME_MAGIC,
@@ -493,9 +523,9 @@ impl FrameSink for Stream {
                 format: OC_FMT_NV12,
                 bytes: bytes as u32,
                 role: s.role as u32,
-                orientation: s.orientation,
+                orientation: s.orientation - degrees,
                 fps: s.fps,
-                reserved: [0, feedback],
+                reserved: [degrees, feedback],
                 ..Default::default()
             };
             s.ring.commit(slot, &frame);
@@ -633,12 +663,40 @@ impl Stream {
     }
 }
 
+/// How long a paused camera stays configured. Photo to video stops and starts within about 0.1 s; every further
+/// moment only delays the closing that a change to another camera waits for.
+pub const KEEP_WARM: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// What the open camera was asked for, after the choice among what it offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Opened {
+    id: String,
+    parent: String,
+    size: (i32, i32),
+    fps: (i32, i32),
+    still: Option<(i32, i32)>,
+    raw: bool,
+}
+
+impl Opened {
+    /// The streams are the same, and the rate is one that the next request can change: above 30 a sensor may need
+    /// another mode, which it gets when it is opened.
+    fn serves(&self, want: &Opened) -> bool {
+        let fps = self.fps == want.fps || (self.fps.1 <= 30 && want.fps.1 <= 30);
+        fps && *self == Opened { fps: self.fps, ..want.clone() }
+    }
+}
+
 /// A back end writing into a ring (`cam_core`).
 pub struct Core {
     backend: Box<dyn Backend>,
     stream: Arc<Stream>,
     cameras: Vec<CamInfo>,
     running: bool,
+    opened: Option<Opened>,
+    /// since when the open camera is paused
+    paused: Option<std::time::Instant>,
+    raw_wanted: bool,
     camera: Option<CamInfo>,
     width: i32,
     height: i32,
@@ -684,6 +742,7 @@ impl Core {
             running: false,
             role: Role::None,
             orientation: 0,
+            upright: false,
             fps: 0,
             sequence: 0,
             still_sequence: 0,
@@ -703,6 +762,9 @@ impl Core {
             stream,
             cameras: Vec::new(),
             running: false,
+            opened: None,
+            paused: None,
+            raw_wanted: false,
             camera: None,
             width: 0,
             height: 0,
@@ -716,6 +778,11 @@ impl Core {
     /// Registers a notification callback invoked when a still capture frame is committed to the ring's still lane.
     pub fn set_on_still(&self, note: Option<StillNote>) {
         *self.stream.on_still.lock().unwrap_or_else(PoisonError::into_inner) = note;
+    }
+
+    /// Whether previews of a 270-degree sensor are turned upright from now on.
+    pub fn set_upright(&self, upright: bool) {
+        self.stream.lock().upright = upright;
     }
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
@@ -797,13 +864,32 @@ impl Core {
         raw: bool,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
-        if self.running {
+        let started = self.start_or_resume(index, width, height, fps, still, raw, require_fixed_fps);
+        if started.is_err() {
+            self.stop(); // also the stream before, which a start always ends
+        }
+        started
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_resume(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+    ) -> Result<(), i32> {
+        if !self.backend.can_resume() {
             self.stop();
         }
-        self.backend.set_raw_still(raw && still.is_some());
+        self.raw_wanted = raw && still.is_some();
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
         if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps) {
+            self.stop();
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
             return self.open_camera(alternate, width, height, fps, still, require_fixed_fps);
         }
@@ -819,7 +905,6 @@ impl Core {
         still: Option<(i32, i32)>,
         require_fixed_fps: bool,
     ) -> Result<(), i32> {
-        (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
         let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
             (CAM_HELPER_PREVIEW_MAX_WIDTH, CAM_HELPER_PREVIEW_MAX_HEIGHT)
         } else {
@@ -837,7 +922,6 @@ impl Core {
             return Err(libc::ENOTSUP);
         };
         let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
-        self.backend.set_still(still_picked);
         let (lo, hi) = if require_fixed_fps {
             let Some(range) = camera.pick_fixed_fps(fps) else {
                 return Err(libc::ENOTSUP);
@@ -846,6 +930,35 @@ impl Core {
         } else {
             camera.pick_fps(fps).unwrap_or((fps, fps))
         };
+        let want = Opened {
+            id: camera.id.clone(),
+            parent: camera.parent.clone(),
+            size: (w, h),
+            fps: (lo, hi),
+            still: still_picked,
+            raw: self.raw_wanted,
+        };
+        if self.opened.as_ref().is_some_and(|open| open.serves(&want)) {
+            // Frames may come before resume() returns.
+            {
+                let mut s = self.stream.lock();
+                (s.fps, s.frames, s.first_ns, s.last_ns) = (hi as u32, 0, 0, 0);
+                s.running = true;
+            }
+            if self.backend.resume(lo, hi, self.stream.clone()) {
+                let kept = self.paused.take().map_or(0, |since| since.elapsed().as_millis());
+                let name = self.backend.name();
+                cam_log!("{name}: camera {} stays open at {lo}-{hi} fps (paused {kept} ms)", camera.id);
+                let _ = io::Write::flush(&mut io::stderr());
+                (self.running, self.fps, self.opened) = (true, hi, Some(want));
+                self.controls = ControlState::default();
+                return Ok(());
+            }
+        }
+        self.stop();
+        (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
+        self.backend.set_raw_still(self.raw_wanted);
+        self.backend.set_still(still_picked);
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
@@ -885,6 +998,7 @@ impl Core {
             cam_log!("{name}: camera {} ({}) {w}x{h} at {lo}-{hi} fps", camera.id, camera.role.name());
         }
         self.camera = Some(camera);
+        self.opened = Some(want);
         let _ = io::Write::flush(&mut io::stderr());
         Ok(())
     }
@@ -904,13 +1018,33 @@ impl Core {
 
     /// Closes the camera (`cam_core_stop`); harmless when none runs.
     pub fn stop(&mut self) {
-        if !self.running {
+        self.opened = None;
+        if !self.running && self.paused.is_none() {
+            self.stream.lock().running = false;
             return;
         }
         self.backend.stop(); // returns when no frame callback runs any more
         self.stream.lock().running = false;
         self.running = false;
+        self.paused = None;
         self.controls = ControlState::default();
+    }
+
+    /// Stops the capture and keeps the camera configured for the start that is likely to follow, where the back end
+    /// can. The caller closes it with [`Core::stop`] when none came within [`KEEP_WARM`] ([`Core::keep_left`]).
+    pub fn pause(&mut self) {
+        if !self.running || self.torch_level > 0 || !self.backend.pause() {
+            return self.stop();
+        }
+        self.stream.lock().running = false;
+        self.running = false;
+        self.paused = Some(std::time::Instant::now());
+        self.controls = ControlState::default();
+    }
+
+    /// How much longer a paused camera is kept. None: nothing is paused.
+    pub fn keep_left(&self) -> Option<std::time::Duration> {
+        self.paused.map(|since| KEEP_WARM.saturating_sub(since.elapsed()))
     }
 
     /// End capture before clearing the torch: an OFF via capture metadata only queues a change
@@ -935,6 +1069,9 @@ impl Core {
             return if level == 0 { Ok(()) } else { Err(libc::ENODEV) };
         };
         let camera = self.cameras[index].clone();
+        if self.paused.is_some() {
+            self.stop(); // the torch is the device's own only while no session holds it
+        }
         self.backend.set_torch(&camera, level)?;
         self.torch_level = level;
         self.torch_camera = if level > 0 { Some(index) } else { None };
@@ -1246,6 +1383,149 @@ mod tests {
 
     fn nap(ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn an_upright_front_preview_is_turned_once_and_says_so() {
+        struct One;
+        impl Backend for One {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(&mut self, _: &CamInfo, w: i32, h: i32, _: i32, _: i32, s: Arc<dyn FrameSink>) -> Result<(), i32> {
+                let (w, h) = (w as usize, h as usize);
+                let mut y = vec![1u8; w * h];
+                y[0] = 200;
+                let c = vec![128u8; w * h / 4];
+                s.frame(
+                    &Yuv { y: &y, cb: &c, cr: &c, y_stride: w, c_stride: w / 2, c_step: 1, width: w, height: h },
+                    7,
+                );
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        let mut core = Core::with_backend(Box::new(One), None, None).unwrap();
+        core.list().unwrap();
+        let ring = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let (mut last, mut frame, mut picture) = (0, OcFrame::default(), vec![0u8; 640 * 480 * 3 / 2]);
+        for (role, upright, bright, orientation, mount) in
+            [("front", true, 640 * 480 - 1, 90, 270), ("front", false, 0, 270, 270), ("wide", true, 0, 90, 90)]
+        {
+            core.set_upright(upright);
+            core.start(core.find(role).unwrap(), 640, 480, 30).unwrap();
+            ring.read(&mut last, &mut frame, &mut picture).unwrap();
+            assert_eq!(picture.iter().position(|&v| v == 200), Some(bright), "{role} {upright}");
+            assert_eq!((frame.orientation, frame.preview_mount()), (orientation, mount), "{role} {upright}");
+            core.stop();
+        }
+    }
+
+    #[test]
+    fn a_start_reuses_the_open_camera_only_for_the_same_streams() {
+        struct Warm {
+            log: Arc<Mutex<Vec<String>>>,
+            resumes: Arc<AtomicBool>,
+        }
+        impl Warm {
+            fn say(&self, what: String) {
+                self.log.lock().unwrap().push(what);
+            }
+        }
+        impl Backend for Warm {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(
+                &mut self,
+                c: &CamInfo,
+                w: i32,
+                _: i32,
+                lo: i32,
+                hi: i32,
+                _: Arc<dyn FrameSink>,
+            ) -> Result<(), i32> {
+                self.say(format!("open {} {w} {lo}-{hi}", c.id));
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.say("close".into());
+            }
+            fn can_resume(&self) -> bool {
+                true
+            }
+            fn pause(&mut self) -> bool {
+                self.say("pause".into());
+                true
+            }
+            fn resume(&mut self, lo: i32, hi: i32, _: Arc<dyn FrameSink>) -> bool {
+                self.say(format!("resume {lo}-{hi}"));
+                self.resumes.load(Ordering::Relaxed)
+            }
+            fn set_torch(&mut self, _: &CamInfo, level: u32) -> Result<(), i32> {
+                self.say(format!("torch {level}"));
+                Ok(())
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let resumes = Arc::new(AtomicBool::new(true));
+        let backend = Warm { log: log.clone(), resumes: resumes.clone() };
+        let mut core = Core::with_backend(Box::new(backend), None, None).unwrap();
+        core.list().unwrap();
+        let said = || std::mem::take(&mut *log.lock().unwrap());
+        let (wide, front) = (core.find("wide").unwrap(), core.find("front").unwrap());
+        let still = Some((4000, 3000));
+
+        // Photo to video: the streams are the same, the rate is not.
+        core.start_with_still(wide, 1920, 1080, 30, still).unwrap();
+        core.set_control(CameraControl::ZoomRatio(2.0)).unwrap_err();
+        core.pause();
+        assert!(!core.running() && core.keep_left().is_some());
+        core.start_with_raw_still_and_fps(wide, 1920, 1080, 30, still, false, true).unwrap();
+        assert!(core.running() && core.keep_left().is_none() && core.controls() == ControlState::default());
+        assert_eq!((core.width(), core.height(), core.fps()), (1920, 1080, 30));
+        // A second start for what runs already: an option that came late.
+        core.start_with_still(wide, 1920, 1080, 30, still).unwrap();
+        assert_eq!(said()[1..].iter().filter(|s| s.starts_with("open") || *s == "close").count(), 0);
+
+        // Another size, lens, still or a rate that needs another sensor mode: closed first, then opened.
+        core.start_with_still(wide, 1280, 720, 30, still).unwrap();
+        assert_eq!(said(), ["close", "open 0 1280 30-30"]);
+        core.pause();
+        core.start_with_still(front, 1280, 720, 30, still).unwrap();
+        assert_eq!(said(), ["pause", "close", "open 1 1280 30-30"]);
+        core.start_with_still(front, 1280, 720, 60, still).unwrap();
+        assert_eq!(said(), ["close", "open 1 1280 60-60"]);
+        core.start(front, 1280, 720, 60).unwrap();
+        assert_eq!(said(), ["close", "open 1 1280 60-60"]);
+
+        // A camera that cannot go on is opened again.
+        resumes.store(false, Ordering::Relaxed);
+        core.pause();
+        core.start(front, 1280, 720, 60).unwrap();
+        assert!(core.running());
+        assert_eq!(said(), ["pause", "resume 60-60", "close", "open 1 1280 60-60"]);
+
+        // The torch is not held up by a paused camera, and a refused start ends what was paused.
+        core.pause();
+        core.set_torch(0, 500).unwrap();
+        assert_eq!(said(), ["pause", "close", "torch 500"]);
+        core.start(front, 1280, 720, 60).unwrap();
+        core.pause(); // with the torch on: closed for real
+        assert!(core.keep_left().is_none());
+        core.set_torch(0, 0).unwrap();
+        said();
+        core.start(front, 1280, 720, 60).unwrap();
+        core.pause();
+        assert_eq!(core.start(99, 1280, 720, 60), Err(libc::ENODEV));
+        assert!(core.keep_left().is_none() && !core.running());
+        assert_eq!(said(), ["open 1 1280 60-60", "pause", "close"]);
     }
 
     #[test]

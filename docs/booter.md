@@ -3021,6 +3021,9 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-os` | `auto` | `auto\|ios\|macos`: guest OS selection for `ikernel-root` (`auto` checks `SystemVersion.plist` for `macOS` or `Caches/idroid/identity` for `machine=Mac`; see [macos-ikernel.md](macos-ikernel.md), host-tested only) |
 | `ikernel-panel` | `auto` | optional guest desktop resolution override `WxH` (`320..=7680` x `240..=4320`, or `auto`); on macOS over portrait S24 Ultra `1440x3120`, `auto` rotates 270 degrees to `2560x1182@416` |
 | `ikernel-camera-zoom` | `auto` | `auto\|lens\|fused`: rear lens changes. `auto` is `fused` on the S24 Ultra (SM-S928*) and `lens` elsewhere. `lens` opens each sensor as its own Android camera, `fused` moves the logical camera's zoom ratio instead and takes YUV stills. See [native camera stream changes](#native-camera-stream-changes); not booted |
+| `ikernel-camera-ring` | `1` | `0\|1`: previews stay in the camera helper's ring for a provider that can map it, `0` sends each through the socket. See [native camera stream changes](#native-camera-stream-changes); not booted |
+| `ikernel-camera-warm` | `1` | `0\|1`: a closed camera stays configured for 0.7 s ([hardware.md](hardware.md#camera-delay-2027-01-01-host-tested-not-booted)), `0` closes it at once; not booted |
+| `ikernel-encoder-frames` | `1` | `0\|1`: raw video frames reach the encoder helper in shared memory ([hardware.md](hardware.md#camera-delay-2027-01-01-host-tested-not-booted)), `0` sends them through two sockets; not booted |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
 
 For [iKernel video playback](hardware.md#ikernel-video-bursts), xnuhost requeues a decoder
@@ -3745,6 +3748,18 @@ A late request applies on the next physical lens switch. Setting
 `ONEIOS_CAMERA_RAW=0` in the xnuhost environment before opening the
 connection keeps the NV12 still path. Lenses without a negotiated RAW
 output continue to use tag 1.
+
+Byte 4 says that the provider can map the helper's ring, byte 5 ends the options a provider sends at
+its start. A provider that sends 4 is read until 5 comes (40 ms at most), so that no option arrives
+after the camera was opened and opens it a second time (61148.8 in the log of 2026-12-31: two opens, 590 ms).
+The answer to 4 is tag 5: one little-endian 64-bit size with the ring's descriptor (`SCM_RIGHTS`), or
+size 0 and no descriptor when `ikernel-camera-ring=0`. The provider maps it read-only and sends
+command `0x26` with one byte, 1 when it did. From then on a preview that needs no turn, no scaling
+and no other change comes as tag 4, 40 bytes: timestamp, offset in the ring and sequence (64 bits
+each), lock value, width, height and a reserved word. The provider copies the picture out of the ring and compares
+the slot's lock afterwards. A picture that the helper wrote over meanwhile is dropped. All other previews
+keep tag 0 on the same connection. Command `0x27` with the timestamp follows every thirtieth preview
+that reached the graph, for the `delay` line.
 
 Tag 3 carries a little-endian 64-bit timestamp in nanoseconds, 32-bit
 sensor width and height, 128 bytes of calibration metadata and two bytes

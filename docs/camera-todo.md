@@ -37,6 +37,13 @@ The shared rear output can be larger than the input without adding detail.
 - [ ] **Check the zoom.** Drag the dial slowly from 1x past 3x and 5x and back
   to 0.5x. Count the `switching active role` lines per sweep (three on
   2026-12-31 with `lens`) and the longest pause. `fused` is now the S24 Ultra default; compare `lens`.
+- [ ] **Measure the delay** ([what changed](hardware.md#camera-delay-2027-01-01-host-tested-not-booted)). Ten
+  seconds each of Photo, Video at 4K and the front camera, Photo to Video and back three times, and one recording.
+  In `xnuhost.log`: the `ikernel: camera: delay` lines, `previews stay in the ring`, `stays open at` on each change
+  between Photo and Video, `rotate 0°` for the front camera and `(P in place)` at the end of the recording. In iOS's
+  log: no negative average latency in the `FigCaptureFrameRateMonitor` lines. If a picture tears or freezes,
+  compare `ikernel-camera-ring=0`; if a change between modes fails, `ikernel-camera-warm=0`; if a recording is
+  broken, `ikernel-encoder-frames=0`.
 - [ ] **Check Live Photos** after `sync-v54 --live-photos`: one still and one
   movie with sound per shot, and no loss of the still without a microphone.
 - [ ] **Check repeated shots and video.** Count shutter requests, renders
@@ -48,6 +55,9 @@ The shared rear output can be larger than the input without adding detail.
 
 - [x] Move RAW development off the preview reader and bound the number of
   in-flight photos (host-tested, not booted).
+- [ ] Find the smallest number of requests to keep queued in the HAL. It is the HAL's own maximum now (8 on the S24
+  Ultra), and a zoom step, a focus change or a shutter press waits behind all of them: up to 267 ms at 30 fps. Fewer
+  may cost frames, so compare the frame rate and the `delay` line on the phone first.
 - [ ] Prevent a later frame from overwriting an unread still.
 - [ ] Store zoom with the submitted capture, distinguish failed focus from a
   successful lock in guest feedback and handle worker creation failures

@@ -108,6 +108,11 @@ cargo build --release --target aarch64-linux-android -p oneencoder --bins   # th
 | `encctl_decode.rs` | `encctl decode FILE`: the decoder's phone test (an IVF or Annex-B file through the device and MediaCodec) |
 | `tests/decoder.rs` | the decoder's test (below) |
 
+`frames.rs` (2027-01-01; host-tested, not booted): a session's raw frames in a sealed memfd that iOS's process makes
+(`ENC_MSG_FRAMES`, its descriptor on the header; `ENC_MSG_FEED_AT` names the slot), read in place by the helper. Frames still
+come by `ENC_MSG_FEED` until the helper has mapped it and while no slot is free. See
+[hardware.md](../../../docs/hardware.md#camera-delay-2027-01-01-host-tested-not-booted). Test: `tests/shared_frames.rs`.
+
 ## The stand-in encoder (`backend_stub.rs`)
 
 The PC has no MediaCodec, and the Android helper cannot run there. The stand-in compresses nothing, and what it

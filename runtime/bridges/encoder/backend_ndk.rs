@@ -295,6 +295,12 @@ pub trait Codec: Send {
     }
 }
 
+/// The threads that place a frame into MediaCodec's buffer, for the process's life.
+static PLACE_STRIPS: std::sync::LazyLock<xh_core::strips::Strips> = std::sync::LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    xh_core::strips::Strips::for_cpus("enc-place", cpus)
+});
+
 /// How a fed frame goes into the codec's input buffer: the frames' samples and size, the codec's samples, size and
 /// rows. Two-plane 4:2:0 both sides (NV12 or P010); every size even.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,25 +410,42 @@ impl Layout {
                 }
             }
         };
-        for y in 0..ch {
+        let (from, at) = (w * h * ib, stride * self.slice_height as usize);
+        if stride < cw * cb || (self.slice_height as usize) < ch {
+            return false; // rows that would overlap
+        }
+        let luma = |y: usize, dst: &mut [u8]| {
             let src = &frame[y.min(h - 1) * w * ib..][..w * ib];
-            let dst = &mut to[y * stride..][..cw * cb];
             copy(src, dst);
             let last = sample(src, w - 1);
             for x in w..cw {
                 put(dst, x, last);
             }
-        }
-        let (from, at) = (w * h * ib, stride * self.slice_height as usize);
-        for y in 0..ch / 2 {
+        };
+        let chroma = |y: usize, dst: &mut [u8]| {
             let src = &frame[from + y.min(h / 2 - 1) * w * ib..][..w * ib];
-            let dst = &mut to[at + y * stride..][..cw * cb];
             copy(src, dst);
             let (u, v) = (sample(src, w - 2), sample(src, w - 1));
             for x in (w..cw).step_by(2) {
                 put(dst, x, u);
                 put(dst, x + 1, v);
             }
+        };
+        let to = to.as_mut_ptr() as usize;
+        let rows = |pairs: std::ops::Range<usize>| {
+            for pair in pairs {
+                // SAFETY: rows of `to` (buffer_bytes() of it, checked above) that do not overlap, each written by the
+                // one thread that has its pair; `run` returns when every pair is done.
+                let row = |offset: usize| unsafe { std::slice::from_raw_parts_mut((to + offset) as *mut u8, cw * cb) };
+                luma(2 * pair, row(2 * pair * stride));
+                luma(2 * pair + 1, row((2 * pair + 1) * stride));
+                chroma(pair, row(at + pair * stride));
+            }
+        };
+        if ch < 64 {
+            rows(0..ch / 2);
+        } else {
+            PLACE_STRIPS.run(ch / 2, &rows);
         }
         true
     }

@@ -30,6 +30,7 @@
 use crate::backend::{Backend, Polled, Session};
 use crate::backend_stub::StubBackend;
 use crate::decoder::{DecEvent, DecodeBackend, DecodeSink, Decoder, PoolMem, StubDecodeBackend};
+use crate::frames::Frames;
 use crate::link::*;
 use crate::pod::Pod;
 use crate::proto::{MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_P010};
@@ -107,6 +108,23 @@ fn receive_pool(socket: &File, link: &Link) -> Option<PoolMem> {
     }
     // SAFETY: the mapping above, size bytes past skip, never unmapped.
     unsafe { PoolMem::new(at.cast::<u8>().add(skip as usize), size) }
+}
+
+/// One header, and the descriptor that came with it. None: the link's end.
+fn receive(socket: &File) -> Option<(EncMsg, Option<std::os::fd::OwnedFd>)> {
+    let mut m = EncMsg::default();
+    let (mut at, mut fd) = (0, None);
+    while at < std::mem::size_of::<EncMsg>() {
+        match xh_core::fd::recv_with_fds(socket.as_fd(), &mut m.as_bytes_mut()[at..], 1, libc::MSG_WAITALL) {
+            Ok(got) if got.length > 0 => {
+                at += got.length;
+                fd = fd.or(got.fds.into_iter().next());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+    Some((m, fd))
 }
 
 /// A decoder session's results onto the link (from whatever thread the decoder runs on).
@@ -537,6 +555,8 @@ pub fn main() -> i32 {
         let (watch, link) = (Arc::clone(&watch), Arc::clone(&link));
         let _ = std::thread::Builder::new().name("watchdog".into()).spawn(move || watch.run(&link));
     }
+    // the sessions whose frames come in shared memory
+    let mut shared: Vec<(u32, Frames)> = Vec::with_capacity(HELPER_SESSIONS);
     let mut wait_ms = OUT_WAIT_MS[0];
     loop {
         if sessions.iter().any(|s| s.2 > 0) && !message_within(reader.as_raw_fd(), wait_ms) {
@@ -550,7 +570,7 @@ pub fn main() -> i32 {
             continue;
         }
         wait_ms = OUT_WAIT_MS[0];
-        let Ok(m) = EncMsg::receive(&mut reader) else { break };
+        let Some((m, sent_fd)) = receive(&reader) else { break };
         payload.resize(m.len as usize, 0);
         if reader.read_exact(&mut payload).is_err() {
             break;
@@ -578,10 +598,25 @@ pub fn main() -> i32 {
                 }
                 send(&link, EncMsg { a: u32::from(ok), b: coding, ..EncMsg::new(ENC_MSG_OPEN_REPLY, m.session) }, &[]);
             }
-            (ENC_MSG_FEED, Some(i)) => {
+            (ENC_MSG_FRAMES, Some(_)) => {
+                shared.retain(|(id, _)| *id != m.session);
+                match sent_fd.and_then(|fd| Frames::map(fd, m.pts as u64, u64::from(m.a))) {
+                    Some(frames) => shared.push((m.session, frames)),
+                    None => say(&link, false, &format!("session {}: its frames come by the socket", m.session)),
+                }
+            }
+            (ENC_MSG_FEED | ENC_MSG_FEED_AT, Some(i)) => {
                 let (_, enc, waiting) = &mut sessions[i];
+                let frames = shared.iter().find(|(id, _)| *id == m.session && m.type_ == ENC_MSG_FEED_AT);
+                let frame = match frames {
+                    Some((_, frames)) => frames.frame(m.b).unwrap_or(&[]),
+                    None => &payload, // nothing in it for a slot of no memory: refused as too short
+                };
                 let restarts = crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed);
-                let fed = enc.feed(&payload, m.pts, m.a & 1 != 0);
+                let fed = enc.feed(frame, m.pts, m.a & 1 != 0);
+                if let Some((_, frames)) = frames {
+                    frames.done(m.b);
+                }
                 if crate::backend_ndk::RESTARTS.load(std::sync::atomic::Ordering::Relaxed) != restarts {
                     // once a movie: the codec flushed after its drain (zm110: it took no frame after the first stop)
                     let how = if fed.is_ok() { "coding again from a key frame" } else { "its first frame refused" };
@@ -600,7 +635,10 @@ pub fn main() -> i32 {
                 after_drain(&link, m.session, enc.as_mut(), &mut coded);
                 *waiting = 0; // the drain took every unit there was
             }
-            (ENC_MSG_CLOSE, Some(i)) => drop(sessions.swap_remove(i)),
+            (ENC_MSG_CLOSE, Some(i)) => {
+                drop(sessions.swap_remove(i));
+                shared.retain(|(id, _)| *id != m.session);
+            }
             // the decoder (2026-11-24)
             (DEC_MSG_OPEN, _) => {
                 let what = format!("a decoder of {} {}x{}", crate::proto::codec_name(m.a), m.b, m.c);

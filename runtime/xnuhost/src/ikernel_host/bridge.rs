@@ -27,7 +27,7 @@ use crate::config::{GpuLevel, Haptics};
 use super::baseband_link::BasebandServer;
 use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
-use super::camera_link::{CameraServer, SharedCamera};
+use super::camera_link::{CameraServer, ServerOptions, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
 use super::cell_link::{CellLink, DataOptions};
 use super::childlog::Event;
@@ -98,6 +98,12 @@ pub struct Paths {
     pub camera_socket: String,
     /// One logical rear camera for every zoom (`ikernel-camera-zoom=fused`)
     pub camera_fused_zoom: bool,
+    /// Previews in the helper's shared ring (`ikernel-camera-ring`)
+    pub camera_ring: bool,
+    /// A closed camera stays configured for a moment (`ikernel-camera-warm`)
+    pub camera_warm: bool,
+    /// Raw frames reach the encoder helper in shared memory (`ikernel-encoder-frames`)
+    pub encoder_frames: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
     pub bt_socket: String,
     /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`, empty to disable in tests)
@@ -180,6 +186,9 @@ impl Default for Paths {
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
             camera_fused_zoom: false,
+            camera_ring: true,
+            camera_warm: true,
+            encoder_frames: true,
             bt_socket: String::new(),
             brightness_socket: String::new(),
             gnss_socket: String::new(),
@@ -547,6 +556,7 @@ impl Bridge {
                 helper,
                 codecs: if oneencoder::switches::decoder() { oneencoder::switches::decoder_codecs() } else { 0 },
                 sim,
+                shared_frames: self.paths.encoder_frames,
                 ..CodecConfig::default()
             });
         }
@@ -613,8 +623,11 @@ impl Bridge {
         }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
-            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
-                CameraServer::start(self.paths.camera_socket.clone(), helper, self.paths.camera_fused_zoom);
+            *self.camera.lock().unwrap_or_else(|e| e.into_inner()) = CameraServer::start(
+                self.paths.camera_socket.clone(),
+                helper,
+                ServerOptions::new(self.paths.camera_fused_zoom, self.paths.camera_ring, self.paths.camera_warm),
+            );
         }
         if let Some(control) = &self.control {
             let state_of = |configured: bool, running: bool| {

@@ -302,6 +302,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/dng.inc"),
             "\n",
             include_str!("../../../../../userland/ikernel-camera/system_raw.inc"),
+            "\n",
+            include_str!("../../../../../userland/ikernel-camera/frames.inc"),
             "\nstatic void oneios_release_sensor_frame(uint8_t **data) { free(*data); }\n",
             "\n",
             "#define ONEIOS_ROLE_WIDE 1u\n",
@@ -1388,9 +1390,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    dispatch_once(&stillQueueOnce, ^{\n",
             "      stillQueue = dispatch_queue_create(\"oneios.camera.still\", DISPATCH_QUEUE_SERIAL);\n",
             "    });\n",
-            "    int64_t first = 0;\n",
-            "    CMTime base = kCMTimeInvalid;\n",
-            "    CMTime lastPts[2] = {kCMTimeInvalid, kCMTimeInvalid};\n",
+            "    struct oneios_frame_clock frameClock = {0};\n",
+            "    struct oneios_ring ring = {0};\n",
+            "    unsigned sinceReport = 0;\n",
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
@@ -1403,7 +1405,31 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    __block int developing = 0; // RAW photos on stillQueue, atomic\n",
             "    while (buf && active) {\n",
             "      uint8_t tag = 0;\n",
-            "      if (!read_all(fd, &tag, 1)) break;\n",
+            "      int passed = -1;\n",
+            "      if (!oneios_read_tag(fd, &tag, &passed)) break;\n",
+            "      if (passed >= 0 && tag != 5) close(passed);\n",
+            "      if (tag == 5) {\n",
+            "        // The helper's picture ring. From the answer on, previews come as places in it (tag 4).\n",
+            "        uint64_t ringSize = 0;\n",
+            "        bool whole = read_all(fd, &ringSize, sizeof(ringSize));\n",
+            "        bool mapped = whole && oneios_ring_map(&ring, passed, ringSize);\n",
+            "        if (passed >= 0) close(passed);\n",
+            "        if (!whole) break;\n",
+            "        pthread_mutex_lock(&state->lock);\n",
+            "        if (state->session == session && state->control) oneios_send_u8_ctrl(fd, 0x26u, mapped);\n",
+            "        pthread_mutex_unlock(&state->lock);\n",
+            "        os_log(OS_LOG_DEFAULT, \"oneios-camera: picture ring %{public}s\", mapped ? \"mapped\" : \"not used\");\n",
+            "        continue;\n",
+            "      }\n",
+            "      struct oneios_place place = {0};\n",
+            "      const uint8_t *shared = NULL;\n",
+            "      if (tag == 4) {\n",
+            "        if (!read_all(fd, &place, sizeof(place))) break;\n",
+            "        shared = oneios_ring_picture(&ring, &place, sizes[0].width, sizes[0].height);\n",
+            "        if (!shared || oneios_ring_behind(&ring, &place)) continue;\n",
+            "        memcpy(buf, &place.ts, 8);\n",
+            "        tag = 0;\n",
+            "      }\n",
             "      if (tag == 2) {\n",
             "        // Latest HAL preview feedback (little endian). Stills keep their separate tag and bias.\n",
             "        uint8_t record[5];\n",
@@ -1439,7 +1465,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "      }\n",
             "      if (tag > 1) break;\n",
             "      int frameWidth = sizes[tag].width, frameHeight = sizes[tag].height;\n",
-            "      if (!sensor && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      if (!sensor && !shared && !read_all(fd, buf, 8 + (size_t)frameWidth * frameHeight * 3 / 2)) break;\n",
+            "      // The fills only read it.\n",
+            "      uint8_t *picture = shared ? (uint8_t *)shared : buf + 8;\n",
             "      NSArray *previous = nil;\n",
             "      pthread_mutex_lock(&state->lock);\n",
             "      active = (state->session == session && state->control != 0);\n",
@@ -1476,18 +1504,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "        int64_t ts = 0;\n",
             "        memcpy(&ts, buf, sizeof(ts));\n",
-            "        if (!first && ts > 0) {\n",
-            "          first = ts;\n",
-            "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-            "        } else if (!CMTIME_IS_VALID(base)) {\n",
-            "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-            "        }\n",
-            "        int64_t deltaNs = (first && ts >= first) ? (ts - first) : 0;\n",
-            "        CMTime pts = CMTimeAdd(base, CMTimeMake(deltaNs, 1000000000));\n",
-            "        if (CMTIME_IS_VALID(lastPts[tag]) && CMTimeCompare(pts, lastPts[tag]) <= 0) {\n",
-            "          pts = CMTimeAdd(lastPts[tag], CMTimeMake(1, 1000000000));\n",
-            "        }\n",
-            "        lastPts[tag] = pts;\n",
+            "        int64_t arrived = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n",
+            "        CMTime pts = CMTimeMake(oneios_frame_pts(&frameClock, tag, ts, arrived), 1000000000);\n",
             "        NSDictionary *limits = captureLimits;\n",
             "        if (tag == 0) {\n",
             "          if (cameraEncoderStarting()) {\n",
@@ -1521,10 +1539,12 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            } else develop = true;\n",
             "          } else if ((CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&\n",
             "                      CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ||\n",
-            "                     !fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {\n",
+            "                     !fill_nv12(pixel, picture, frameWidth, frameHeight)) {\n",
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
+            "          // The helper has written over it meanwhile: half of it would be a later picture.\n",
+            "          if (shared && !oneios_ring_whole(&ring, &place)) { CVPixelBufferRelease(pixel); break; }\n",
             "          if (!develop) oneios_tag_color(pixel);\n",
             "          NSString *metaPort = $PORT;\n",
             "          if (frameRole == ONEIOS_ROLE_TELE3 || frameRole == ONEIOS_ROLE_TELE5)\n",
@@ -1627,8 +1647,16 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "            if (!active) break;\n",
             "          }\n",
             "        }\n",
+            "        // About once a second the host hears when a picture reached the graph, for its delay line.\n",
+            "        if (tag == 0 && active && ring.offered && ++sinceReport >= 30) {\n",
+            "          sinceReport = 0;\n",
+            "          pthread_mutex_lock(&state->lock);\n",
+            "          if (state->session == session && state->control) oneios_send_ctrl(fd, 0x27u, &ts, sizeof(ts));\n",
+            "          pthread_mutex_unlock(&state->lock);\n",
+            "        }\n",
             "      }\n",
             "    }\n",
+            "    oneios_ring_unmap(&ring);\n",
             "    [crop[0] release]; [crop[1] release];"
         ).replace("$PORT", meta_port),
         "pump monotonic PTS, still queue, and MetadataDictionary",
@@ -1640,9 +1668,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             bool nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                         format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
             uint16_t cropW = frameWidth, cropH = frameHeight;
-            bool filled = nv12 ? fill_nv12(pixel, buf + 8, frameWidth, frameHeight$CROP)
+            bool filled = nv12 ? fill_nv12(pixel, picture, frameWidth, frameHeight$CROP)
                                : !still && format == kCVPixelFormatType_32BGRA &&
-                                 fill_bgra(pixel, buf + 8, frameWidth, frameHeight, &scratch$CROP);
+                                 fill_bgra(pixel, picture, frameWidth, frameHeight, &scratch$CROP);
             if (!filled) { CVPixelBufferRelease(pixel); continue; }
           }
 "#
@@ -1697,6 +1725,9 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
         concat!(
             "  // Commit the latest requested mode after open() and both session checks.\n",
             "  int wire[3] = {0};\n",
+            "  // First: this provider can map the picture ring, and says when its options end (5, below).\n",
+            "  const uint8_t ringAndEnd[] = {4, 5};\n",
+            "  (void)send(fd, ringAndEnd, 1, MSG_DONTWAIT);\n",
             "  oneios_send_requested_modes_locked(state, fd, wire);\n",
             "  const uint8_t requestFeatures[] = {3, 2}; // sensor RAW stills, then preview feedback\n",
             "  (void)send(fd, requestFeatures, sizeof(requestFeatures), MSG_DONTWAIT);\n",
@@ -1713,6 +1744,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "  __atomic_store_n(&g_oneios_mux_frame_role, 0, __ATOMIC_RELAXED);\n",
             "  pthread_mutex_unlock(&g_oneios_active_lock);\n",
             "  oneios_replay_controls_locked(state, control);\n",
+            "  (void)send(fd, ringAndEnd + 1, 1, MSG_DONTWAIT);\n",
             "  state->pumping = true;"
         ),
         "start_stream replay controls",
@@ -6109,13 +6141,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     }
 
     #[cfg(unix)]
-    #[test]
-    fn camera_provider_renders_calibrated_bayer() {
+    fn run_camera_c_test(source: &str) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-raw-render-{}", std::process::id()));
+        let exe = std::env::temp_dir().join(format!("oneios-{source}-{}", std::process::id()));
         let output = std::process::Command::new("clang")
             .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "raw_test.c", "-lm", "-o"])
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-lm", "-o"])
             .arg(&exe)
             .output()
             .unwrap();
@@ -6123,6 +6154,18 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let status = std::process::Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
         assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_renders_calibrated_bayer() {
+        run_camera_c_test("raw_test.c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_times_frames_by_the_fastest_one() {
+        run_camera_c_test("frames_test.c");
     }
 
     #[cfg(target_os = "macos")]
@@ -6806,7 +6849,7 @@ int main(void) {
         assert!(!patched.contains("registerVideoEncoder("));
         if raw.contains("#include \"nv12.h\"") {
             assert!(patched.contains("!still && format == kCVPixelFormatType_32BGRA"));
-            assert!(patched.contains("fill_bgra(pixel, buf + 8"));
+            assert!(patched.contains("fill_bgra(pixel, picture"));
             assert_eq!(patched.matches("free(scratch.bytes)").count(), 1);
             assert!(patched.contains("#define ONEIOS_CAMERA_BGRA 1"));
             assert!(!patched.contains("[video release];"));
@@ -6920,7 +6963,10 @@ int main(void) {
             "ONEIOS_OP_RESET_CONTROLS",
             "oneios_replay_controls",
             "oneios.camera.still",
-            "lastPts[tag]",
+            "oneios_frame_pts(&frameClock, tag, ts, arrived)",
+            "oneios_ring_map(&ring, passed, ringSize)",
+            "!oneios_ring_whole(&ring, &place)",
+            "oneios_ring_unmap(&ring);",
             "oneios_pick_stream_format",
             "oneios_update_outputs(base, (NSDictionary *)v)",
             "oneios_select_format_locked(state, wanted, &retired)",

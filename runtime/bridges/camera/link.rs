@@ -5,10 +5,11 @@
 use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
 use crate::proto::{OcCamera, OcFrame, OC_MAX_CAMERAS};
-use crate::ring::{ReadError, RingReader, CAM_RING_VERSION};
+use crate::ring::{Place, ReadError, RingReader, CAM_RING_VERSION};
 use crate::spawn::{reap_graceful, spawn_with_fd3};
 use crate::util::strerror;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -58,6 +59,8 @@ struct Shared {
     state: Mutex<State>,
     /// listed or gone became true ([`Camera::list`] waits on it)
     changed: Condvar,
+    /// Sent with each start: see [`msg::START_FLAG_UPRIGHT`].
+    upright: AtomicBool,
 }
 
 impl Shared {
@@ -242,7 +245,12 @@ impl Camera {
             last_still: 0,
             listener: None,
         };
-        let shared = Arc::new(Shared { socket: ours, state: Mutex::new(state), changed: Condvar::new() });
+        let shared = Arc::new(Shared {
+            socket: ours,
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            upright: AtomicBool::new(false),
+        });
         let receiver = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("camera-link".into()).spawn(move || receiver.receive());
         let Ok(thread) = thread else {
@@ -308,6 +316,12 @@ impl Camera {
         state.cameras.iter().take(max).copied().collect()
     }
 
+    /// Ask for upright previews from the next start on (see [`msg::START_FLAG_UPRIGHT`]). An older helper ignores it, and
+    /// each frame says what is left to turn.
+    pub fn set_upright(&self, upright: bool) {
+        self.shared.upright.store(upright, Ordering::Relaxed);
+    }
+
     /// Asks the helper to open a camera (`br_camera_start`). It does not wait: the result is an [`Event::State`].
     pub fn start(&self, role: u32, width: u32, height: u32, fps: u32) -> Result<(), i32> {
         self.start_with_still(role, width, height, fps, None)
@@ -366,7 +380,8 @@ impl Camera {
         self.shared.send_capture_change(&Msg {
             status: still_packed,
             seq: (u64::from(raw && still.is_some()) * msg::START_FLAG_RAW_STILL)
-                | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 },
+                | if require_fixed_fps { msg::START_FLAG_FIXED_FPS } else { 0 }
+                | if self.shared.upright.load(Ordering::Relaxed) { msg::START_FLAG_UPRIGHT } else { 0 },
             a: role,
             b: width,
             c: height,
@@ -383,6 +398,12 @@ impl Camera {
     /// Asks the helper to close the camera (`br_camera_stop`); the result is an [`Event::State`].
     pub fn stop(&self) -> Result<(), i32> {
         self.shared.send_capture_change(&Msg::new(Kind::Stop))
+    }
+
+    /// The same, when another start is likely at once: the helper keeps the camera configured for a moment
+    /// ([`msg::STOP_FLAG_KEEP`]). An older helper closes it.
+    pub fn stop_for_now(&self) -> Result<(), i32> {
+        self.shared.send_capture_change(&Msg { seq: msg::STOP_FLAG_KEEP, ..Msg::new(Kind::Stop) })
     }
 
     /// Asks the helper to set the rear camera torch / flashlight level (`0` = off, `1..=1000` = on).
@@ -467,6 +488,26 @@ impl Camera {
             Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
+    }
+
+    /// The newest unread preview of `role`, left in the ring ([`RingReader::newest_in_place`]).
+    pub fn frame_in_place(
+        &self,
+        role: u32,
+        frame: &mut OcFrame,
+        fits: impl Fn(&OcFrame) -> bool,
+    ) -> Result<Option<Place>, ReadError> {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        match &state.ring {
+            Some(ring) => ring.newest_in_place(&mut state.last, role, frame, fits),
+            None => Err(ReadError::Again),
+        }
+    }
+
+    /// The ring for another process to map ([`RingReader::share`]).
+    pub fn share_ring(&self) -> Option<(OwnedFd, u64)> {
+        self.shared.lock().ring.as_ref()?.share().ok()
     }
 
     /// Copies the newest unread still frame from the ring's still lane whose role matches `role`.

@@ -34,7 +34,7 @@
 //! | kind | direction | payload |
 //! |---|---|---|
 //! | `MSG_HELLO` (0x01) | guest -> host | `version: u32` |
-//! | `MSG_HELLO_REPLY` (0x81) | host -> guest | `version: u32`, `decode_codecs: u32`, `pool_bytes: u64`, `backend_name`; `flags` carries `encode_codecs` (`bit 0 = H264, bit 1 = HEVC`); `SCM_RIGHTS` carries client's isolated `O_RDONLY` pool fd |
+//! | `MSG_HELLO_REPLY` (0x81) | host -> guest | `version: u32`, `decode_codecs: u32`, `pool_bytes: u64`, `backend_name`; `flags` carries `encode_codecs` (`bit 0 = H264, bit 1 = HEVC`) and bit 2, frames in shared memory; `SCM_RIGHTS` carries client's isolated `O_RDONLY` pool fd |
 //! | `MSG_OPEN` (0x02) | guest -> host | `codec_idx: u32` (`0..=3`), `width: u32`, `height: u32` (header `session` = guest tag) |
 //! | `MSG_OPENED` (0x82) | host -> guest | `tag: u32`, `error: i32` (header `session` = host session id) |
 //! | `MSG_FEED` (0x03) | guest -> host | `pts: i64`, compressed frame bytes (Annex-B or raw VP9/AV1) |
@@ -50,6 +50,8 @@
 //! | `MSG_ENC_DRAIN` (0x12) | guest -> host | empty |
 //! | `MSG_ENC_SET_BITRATE` (0x13) | guest -> host | `bitrate_bps: u32` |
 //! | `MSG_ENC_CLOSE` (0x14) | guest -> host | empty |
+//! | `MSG_ENC_FRAMES` (0x15) | guest -> host | `size: u64`, `slot: u64`; `SCM_RIGHTS` carries the session's frame memory (`oneencoder::frames`), which goes on to the helper. Only with bit 2 of the HELLO_REPLY's `flags` |
+//! | `MSG_ENC_FEED_AT` (0x16) | guest -> host | `pts_us: i64`, `flags: u32`, `index: u32`: `MSG_ENC_FEED` of the frame in that slot |
 //! | `MSG_ENC_CODED` (0x91) | host -> guest | `pts_us: i64`, `flags: u32` (`bit 0 = key`, `bit 1 = eos`), Annex-B bytes |
 //! | `MSG_ENC_EOS` (0x92) | host -> guest | empty |
 //! | `MSG_ENC_ERROR` (0x93) | host -> guest | `error: i32` |
@@ -65,7 +67,7 @@ use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -109,6 +111,10 @@ pub const MSG_ENC_FEED: u16 = 0x0011;
 pub const MSG_ENC_DRAIN: u16 = 0x0012;
 pub const MSG_ENC_SET_BITRATE: u16 = 0x0013;
 pub const MSG_ENC_CLOSE: u16 = 0x0014;
+pub const MSG_ENC_FRAMES: u16 = 0x0015;
+pub const MSG_ENC_FEED_AT: u16 = 0x0016;
+/// In the HELLO_REPLY's flags: the two messages above are taken.
+const FLAG_SHARED_FRAMES: u16 = 1 << 2;
 pub const MSG_ENC_OPENED: u16 = 0x0090;
 pub const MSG_ENC_CODED: u16 = 0x0091;
 pub const MSG_ENC_EOS: u16 = 0x0092;
@@ -576,6 +582,8 @@ pub struct CodecConfig {
     pub codecs: u32,
     /// Enabled encoder codecs bitmask (`bit 0 = H264, bit 1 = HEVC`).
     pub encode_codecs: u32,
+    /// `ikernel-encoder-frames`: raw frames may come in shared memory.
+    pub shared_frames: bool,
     /// Use the stand-in backends instead of the NDK helper (`ONEIOS_IKERNEL_CODEC_SIM=1`, host tests).
     pub sim: bool,
     /// Pool reservation in bytes (`0` -> [`POOL_BYTES`]).
@@ -589,6 +597,7 @@ impl Default for CodecConfig {
             helper: String::new(),
             codecs: 0,
             encode_codecs: DEFAULT_ENCODE_CODECS,
+            shared_frames: true,
             sim: false,
             pool_bytes: 0,
         }
@@ -659,6 +668,8 @@ struct EncSess {
     height: u32,
     started: Instant,
     fed: u32,
+    /// of them in shared memory
+    fed_in_place: u32,
     coded: u32,
     coded_bytes: u64,
     idrs: u32,
@@ -670,6 +681,8 @@ struct EncSess {
 struct Conn {
     fd: OwnedFd,
     rx: Vec<u8>,
+    /// descriptors that came and whose message is not read yet
+    fds: VecDeque<OwnedFd>,
     tx: VecDeque<u8>,
     hello: bool,
     /// Per-client isolated sparse memfd; guest receives only an `O_RDONLY` fd to this pool.
@@ -690,6 +703,7 @@ struct Loop {
     strips: Strips,
     codecs: u32,
     encode_codecs: u32,
+    shared_frames: bool,
     events: Events,
     conns: BTreeMap<u64, Conn>,
     sessions: BTreeMap<u32, Sess>,
@@ -943,6 +957,7 @@ impl CodecServer {
             strips: Strips::for_cpus("xh-codec-copy", cpus),
             codecs,
             encode_codecs,
+            shared_frames: cfg.shared_frames,
             events: Arc::default(),
             conns: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -1069,6 +1084,7 @@ impl Loop {
                 Conn {
                     fd,
                     rx: Vec::new(),
+                    fds: VecDeque::new(),
                     tx: VecDeque::new(),
                     hello: false,
                     pool: None,
@@ -1082,16 +1098,17 @@ impl Loop {
         let mut buf = [0u8; 64 * 1024];
         loop {
             let Some(c) = self.conns.get_mut(&id) else { return false };
-            // SAFETY: read into local stack buffer.
-            let n = unsafe { libc::read(c.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n == 0 {
+            let n = match xh_core::fd::recv_with_fds(c.fd.as_fd(), &mut buf, 1, 0) {
+                Ok(got) => {
+                    c.fds.extend(got.fds);
+                    got.length
+                }
+                Err(e) => return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            };
+            if n == 0 || c.fds.len() > MAX_SESSIONS {
                 return false;
             }
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
-            }
-            c.rx.extend_from_slice(&buf[..n as usize]);
+            c.rx.extend_from_slice(&buf[..n]);
             loop {
                 let Some(c) = self.conns.get_mut(&id) else { return false };
                 if c.rx.len() < HEADER_LEN {
@@ -1171,12 +1188,13 @@ impl Loop {
                         return false;
                     }
                 };
+                let shared = if self.shared_frames { FLAG_SHARED_FRAMES } else { 0 };
                 let mut reply = Vec::with_capacity(32);
                 reply.extend_from_slice(&VERSION.to_le_bytes());
                 reply.extend_from_slice(&self.codecs.to_le_bytes());
                 reply.extend_from_slice(&client_pool.size.to_le_bytes());
                 reply.extend_from_slice(self.backend.name().as_bytes());
-                let m = message_with_flags(MSG_HELLO_REPLY, (self.encode_codecs & 0x03) as u16, 0, &reply);
+                let m = message_with_flags(MSG_HELLO_REPLY, (self.encode_codecs & 0x03) as u16 | shared, 0, &reply);
                 let c = self.conns.get_mut(&id).unwrap();
                 if !send_with_fd(c.fd.as_raw_fd(), &m, ro_fd.as_raw_fd()) {
                     return false;
@@ -1242,6 +1260,29 @@ impl Loop {
                         self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
                     } else {
                         self.poll_encoder(h.session);
+                    }
+                }
+            }
+            MSG_ENC_FRAMES => {
+                let fd = self.conns.get_mut(&id).and_then(|c| c.fds.pop_front());
+                let (Some(fd), 16, true) = (fd, p.len(), self.shared_frames) else { return false };
+                let (size, slot) =
+                    (u64::from_le_bytes(p[..8].try_into().unwrap()), u64::from_le_bytes(p[8..].try_into().unwrap()));
+                if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
+                    // Refused: the guest never sees the helper's mark and goes on with MSG_ENC_FEED.
+                    let _ = s.encoder.share_frames(fd, size, slot);
+                }
+            }
+            MSG_ENC_FEED_AT => {
+                let (16, Some(flags), Some(index)) = (p.len(), u(8), u(12)) else { return false };
+                let pts_us = i64::from_le_bytes(p[0..8].try_into().unwrap());
+                if let Some(s) = self.enc_sessions.get_mut(&h.session).filter(|s| s.conn == id) {
+                    s.fed += 1;
+                    s.fed_in_place += 1;
+                    s.sync_requests += flags & 1;
+                    self.counters.encode_fed.fetch_add(1, Ordering::Relaxed);
+                    if s.encoder.feed_shared(index, pts_us, flags & 1 != 0).is_err() {
+                        self.send(id, &message(MSG_ENC_ERROR, h.session, &ERR_ENCODER_FAILED.to_le_bytes()));
                     }
                 }
             }
@@ -1391,6 +1432,7 @@ impl Loop {
                 height: req.height,
                 started: Instant::now(),
                 fed: 0,
+                fed_in_place: 0,
                 coded: 0,
                 coded_bytes: 0,
                 idrs: 0,
@@ -1531,12 +1573,13 @@ impl Loop {
         let avg_fps_tenths = u64::from(s.coded).saturating_mul(10_000) / elapsed_ms;
         let avg_kbps = s.coded_bytes.saturating_mul(8) / elapsed_ms;
         logi!(
-            "codec: session {} closed: encode {} {}x{}, fed {}, coded {} ({}s avgFps={}.{} avgKbps={} idr={}), sync requests {}, bitrate changes {}",
+            "codec: session {} closed: encode {} {}x{}, fed {} ({} in place), coded {} ({}s avgFps={}.{} avgKbps={} idr={}), sync requests {}, bitrate changes {}",
             session,
             codec_name(ENCODER_CODECS[s.codec]),
             s.width,
             s.height,
             s.fed,
+            s.fed_in_place,
             s.coded,
             elapsed_ms / 1000,
             avg_fps_tenths / 10,
@@ -1936,7 +1979,8 @@ mod tests {
             self.pool = Some(unsafe { OwnedFd::from_raw_fd(got) });
             let h = Header::decode(&buf).unwrap();
             assert_eq!(h.kind, MSG_HELLO_REPLY);
-            self.encode_codecs = h.flags;
+            assert_eq!(h.flags & FLAG_SHARED_FRAMES, FLAG_SHARED_FRAMES);
+            self.encode_codecs = h.flags & 3;
             let p = &buf[HEADER_LEN..HEADER_LEN + h.len as usize];
             assert_eq!(u32::from_le_bytes(p[0..4].try_into().unwrap()), VERSION);
             assert_eq!(&p[16..], backend.as_bytes());
@@ -2418,6 +2462,90 @@ mod tests {
     }
 
     #[test]
+    fn shared_frames_reach_the_encoder_with_their_descriptor() {
+        type Seen = Arc<Mutex<Vec<String>>>;
+        struct Sharing(Seen);
+        impl Backend for Sharing {
+            fn name(&self) -> &'static str {
+                "sharing-encoder"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                Some(Box::new(Sharing(self.0.clone())))
+            }
+        }
+        impl Session for Sharing {
+            fn feed(&mut self, frame: &[u8], pts: i64, _: bool) -> Result<(), i32> {
+                self.0.lock().unwrap().push(format!("socket {pts} {}", frame.len()));
+                Ok(())
+            }
+            fn share_frames(&mut self, fd: OwnedFd, size: u64, slot: u64) -> bool {
+                // SAFETY: fstat into a local.
+                let held = unsafe {
+                    let mut st: libc::stat = zeroed();
+                    assert_eq!(libc::fstat(fd.as_raw_fd(), &mut st), 0);
+                    st.st_size
+                };
+                self.0.lock().unwrap().push(format!("memory {held} {size} {slot}"));
+                true
+            }
+            fn feed_shared(&mut self, index: u32, pts: i64, key: bool) -> Result<(), i32> {
+                self.0.lock().unwrap().push(format!("slot {index} {pts} {key}"));
+                if index < 3 {
+                    Ok(())
+                } else {
+                    Err(libc::EINVAL)
+                }
+            }
+            fn drain(&mut self) -> Result<(), i32> {
+                Ok(())
+            }
+            fn poll(&mut self, _: &mut [u8]) -> Result<oneencoder::backend::Polled, i32> {
+                Ok(Default::default())
+            }
+        }
+        let seen: Seen = Seen::default();
+        let pool = Arc::new(Pool::create("oneios-codec-test-shared", 1 << 20).unwrap());
+        let server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("shared"), codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(Sharing(seen.clone()))),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("changing-format-test");
+        let (sid, err, _) = p.open_encode(EncOpenMsg { codec: 1, width: 64, height: 64, ..Default::default() });
+        assert_eq!(err, 0);
+        let memory = Pool::create("oneios-codec-test-frames", 4096 + 3 * 8192).unwrap();
+        let said = [(4096u64 + 3 * 8192).to_le_bytes(), 8192u64.to_le_bytes()].concat();
+        assert!(send_with_fd(p.s.as_raw_fd(), &message(MSG_ENC_FRAMES, sid, &said), memory.fd.as_raw_fd()));
+        let feed = |pts: i64, flags: u32, index: u32| {
+            [&pts.to_le_bytes()[..], &flags.to_le_bytes(), &index.to_le_bytes()].concat()
+        };
+        p.send(MSG_ENC_FEED_AT, sid, &feed(0, 1, 0));
+        p.feed_encode(sid, 33_333, false, &[0; 64 * 64 * 3 / 2]);
+        p.send(MSG_ENC_FEED_AT, sid, &feed(66_666, 0, 2));
+        p.send(MSG_ENC_FEED_AT, sid, &feed(99_999, 0, 7));
+        let (h, payload) = p.recv();
+        assert_eq!((h.kind, payload), (MSG_ENC_ERROR, ERR_ENCODER_FAILED.to_le_bytes().to_vec()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "memory 28672 28672 8192",
+                "slot 0 0 true",
+                "socket 33333 6144",
+                "slot 2 66666 false",
+                "slot 7 99999 false"
+            ]
+        );
+        // The message without its descriptor breaks the wire.
+        p.send(MSG_ENC_FRAMES, sid, &said);
+        let mut end = [0u8; 1];
+        assert_eq!(io::Read::read(&mut p.s, &mut end).unwrap_or(0), 0);
+    }
+
+    #[test]
     fn hardware_encode_session_lifecycle_h264_and_hevc() {
         let srv = server("encode", 0xf);
         let mut p = Peer::connect(&srv.path);
@@ -2571,7 +2699,7 @@ mod tests {
         server.stop();
         let closed = log.texts().into_iter().find(|l| l.contains("closed: encode H.264 1280x720")).unwrap();
         assert!(
-            closed.contains("fed 3, coded 3")
+            closed.contains("fed 3 (0 in place), coded 3")
                 && closed.contains("avgFps=")
                 && closed.contains("avgKbps=")
                 && closed.contains("idr=2"),
