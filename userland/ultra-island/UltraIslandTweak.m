@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "ScreenCorners.h"
 #include "ultra_island_geometry.h"
 #include "ultra_island_targets.h"
 
@@ -639,62 +640,6 @@ static void installVolumeSlider(void)
     NSLog(@"oneios-volume: SpringBoard slider adapter installed");
 }
 
-@protocol OneiOSSceneCorners
-@property(nonatomic, readonly) CGFloat topLeft, bottomLeft, bottomRight, topRight;
-- (instancetype)initWithTopLeft:(CGFloat)topLeft bottomLeft:(CGFloat)bottomLeft
-                    bottomRight:(CGFloat)bottomRight topRight:(CGFloat)topRight;
-@end
-
-static Class sceneCornersClass;
-static id (*originalSceneCorners)(id, SEL, id, id, BOOL, id);
-static CGFloat (*screenCornerRadius)(id, SEL);
-
-/* UIKit rounds the keyboard's bottom corners, and everything else concentric with the window, with the radii SpringBoard
- * puts in the app's scene settings. Those come from a table by screen type (62 for this one), not from MobileGestalt.
- * Send the panel's own radius instead, the one ikernel put in the registry (ikernel-corner-radius). */
-static id sceneCorners(id handle, SEL selector, id windowScene, id identity, BOOL primary, id splitContext)
-{
-    id result = originalSceneCorners(handle, selector, windowScene, identity, primary, splitContext);
-    if (![result isKindOfClass:sceneCornersClass])
-        return result;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    UIScreen *screen = UIScreen.mainScreen;
-#pragma clang diagnostic pop
-    CGFloat panel = screen ? screenCornerRadius(screen, sel_registerName("_displayCornerRadius")) : 0;
-    id<OneiOSSceneCorners> stock = result;
-    CGFloat topLeft = ultra_scene_corner(stock.topLeft, panel), topRight = ultra_scene_corner(stock.topRight, panel);
-    CGFloat bottomLeft = ultra_scene_corner(stock.bottomLeft, panel);
-    CGFloat bottomRight = ultra_scene_corner(stock.bottomRight, panel);
-    if (topLeft == stock.topLeft && topRight == stock.topRight && bottomLeft == stock.bottomLeft &&
-        bottomRight == stock.bottomRight)
-        return result;
-    static dispatch_once_t logged;
-    dispatch_once(&logged, ^{
-        NSLog(@"oneios-corners: app scenes %.1f -> %.1f", stock.bottomLeft, bottomLeft);
-    });
-    return [(id<OneiOSSceneCorners>)[sceneCornersClass alloc] initWithTopLeft:topLeft bottomLeft:bottomLeft
-                                                                  bottomRight:bottomRight topRight:topRight];
-}
-
-static void installSceneCorners(void)
-{
-    Class handle = objc_getClass("SBDeviceApplicationSceneHandle");
-    Class corners = objc_getClass("BSCornerRadiusConfiguration");
-    Method method = sceneCornersMethod(handle, corners);
-    Method radius = screenCornerRadiusMethod();
-    if (!method || !radius) {
-        NSLog(@"oneios-corners: stock scene corners retained (handle=%d corners=%d method=%d radius=%d)",
-            handle != Nil, corners != Nil, method != NULL, radius != NULL);
-        return;
-    }
-    sceneCornersClass = corners;
-    screenCornerRadius = (CGFloat (*)(id, SEL))method_getImplementation(radius);
-    originalSceneCorners = (id (*)(id, SEL, id, id, BOOL, id))method_getImplementation(method);
-    installMethod(handle, method_getName(method), method, (IMP)sceneCorners);
-    NSLog(@"oneios-corners: SpringBoard scene adapter installed");
-}
-
 static __unsafe_unretained id keptList;
 static void (*originalTodayRows)(id, SEL, id);
 static void (*originalSetRows)(id, SEL, NSRange);
@@ -818,6 +763,11 @@ __attribute__((constructor))
 static void initialize(void)
 {
     @autoreleasepool {
+        /* The keyboard's own process. It has no ONEIOS_ULTRA_MODEL: the panel's radius alone decides. */
+        if (!strcmp(getprogname(), "InputUI")) {
+            oneios_install_keyboard_corners();
+            return;
+        }
         NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
         if (!bundleId || [bundleId caseInsensitiveCompare:@"com.apple.springboard"] != NSOrderedSame)
             return;
@@ -831,7 +781,8 @@ static void initialize(void)
             installHomeGrid();
         if (ultra_volume_enabled(model, getenv("ONEIOS_VOLUME_RIGHT")))
             installVolumeSlider();
-        installSceneCorners();
+        oneios_install_screen_corners();
+        oneios_install_keyboard_corners();
         installTodayView();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");
         if (gridOnly && !strcmp(gridOnly, "1"))

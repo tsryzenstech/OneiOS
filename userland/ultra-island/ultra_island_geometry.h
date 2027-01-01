@@ -41,9 +41,17 @@ bool ultra_volume_enabled(const char *model, const char *enabled);
 bool ultra_volume_trailing(long orientation);
 /* The slider's center from the top, in points; `stock` on a screen that is not this panel in portrait. */
 double ultra_volume_center(double width, double height, double stock);
-/* A corner of an app scene: SpringBoard hands each app the iPhone's radius by screen type. `panel` is this phone's own radius
- * from the registry; a smaller one wins. Without a usable one the stock radius stays. */
+/* The display's corner radius as SpringBoard takes it from its table of iPhones. `panel` is this phone's own radius from
+ * the registry; a smaller one wins. Without a usable one the stock radius stays. */
 double ultra_scene_corner(double stock, double panel);
+/* A panel whose corners look square. What fills such a screen gets 0. */
+bool ultra_square_panel(double panel);
+/* The radius of an app's card on a square panel, before its scale is applied: 0 at full size, where it touches the screen's
+ * edges, and the iPhone's `card` from 92% down. */
+double ultra_card_corner(double scale, double card);
+/* The Home Screen editor's add button. SpringBoard's own formula is the smaller of half the height and the display's
+ * radius less 24. With a square panel that is negative. */
+double ultra_add_widget_corner(double stock, double height);
 ultra_island_rect ultra_island_cutout(double width, double height);
 ultra_island_layout ultra_island_compute(double width, double height, ultra_island_rect stock,
     double alpha, bool active, ultra_island_preferences preferences);

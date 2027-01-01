@@ -4,32 +4,9 @@
 
 #import <objc/runtime.h>
 #include <string.h>
+#include "island_methods.h"
 
 typedef id (*IslandGetter)(id, SEL);
-
-/* GNU libobjc includes the argument frame size/offset after the type. */
-static BOOL islandTypeMatches(const char *type, const char *expected)
-{
-    size_t len = strlen(expected);
-    return !strncmp(type, expected, len) && type[len + strspn(type + len, "0123456789")] == '\0';
-}
-
-static Method checkedMethod(Class cls, SEL selector, const char *result, const char *argument)
-{
-    Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
-    if (!method || method_getNumberOfArguments(method) != (argument ? 3 : 2))
-        return NULL;
-    char type[129] = {0};
-    method_getReturnType(method, type, sizeof type - 1);
-    if (!islandTypeMatches(type, result))
-        return NULL;
-    if (argument) {
-        method_getArgumentType(method, 2, type, sizeof type - 1);
-        if (!islandTypeMatches(type, argument))
-            return NULL;
-    }
-    return method;
-}
 
 /* The library's constructor installs these adapters before SpringBoard's main. A message to a UIKit class there runs its
  * +initialize, and UIScreen's asks the render server for the displays. backboardd refuses that until its window server is
@@ -41,11 +18,6 @@ static BOOL islandInherits(Class cls, Class base)
         if (c == base)
             return YES;
     return NO;
-}
-
-static Method screenCornerRadiusMethod(void)
-{
-    return checkedMethod(objc_getClass("UIScreen"), sel_registerName("_displayCornerRadius"), @encode(CGFloat), NULL);
 }
 
 /* Only install if each argument and result used by the grid adapter still
@@ -63,22 +35,6 @@ static BOOL homeGridMethods(Class list, Class metrics)
         checkedMethod(metrics, sel_registerName("setIconInsets:"), @encode(void), @encode(UIEdgeInsets));
 }
 
-static BOOL methodTakes(Method method, const char *result, const char *const *arguments, unsigned count)
-{
-    if (!method || method_getNumberOfArguments(method) != count + 2)
-        return NO;
-    char type[129] = {0};
-    method_getReturnType(method, type, sizeof type - 1);
-    if (!islandTypeMatches(type, result))
-        return NO;
-    for (unsigned i = 0; i < count; ++i) {
-        method_getArgumentType(method, i + 2, type, sizeof type - 1);
-        if (!islandTypeMatches(type, arguments[i]))
-            return NO;
-    }
-    return YES;
-}
-
 /* majorAxisCenterWithButtons:forInterfaceOrientation:bounds: takes a struct and returns a double, so every type counts. */
 static Method volumeCenterMethod(Class slider)
 {
@@ -86,25 +42,6 @@ static Method volumeCenterMethod(Class slider)
     Method method = slider ? class_getInstanceMethod(slider,
         sel_registerName("majorAxisCenterWithButtons:forInterfaceOrientation:bounds:")) : NULL;
     return methodTakes(method, @encode(CGFloat), arguments, 3) ? method : NULL;
-}
-
-/* The method that makes an app scene's corner radii, if it and the value class still have the 24C69 signatures. */
-static Method sceneCornersMethod(Class handle, Class corners)
-{
-    static const char *const arguments[] = {@encode(id), @encode(id), @encode(BOOL), @encode(id)};
-    static const char *const radii[] = {@encode(CGFloat), @encode(CGFloat), @encode(CGFloat), @encode(CGFloat)};
-    static const char *const getters[] = {"topLeft", "bottomLeft", "bottomRight", "topRight"};
-    if (!handle || !corners)
-        return NULL;
-    for (unsigned i = 0; i < 4; ++i)
-        if (!checkedMethod(corners, sel_registerName(getters[i]), @encode(CGFloat), NULL))
-            return NULL;
-    SEL init = sel_registerName("initWithTopLeft:bottomLeft:bottomRight:topRight:");
-    if (!methodTakes(class_getInstanceMethod(corners, init), @encode(id), radii, 4))
-        return NULL;
-    Method method = class_getInstanceMethod(handle, sel_registerName(
-        "_sceneCornerRadiusConfigurationForLayoutWindowScene:displayIdentity:isPrimary:splitPIPContext:"));
-    return methodTakes(method, @encode(id), arguments, 4) ? method : NULL;
 }
 
 /* On 24B156 the regular and super-high-level sensor covers belong to the same

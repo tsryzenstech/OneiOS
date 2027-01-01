@@ -76,19 +76,69 @@ from the next switch (`ONEIOS_VOLUME_RIGHT=0` in the SpringBoard job). `ikernel-
 library on this phone as long as the slider needs it. The key-press bulge SpringBoard draws at the screen's edge comes
 from the iPhone's button positions and is not moved. **Host-tested, not booted.**
 
-## App scene corners
+## Screen corners
 
-SpringBoard puts four corner radii in each app's scene settings. UIKit rounds the keyboard's bottom corners and other
-views concentric with the window by them. They come from a table by screen type, 62 points here, whatever MobileGestalt
-says about the panel. The library wraps
-`-[SBDeviceApplicationSceneHandle _sceneCornerRadiusConfigurationForLayoutWindowScene:displayIdentity:isPrimary:splitPIPContext:]`
-and lowers each radius to `-[UIScreen _displayCornerRadius]`, the radius ikernel put in the registry
-(`ikernel-corner-radius`, 2 on `SM-S928*`). With the iPhone's 62 there it changes nothing. It checks the method's and
-`BSCornerRadiusConfiguration`'s type encodings first, and also runs with `ONEIOS_HOME_GRID_ONLY=1`.
+An iPhone's screen has round corners of 62 points. The S24 Ultra's is a rectangle. `ScreenCorners.m` fits iOS to it.
+All of this was read in 24C69.
 
-SpringBoard logs `oneios-corners: SpringBoard scene adapter installed`, then once `oneios-corners: app scenes 62.0 -> 2.0`.
-`stock scene corners retained` means the adapter did not apply. With both `ikernel-home-grid=0` and
-`ikernel-volume-right=0` the library is not loaded and the keyboard keeps the iPhone's corners. **Host-tested, not booted.**
+**The source.** SpringBoard takes the display's radius from SpringBoardHome's `SBHDisplayCornerRadiusForScreenType` and
+`SBHDisplayCornerMetricsForScreenType`, a constant table by screen type: 62 for 480 × 1040 points, whatever MobileGestalt
+says. It writes that 62 into its own and every app's device context, where `-[UIScreen _displayCornerRadius]` reads it
+before MobileGestalt, into the scene settings of each app, of the keyboard (`SBInputUISceneController`) and of the system
+windows, and uses it in the app switcher and the cover sheet. So the registry's 2 never got further than the few callers
+of `SBFEffectiveDisplayCornerRadius`, and the adapter before this one, which lowered an app's 62 to UIScreen's 62, did
+nothing: its `app scenes` line is in none of the phone's logs.
+
+The library replaces both functions through a `__DATA,__interpose` section, which dyld also applies to the shared cache,
+and lowers the answer to MobileGestalt's `DeviceCornerRadius`, the radius ikernel puts in the registry
+(`ikernel-corner-radius`, 2 on `SM-S928*`). Five methods that pass the answer on are wrapped too:
+`-[UISMutableDeviceContext setDeviceInfoValue:forKey:]` (that key only), `-[SBFluidSwitcherViewController
+displayCornerRadii]`, `-[SBCoverSheetSlidingViewController _displayCornerMetrics]`,
+`-[SBDeviceApplicationSceneViewController _displayCornerRadii]` and `-[BSCornerRadiusConfiguration
+sbh_initWithCornerMetrics:]` (only a corner that equals the display's). They find nothing to do when the interposing
+works, and do the same work when it does not. The Dock's shape is computed inside SpringBoardHome, which calls its own table
+directly, so the Dock keeps its stock radius.
+
+**Why 2 and not 0.** SpringBoard and UIKit read 0 as a phone with a home button: `isRoundCornerPhone`, the switcher's card
+corners, the Home Screen's page layout and the choice of a screen type all compare with 0. 2 points is also what One UI
+gives the panel.
+
+**Cards.** With a square display the switcher would move square cards. On a square panel (1 to 5 points):
+
+- `-[SBDeckSwitcherModifier _unscaledCardCornerRadius]` keeps the iPhone's 62, so the app switcher's cards look as before.
+- The home gesture, going home and the zoom from the Home Screen give a card 0 at full size and 62 from 92% down, linear in
+  between (`ultra_card_corner`). Both ends of an animation are 0 at the screen's edges, so nothing jumps as it ends.
+- A full screen app, a swipe between apps and the end of the zoom out of the switcher give 0. SpringBoard then sets no corner
+  mask on the app's view, the path of a home button phone. By reading, an app at rest
+  loses one offscreen pass per composited frame. That is not measured.
+
+These methods run where SpringBoard already asks for a radius. The library adds no timer and no work per frame of its own.
+
+**Keyboard.** The keyboard is drawn by `/Applications/InputUI.app/InputUI`, not by SpringBoard or the app. ikernel loads the
+library there too (`wants_ultra_island_dylib`), for one hook:
+`-[UIKBBackdropView _updateCornerRadiiIfNecessaryWithTopRadius:useDeviceCorners:]`. It is the only code in UIKit that gives the docked
+tray its corners. That emoji, dictation and a third-party keyboard lie on the same tray is a conclusion from that,
+not seen. UIKit gives it 27 points at the top and the scene's radius at the bottom. Docked, it now
+gets 0 at all four corners. The floating and the minimized keyboard pass `NO` for device corners and stay round, and so does the
+background of a lone shortcut bar. An app that draws the keyboard in its own process does not have the library: its bottom corners
+get 2 from the scene, its top corners stay at 27.
+
+**Side effects of a small radius** (the callers that do arithmetic with it in SpringBoard, UIKit and 37 other UI frameworks). Spotlight's field keeps its lower limit of 8 points. The
+wallpaper gallery's cards get the display's 2 points and so look square.
+
+**The add button** of the Home Screen's editor computes its radius as the display's less 24, without a lower limit. The library
+gives it the stock shape when that is negative.
+
+Every method is checked for class, selector and all types first. A mismatch logs `oneios-corners: stock -[...] retained` and
+changes nothing. SpringBoard logs `oneios-corners: SpringBoard corner adapter installed (table=1 sources=5/5 cards=9/9)`, then
+`oneios-corners: display corners 62.0 -> 2.0 (table)`. Another word in the parentheses (`device context`, `switcher`, `scene`,
+`cover sheet`, `app view`) means that dyld did not interpose and the method did it. InputUI logs `oneios-corners: keyboard adapter
+installed in InputUI` and, at the first keyboard, `oneios-corners: docked keyboard square (top 27.0 -> 0)`.
+
+`oneios-tool phone conf set ikernel-corner-radius=iphone` turns all of it off from the next switch: with 62 in the registry
+there is nothing to lower. With both `ikernel-home-grid=0` and `ikernel-volume-right=0` SpringBoard does not get the library
+settings and keeps the iPhone's corners, and only the keyboard is square. Other Ultra models keep them too, until `ikernel-corner-radius` gives them a radius.
+**Host-tested, not booted.**
 
 ## Before SpringBoard's main
 
@@ -105,11 +155,12 @@ of the three boots logged with it the first SpringBoard aborted and launchd star
 the abort's stack is the one after `objc_opt_class(UIScreen)`. In two boots of the same day without the adapter the first
 SpringBoard lived, although backboardd enabled the query 6.9 s and 8.2 s after SpringBoard was started. The constructor
 now finds classes with `objc_getClass` and walks them with `class_getSuperclass`, which run no `+initialize`
-(`islandInherits`, `screenCornerRadiusMethod`). `test_island_targets.m` checks that, and 24C69's `class_getInstanceMethod`
+(`islandInherits`, `exactMethod`). `test_island_targets.m` checks that, and 24C69's `class_getInstanceMethod`
 passes the lookup only the resolver flag, not the initialize one. A lookup of a method that does not exist can still send
-`+resolveInstanceMethod:` and so run `+initialize`: if a later iOS drops `_displayCornerRadius`, look here first.
+`+resolveInstanceMethod:` and so run `+initialize`: if a later iOS drops a hooked method, look here first. The library no longer
+touches `UIScreen`.
 
-**Host-tested, not booted.** On the phone, `oneios-corners: SpringBoard scene adapter installed` must come
+**Host-tested, not booted.** On the phone, `oneios-corners: SpringBoard corner adapter installed` must come
 from the first SpringBoard, within a second of `oneios-home`, with no `Unable to query displays` and one `Successfully spawned SpringBoard` in iOS's log.
 
 ## Preferences
@@ -151,6 +202,26 @@ clang -Wall -Wextra -Werror -idirafter "$(gcc -print-file-name=include)" \
 swiftc -swift-version 6 "$M/TelemetryModel.swift" "$M/IslandSettings.swift" \
   "$U/test_island_settings.swift" -o "$D/test-settings"
 "$D/test-settings"
+```
+
+`test_screen_corners.m` runs `ScreenCorners.m` in a stand-in for SpringBoard and one for InputUI, each with the panel's radius
+and with `iphone`. It needs macOS, whose dyld does the interposing, also over a missing function (InputUI):
+
+```sh
+D="$PWD/out/screen-corners" U=userland/ultra-island
+mkdir -p "$D/UIKit"
+printf '#import <CoreGraphics/CoreGraphics.h>\n@interface UIView : NSObject\n@property CGRect bounds;\n@end\n' > "$D/UIKit/UIKit.h"
+set -- -Wall -Wextra -Werror -fobjc-arc -framework Foundation -framework CoreGraphics
+clang "$@" -DTABLE -dynamiclib "$U/test_screen_corners.m" -install_name "$D/libtable.dylib" -o "$D/libtable.dylib"
+clang "$@" -I"$D" -DINSERT -dynamiclib "$U/test_screen_corners.m" "$U/ScreenCorners.m" "$U/ultra_island_geometry.c" \
+  -Wl,-U,_SBHDisplayCornerRadiusForScreenType,-U,_SBHDisplayCornerMetricsForScreenType,-U,_SBHScreenTypeForCurrentDevice \
+  -o "$D/libcorners.dylib"
+clang "$@" -DSPRINGBOARD "$U/test_screen_corners.m" "$D/libtable.dylib" -o "$D/SpringBoard"
+clang "$@" "$U/test_screen_corners.m" -o "$D/InputUI"
+for p in SpringBoard InputUI; do
+  DYLD_INSERT_LIBRARIES="$D/libcorners.dylib" "$D/$p"
+  DYLD_INSERT_LIBRARIES="$D/libcorners.dylib" "$D/$p" iphone
+done
 ```
 
 The [handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
