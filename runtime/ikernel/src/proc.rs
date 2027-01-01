@@ -1913,6 +1913,8 @@ enum UiSchedTier {
     /// Heavy background wallpaper/poster extensions (`MercuryPosterExtension`, etc.) so they cannot starve compositing:
     /// `nice +4`, `uclamp.min = 0`.
     BackgroundPoster,
+    /// `launchd` and `runningboardd`, which an opening app waits for (`app-open`): `nice -4`, `uclamp.min = 0`.
+    LaunchPath,
     /// All other daemons and helpers: explicit reset to `nice 0`, `uclamp.min = 0` so boosted parents never leak clamp.
     Default,
 }
@@ -1921,7 +1923,7 @@ impl UiSchedTier {
     fn nice(self) -> c_int {
         match self {
             UiSchedTier::CompositorOrShell => -8,
-            UiSchedTier::ForegroundApp => -4,
+            UiSchedTier::ForegroundApp | UiSchedTier::LaunchPath => -4,
             UiSchedTier::BackgroundPoster => 4,
             UiSchedTier::Default => 0,
         }
@@ -1931,7 +1933,7 @@ impl UiSchedTier {
         match self {
             UiSchedTier::CompositorOrShell => 768,
             UiSchedTier::ForegroundApp => 512,
-            UiSchedTier::BackgroundPoster | UiSchedTier::Default => 0,
+            UiSchedTier::BackgroundPoster | UiSchedTier::LaunchPath | UiSchedTier::Default => 0,
         }
     }
 }
@@ -1954,6 +1956,15 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
         return UiSchedTier::ForegroundApp;
     }
     UiSchedTier::Default
+}
+
+/// The tier an image starts with: `app-open` moves the processes `threads.rs` names.
+fn starting_ui_sched_tier(path: &[u8], app_open: bool) -> UiSchedTier {
+    match threads::classify_process_sched_tier(path) {
+        threads::ProcessSchedTier::LaunchPath if app_open => UiSchedTier::LaunchPath,
+        threads::ProcessSchedTier::WidgetRenderer if app_open => UiSchedTier::Default,
+        _ => classify_ui_sched_tier(path),
+    }
 }
 
 #[repr(C)]
@@ -2039,7 +2050,7 @@ fn read_current_sched() -> Result<SchedReadback, c_int> {
 /// `sched_setattr` / `nice` readback, and logs ONCE if `sched_setattr` fails with `errno` instead of silently ignoring.
 /// Never switches to realtime (`SCHED_FIFO`/`SCHED_RR`) so One UI's return path is always preserved.
 fn apply_ui_sched_tier(path: &[u8]) {
-    let tier = classify_ui_sched_tier(path);
+    let tier = starting_ui_sched_tier(path, crate::features::on(crate::features::Feature::AppOpen));
     let base = match path.iter().rposition(|&b| b == b'/') {
         Some(slash) => &path[slash + 1..],
         None => path,
@@ -3576,6 +3587,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         result
     };
 
+    let app = classify_ui_sched_tier(effective_gpath.to_bytes()) == UiSchedTier::ForegroundApp;
+    if crate::loader::readahead::launch_app(effective_gpath.to_bytes(), app) {
+        crate::home_cores::app_spawned();
+    }
     let host = if setexec { 0 } else { fork_guest(pid) };
     if host < 0 {
         let e = errno();
@@ -7339,6 +7354,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn app_open_moves_only_the_launch_path_and_the_widgets() {
+        let widget = &b"/Applications/WidgetRenderer_Default.app/WidgetRenderer_Default"[..];
+        assert_eq!(starting_ui_sched_tier(widget, true), UiSchedTier::Default);
+        assert_eq!(starting_ui_sched_tier(widget, false), UiSchedTier::ForegroundApp);
+        for path in [&b"/sbin/launchd"[..], b"/usr/libexec/runningboardd"] {
+            assert_eq!(starting_ui_sched_tier(path, true), UiSchedTier::LaunchPath);
+            assert_eq!(starting_ui_sched_tier(path, false), UiSchedTier::Default);
+        }
+        for path in [&b"/usr/libexec/backboardd"[..], b"/Applications/Preferences.app/Preferences", b"/usr/libexec/lsd"]
+        {
+            assert_eq!(starting_ui_sched_tier(path, true), classify_ui_sched_tier(path));
+        }
+    }
+
+    #[test]
     fn ui_sched_readback_stays_sched_other_and_logs_once() {
         let flag = AtomicU32::new(0);
         assert!(sched_log_once(&flag));
@@ -7349,7 +7379,7 @@ pub(crate) mod tests {
         assert_eq!(before.policy, crate::sys::SCHED_OTHER as u32, "test thread must run under normal CFS");
 
         // Default tier resets nice=0, uclamp.min=0 and must never switch to realtime.
-        apply_ui_sched_tier(b"/sbin/launchd");
+        apply_ui_sched_tier(b"/usr/libexec/lsd");
         let after = read_current_sched().expect("SYS_sched_getattr must succeed after apply_ui_sched_tier");
         assert_eq!(after.policy, crate::sys::SCHED_OTHER as u32);
         assert_eq!(after.util_min, 0);

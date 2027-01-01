@@ -40,8 +40,35 @@ pub fn parse(line: &str) -> Option<Event> {
     None
 }
 
-/// The longest line logged whole; a longer one is cut (iOS's processes write to the same pipe).
-const LINE_MAX: usize = 2048;
+/// The longest line taken whole; a longer one is cut (iOS's processes write to the same pipe).
+const LINE_MAX: usize = 16 << 10;
+
+/// Logs `line` in pieces of what one line of the log holds: the GPU host's counters of a minute are longer, and the
+/// pipelines it made are at their end. The pieces after the first start with `who+:`.
+fn log_whole(who: &str, line: &str, mut out: impl FnMut(&str)) {
+    let whole;
+    let mut rest = if line.starts_with(who) || line.starts_with("gpu-host:") || line.starts_with("ikernel:") {
+        line
+    } else {
+        whole = format!("{who}: {line}");
+        &whole
+    };
+    let mut piece = String::new();
+    loop {
+        let fits = xh_core::text::truncate(rest, xh_core::log::LINE_MAX - piece.len());
+        // Between two words, unless one word fills the line.
+        let end = if fits.len() == rest.len() { fits.len() } else { fits.rfind(' ').map_or(fits.len(), |i| i + 1) };
+        piece.push_str(&rest[..end]);
+        out(&piece);
+        rest = &rest[end..];
+        if rest.is_empty() {
+            return;
+        }
+        piece.clear();
+        piece.push_str(who);
+        piece.push_str("+: ");
+    }
+}
 
 pub type Log = BufReader<std::fs::File>;
 
@@ -64,11 +91,7 @@ pub fn follow(mut reader: Log, who: &'static str, on_event: impl Fn(Event)) {
         }
         buf.truncate(LINE_MAX);
         let line = String::from_utf8_lossy(&buf);
-        if line.starts_with(who) || line.starts_with("gpu-host:") || line.starts_with("ikernel:") {
-            xh_core::logi!("{}", line);
-        } else {
-            xh_core::logi!("{}: {}", who, line);
-        }
+        log_whole(who, &line, |piece| xh_core::logi!("{}", piece));
         if let Some(e) = parse(&line) {
             on_event(e);
         }
@@ -145,6 +168,33 @@ mod tests {
         assert_eq!(parse("ikernel: panel link: cannot listen on 127.0.0.1:27042: errno 98"), None);
         assert_eq!(parse("ikernel: panel link on nowhere"), None);
         assert_eq!(parse("launchd: hello"), None);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_logs_arrives_whole() {
+        let split = |line: &str| {
+            let mut out = Vec::new();
+            log_whole("gpu-host", line, |p| out.push(p.to_owned()));
+            out
+        };
+        assert_eq!(split("gpu-host: short"), ["gpu-host: short"]);
+        assert_eq!(split("other"), ["gpu-host: other"]);
+        assert_eq!(split(""), ["gpu-host: "]);
+        let counts: String = (0..200).map(|i| format!("rt-pipeline-counter-{i} {i}, ")).collect();
+        let pieces = split(&counts);
+        assert!(pieces.len() > 3);
+        assert!(pieces.iter().all(|p| p.len() <= xh_core::log::LINE_MAX));
+        assert!(pieces[1..].iter().all(|p| p.starts_with("gpu-host+: ")));
+        let joined: String =
+            pieces.iter().map(|p| p.strip_prefix("gpu-host+: ").or(p.strip_prefix("gpu-host: ")).unwrap()).collect();
+        assert_eq!(joined, counts);
+        // No space to cut at, and characters of more than a byte.
+        let word = "\u{e9}".repeat(1500);
+        let joined: String = split(&word)
+            .iter()
+            .map(|p| p.strip_prefix("gpu-host+: ").or(p.strip_prefix("gpu-host: ")).unwrap())
+            .collect();
+        assert_eq!(joined, word);
     }
 
     #[test]

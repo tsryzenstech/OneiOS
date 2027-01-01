@@ -3795,7 +3795,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_sysctlbyname => bsd_sysctl::sysctlbyname(c, a),
         B_bsdthread_register => {
             let offsets = if a[3] != 0 && a[4] >= 56 {
-                match pthread_registration(a[3], threads::current_process_is_app()) {
+                match pthread_registration(a[3], threads::main_thread_is_interactive()) {
                     Ok(pair) => Some(pair),
                     Err(err) => return Sys::fail(err),
                 }

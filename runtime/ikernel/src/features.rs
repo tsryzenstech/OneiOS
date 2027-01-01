@@ -37,6 +37,10 @@ pub enum Feature {
     /// PosterBoard asks every poster extension for its dynamic descriptors at each start of iOS, as after a restart of an
     /// iPhone. Without it the dates of the last answers cross the switch (`poster_refresh.rs`).
     PosterRefresh = 10,
+    /// The work of an app being opened comes first: SpringBoard's main thread keeps the faster cores from the end of a
+    /// touch and from an app's spawn (`home_cores.rs`), and the processes that start it run above the daemons
+    /// (`threads.rs`).
+    AppOpen = 11,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -51,6 +55,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::TsdReads, "tsd-reads"),
     (Feature::FrameHint, "frame-hint"),
     (Feature::PosterRefresh, "poster-refresh"),
+    (Feature::AppOpen, "app-open"),
 ];
 
 const READ: u32 = 1 << 31;

@@ -6099,7 +6099,7 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     }
     match (finger, phase) {
         (0, 0) if !car => crate::home_cores::begin(),
-        (0, 2..) if !car => crate::home_cores::end(),
+        (0, 2..) if !car => crate::home_cores::lifted(),
         _ => {}
     }
     f.x = x.clamp(0.0, 1.0);
@@ -9520,7 +9520,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     oscal[0] = u64::from(panel_is_on());
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
-                    crate::home_cores::end();
+                    crate::home_cores::frame_begun();
                     pace_swap_begin(
                         swaps_lock(),
                         swap_taken(),
