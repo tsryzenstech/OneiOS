@@ -74,6 +74,8 @@ pub struct ThreadHost {
     /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
     pub(crate) sched_state: AtomicU32,
     pub(crate) base_nice: AtomicI32,
+    /// The nice the thread last gave itself, or kNiceUnset or kNiceShared (threads.rs).
+    pub(crate) host_nice: AtomicI32,
     // Published with a suspended pthread's port. Its final resume clears
     // eligibility under the same guard used to hand vouchers to a peer.
     unstarted: AtomicBool,
@@ -1690,6 +1692,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).wait_word.store(null_mut(), Ordering::Relaxed);
         (*th).sched_state.store(0, Ordering::Relaxed);
         (*th).base_nice.store(0, Ordering::Relaxed);
+        (*th).host_nice.store(crate::threads::kNiceUnset, Ordering::Relaxed);
     }
     set_tls_th(th);
     live_add(th);

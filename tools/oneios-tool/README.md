@@ -3363,6 +3363,68 @@ Existing icon placements, folders and widgets stay in their original slots.
 ([PR 275](https://github.com/akshaynexus/OneiOS/pull/275)) verified 16 backup files, ran paired
 netbench, synced V54 and reached the native first frame. The first screenshot produced no new PNG.
 
+### Battery drain: `phone ikernel power`
+
+`oneios-tool phone ikernel power [--seconds 30] [--save FILE] [--suspend-charging] [--detached] [-- COMMAND ...]`
+samples the battery's `current_now` and `voltage_now` five times
+a second and prints the mean, median and p95 drain in mW, the battery's level and temperature before and
+after, and the session log's last `thermal:` load line. With a command after `--`, it runs that command on
+this computer meanwhile (`ANDROID_SERIAL` is set) and stops sampling when it ends; `--seconds` (5 to 900) is
+then the most. The exit status is the command's.
+
+```sh
+oneios-tool phone ikernel power --seconds 60 --save rest.csv
+oneios-tool phone ikernel power --seconds 60 -- oneios-tool phone ikernel bench --seconds 30
+oneios-tool phone ikernel power --restore   # put charging back by hand
+oneios-tool phone ikernel power --last      # the samples of a run whose link was lost
+```
+
+**Charging is not touched by default.** Unplug the phone and use adb over Wi-Fi; with a charger connected the
+report says that its numbers are not the phone's drain. Only `--suspend-charging` suspends charging, with Samsung's
+`batt_slate_mode`. A script that left that value behind once kept a phone from charging for hours.
+
+Suspending charging can also drop the USB link, so the phone puts it back by itself. Two shell processes run
+there in sessions of their own, ignoring SIGHUP. The watchdog starts before charging is suspended and restores
+the previous value, reads it back and records the result when the measurement ends or is killed, on SIGTERM
+or SIGINT, when the battery falls below 25% or passes 40 C, after 10 s without this computer's heartbeat, and
+in any case 18 s after the requested time. The measurement restores the value as well, also when the watchdog
+is killed. With `--suspend-charging` the command refuses to start below 25% or above 40 C. It always refuses when
+`batt_slate_mode` is not 0, or when root's
+shell shares adbd's cgroup, which init kills as a whole when adbd restarts. `batt_slate_mode` is the only
+sysfs file it writes. The state stays in `/data/local/tmp/oneios-power`.
+
+If the link drops with charging, the default run ends after those 10 s with the samples it has. Use adb over
+Wi-Fi, or `--detached`, which goes on without a heartbeat and leaves the fixed time as the limit. The clock
+that limits the run also counts while the phone sleeps, but a sleeping phone restores charging only when it
+next wakes up. The two processes are gone after a restart of the phone or if both are killed
+at once with SIGKILL; `--restore` then checks and corrects the value.
+
+Sampling starts no process where the phone's shell has its own `sleep`; the report warns when it has not. The
+driver updates `current_now` at its own pace, so neighbouring samples can repeat a value.
+
+### Guest stacks: `phone ikernel stacks`
+
+`oneios-tool phone ikernel stacks PID|NAME [--seconds N] [--hz 10] [--top 3] [--dyld-cache MAIN]` shows where
+the threads of a running guest process are in iOS's code. It stops and signals nothing. The staged runtime's
+`oneios-tool` reads each thread's `/proc/PID/task/TID/syscall` and follows the guest's frame pointers through
+`/proc/PID/mem`; with `--seconds` it counts equal stacks. When the staged tool is older than this command, give
+an Android build with `--phone-tool FILE`: it is used for the one run and removed.
+
+```sh
+oneios-tool phone ikernel stacks SpringBoard --seconds 5 --dyld-cache out/dsc/24C69/dyld_shared_cache_arm64e
+```
+
+A thread waiting in a system call has a whole stack, with the Darwin call number (negative for Mach traps) and the
+host call it waits in. A thread that runs guest code has its registers only in the processor: it is counted
+as `guest code, running`, without a stack. Use `phone procs --threads PID --sample` or simpleperf for those.
+`--dyld-cache` takes the main cache file, as for `phone pull-log`, and is refused when its UUID is not the
+running process's. Its folder is indexed once, as for `oneios-tool sym`. Other images show their file and file offset.
+
+When you name simpleperf's addresses yourself, record raw instruction pointers and give those to
+`oneios-tool sym --slide 0x0 --stdin`; iKernel maps the cache without a slide. Do not use simpleperf's
+`dyld_shared_cache_arm64e.NN+offset` form: for a subcache mapped from a file offset other than 0 it leaves that
+offset out, and the names are wrong.
+
 ### Phone command reference
 
 Use the running guest's SSH service through a temporary, automatically
@@ -3409,6 +3471,9 @@ oneios-tool phone ikernel storage [--json]                 # measure while stopp
 oneios-tool phone ikernel storage --gib 32                 # total including iOS, change while stopped
 oneios-tool phone ikernel storage --auto                   # use shared space above the 2 GiB reserve
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
+oneios-tool phone ikernel power [--seconds N] [-- COMMAND] # battery drain; charging is left alone (unplug the phone)
+oneios-tool phone ikernel power --restore      # put charging back by hand
+oneios-tool phone ikernel stacks PID|NAME [--seconds N] [--dyld-cache MAIN] # sampled guest stacks of a live process
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
 oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped

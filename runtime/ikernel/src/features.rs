@@ -34,6 +34,9 @@ pub enum Feature {
     /// Performance hint sessions for the GPU host's and iOS's frame threads against the refresh period (iDroid #3081,
     /// #3623). Without it xnuhost passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD`.
     FrameHint = 9,
+    /// PosterBoard asks every poster extension for its dynamic descriptors at each start of iOS, as after a restart of an
+    /// iPhone. Without it the dates of the last answers cross the switch (`poster_refresh.rs`).
+    PosterRefresh = 10,
 }
 
 const NAMES: &[(Feature, &str)] = &[
@@ -47,6 +50,7 @@ const NAMES: &[(Feature, &str)] = &[
     (Feature::HomeCores, "home-cores"),
     (Feature::TsdReads, "tsd-reads"),
     (Feature::FrameHint, "frame-hint"),
+    (Feature::PosterRefresh, "poster-refresh"),
 ];
 
 const READ: u32 = 1 << 31;

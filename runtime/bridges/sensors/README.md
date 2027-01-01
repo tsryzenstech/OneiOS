@@ -48,8 +48,18 @@ report before dispatching events, including reports that put the SUID last.
 `oneios-motion-batch=1` in `boot-args-add` (native iKernel engine, off by default, 2026-12-31) asks the hub to send each
 motion stream's samples in one report per period of its rate. The hub samples the S24 Ultra's accelerometer and
 gyroscope at 240 Hz whatever is asked and sends each sample alone, while iOS mostly asks for 5 to 60 a second: the
-`sensors` thread wakes 243 times and makes about 970 `recvfrom` calls a second, 2.4 % of a core. The price is up to
+`sensors` thread woke 243 to 278 times a second and took 2.4 to 4.6 % of a core. The price is up to
 one period of delay. A hub that refuses the period streams as before and says so in the log. Not booted yet.
+
+Without that switch the thread itself no longer wakes for each sample (native iKernel engine, on by default,
+2026-12-31, `Options::gather_motion`; `oneios-motion-gather=0` in `boot-args-add` turns it off). While frames are
+coalesced and the hub samples faster than iOS asks, the motion sockets are left out of `poll` for four of the hub's
+samples (16.7 ms at 240 Hz), at most half of iOS's period and never past its next frame, then read together with
+`recvmmsg`. Four is under half of the ten packets QRTR's sender lets wait, so the hub never has to stop. iOS gets the
+same number of frames, each from the newest sample; the accelerometer is read last, so a frame's channels are of
+the same moment. The light, pressure and proximity sensors and display changes still wake the thread at once, and
+a hub that sends nothing leaves it asleep. The 60 s line ends its coalescing count with `the thread woke N times`
+(about 15,000 before; about 4,000 expected). Host-tested, not booted.
 
 With coalescing selected by the host, one latest motion frame is kept for the guest.
 The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
@@ -60,7 +70,7 @@ attempts are spaced by the configured `sensors-hz` period, including attempts th
 find a full ring. Superseded samples do not touch the guest. The pending frame
 expires after two periods and is cleared on display-off; SSC event timestamps are
 used to reject older accelerometer observations, not as the host's clock. ALS,
-barometer and proximity callbacks stay event-driven. This changes guest delivery
+barometer and proximity callbacks stay event-driven. Coalescing changes guest delivery
 pressure, not the hub's actual interrupt/wakeup rate: the existing SSC wake-up
 mode and wire requests are preserved until on-device batching is validated.
 
@@ -70,7 +80,7 @@ mode and wire requests are preserved until on-device batching is validated.
 |---|---|
 | `pb.rs` | a protobuf (proto2 wire) coder: varint, zigzag, fixed32/64, float, bytes, nested messages, by field number |
 | `sns.rs` | the SEE client protocol: QMI framing (7-byte header, TLVs), `SNS_CLIENT_REQ` (0x20), reports (0x21, jumbo 0x22); SUID lookup (512/768), attributes (1/128), stream config (513), on-change (514), disable (10), samples (1025), proximity events (`SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`, 769), errors (130, `error_name`), and `pick_rate` |
-| `qrtr.rs` | Linux's QRTR datagram socket: the name server's lookup (`NEW_LOOKUP` to the control port, `NEW_SERVER` answers, an empty one at the end), `sendto`/`recvfrom`, `poll` |
+| `qrtr.rs` | Linux's QRTR datagram socket: the name server's lookup (`NEW_LOOKUP` to the control port, `NEW_SERVER` answers, an empty one at the end), `sendto`/`recvfrom`, `recvmmsg` for the hub's thread, `poll` |
 | `mod.rs` | the hub: [`Hub::open`] (service 400, SUID + attributes for accel, gyro, mag, front light, pressure, proximity), [`Hub::start`] / [`Hub::start_with`] (`Listeners` with barometer & proximity callbacks), [`display`] (pause while iOS's display is off, a covered proximity sensor once it is uncovered, re-send cached light/barometer/proximity on wake), the 60 s line; guest unit conversions (`pascals`, `kpa_fixed16`, `proximity_near_from_distance`) |
 | `tests.rs` | Host tests for display demand, worker transitions, sensor decoding and guest delivery |
 | `../tools/sensorctl.rs` | `sensorctl qrtr [--sensors]` (read only, probes 9 types including `rgb`) and `sensorctl stream [--seconds N] [--hz N]` (streams motion, light, barometer, and proximity) |

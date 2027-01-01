@@ -5,7 +5,10 @@
  */
 #define MISD_TEST
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
+#include <notify.h>
 #include <stdlib.h>
+#include <sys/sysctl.h>
 #include <xpc/xpc.h>
 
 typedef CFTypeRef StoreRef;
@@ -26,6 +29,18 @@ static Boolean store_set(StoreRef store, CFStringRef key, CFPropertyListRef valu
     if (publications++ == watch) dispatch_semaphore_signal(left);
     return true;
 }
+
+#define LOW_POWER_KEY "org.oneios.test.lowpowermode" /* never the Mac's own */
+static int low_power_says = -1, low_power_calls, low_power_error;
+static dispatch_semaphore_t low_power_said;
+static int say_low_power(const char *name, void *old, size_t *old_size, void *value, size_t size) {
+    if (strcmp(name, "kern.oneios_low_power") || old || old_size || size != 4) abort();
+    low_power_calls++;
+    if (!low_power_error) low_power_says = *(int *)value;
+    dispatch_semaphore_signal(low_power_said);
+    return low_power_error ? (errno = low_power_error, -1) : 0;
+}
+#define sysctlbyname say_low_power
 
 #include "oneios-misd.c"
 
@@ -137,6 +152,23 @@ int main(void) {
     xpc_connection_cancel(c);
     CHECK(dispatch_semaphore_wait(left, soon()) == 0);
     CHECK(CFArrayGetCount(CFDictionaryGetValue(published, CFSTR("InternalInterfaces"))) == 0);
+    /* Low Power Mode: as it is at the start, then each change, once; a refusal is tried again at the next one. */
+    low_power_said = dispatch_semaphore_create(0);
+    int setter;
+    CHECK(notify_register_check(LOW_POWER_KEY, &setter) == NOTIFY_STATUS_OK);
+    void (^set)(uint64_t) = ^(uint64_t on) { notify_set_state(setter, on); notify_post(LOW_POWER_KEY); };
+    notify_set_state(setter, 1);
+    watch_low_power();
+    CHECK(dispatch_semaphore_wait(low_power_said, soon()) == 0 && low_power_says == 1);
+    set(1);
+    set(0);
+    CHECK(dispatch_semaphore_wait(low_power_said, soon()) == 0 && low_power_says == 0 && low_power_calls == 2);
+    low_power_error = EPERM;
+    set(1);
+    CHECK(dispatch_semaphore_wait(low_power_said, soon()) == 0 && low_power_says == 0);
+    low_power_error = 0;
+    set(1);
+    CHECK(dispatch_semaphore_wait(low_power_said, soon()) == 0 && low_power_says == 1);
     puts("oneios-misd: all tests passed");
     return 0;
 }

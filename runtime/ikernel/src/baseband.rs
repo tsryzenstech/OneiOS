@@ -859,17 +859,24 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> bool {
 /// removed so `libMobileGestalt` re-queries `IODeviceTree:/baseband` cleanly on this boot.
 ///
 /// `host` is what the host phone changes in `/product` (`iokit::host_product_stamp`): the cache holds the product name
-/// and the corner radius too. It is empty where the host changes nothing, and the marker then reads as before.
+/// and the corner radius too. With it comes what this session's options change in the registry (`iokit::session_stamp`).
+///
+/// `runtime` is the size and time of the ikernel program: what it strips from or adds to the registry in memory
+/// (`iokit::sanitize_camera_orientation`, `sanitize_audio_capture`) can change with every build while `registry.bin`
+/// stays the same, so a runtime update rebuilds the cache once. The session sees the program through a read-only bind
+/// (`oneos/interface.md`), so its time does not change from boot to boot. Never remove the cache at every boot: each
+/// process that starts without it asks MobileGestaltHelper over XPC (123 of them in the first 12 s of a boot).
 pub fn sync_mobilegestalt_cache_in_root(
     root: &std::path::Path,
     baseband_available: bool,
     props: &DtBasebandProps,
     host: &str,
+    runtime: (u64, u64),
 ) -> bool {
     let (reg_len, reg_mt) = file_stamp(&root.join("System/Library/Caches/idroid/registry.bin"));
     let (id_len, id_mt) = file_stamp(&root.join("System/Library/Caches/idroid/identity"));
     let fp = format!(
-        "v1;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}{}\n",
+        "v2;bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{};rt={}:{}{}\n",
         u8::from(baseband_available),
         props.chipset,
         props.chip_id,
@@ -879,6 +886,8 @@ pub fn sync_mobilegestalt_cache_in_root(
         reg_mt,
         id_len,
         id_mt,
+        runtime.0,
+        runtime.1,
         host,
     );
     let marker = root.join(MOBILEGESTALT_MARKER_REL);
@@ -903,6 +912,12 @@ pub fn sync_mobilegestalt_cache_in_root(
     }
     let _ = write_atomic_bytes(&marker, fp.as_bytes());
     removed
+}
+
+/// This start may have given MobileGestalt a wrong answer (no battery reading in time): the next one makes its cache
+/// again. The cache would keep the answer until the next runtime otherwise.
+pub fn forget_mobilegestalt_marker(root: &std::path::Path) {
+    let _ = std::fs::remove_file(root.join(MOBILEGESTALT_MARKER_REL));
 }
 
 /// WirelessRadioManagerd on V54AP 24B156 throws every 15 seconds without
@@ -1025,8 +1040,9 @@ pub fn init() {
             let root = std::path::Path::new(root_str);
             let props = load_identity_baseband_props(root);
             let avail = is_available();
-            let invalidated =
-                sync_mobilegestalt_cache_in_root(root, avail, &props, &crate::iokit::host_product_stamp());
+            let runtime = file_stamp(std::path::Path::new("/proc/self/exe"));
+            let look = crate::iokit::host_product_stamp() + &crate::iokit::session_stamp();
+            let invalidated = sync_mobilegestalt_cache_in_root(root, avail, &props, &look, runtime);
             let v54 = v54_build(crate::identity::get()).is_some();
             let updated_jobs = sync_cellular_jobs(root, avail, v54);
             *DT_PROPS.lock().unwrap_or_else(PoisonError::into_inner) = Some(props.clone());
@@ -1034,6 +1050,8 @@ pub fn init() {
             {
                 if invalidated {
                     logf!("ikernel: baseband: invalidated stale MobileGestalt cache (bb=%u)", u32::from(avail));
+                } else {
+                    logf!("ikernel: MobileGestalt cache: nothing to invalidate");
                 }
                 if updated_jobs {
                     logf!("ikernel: baseband: updated launchd cellular jobs (bb=%u)", u32::from(avail));
@@ -4008,26 +4026,44 @@ mod tests {
         std::fs::write(&uuid_cache, b"stale-uuid").unwrap();
 
         let props = DtBasebandProps::default_v54ap();
-        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, ""));
+        let rt = (1000, 1);
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, "", rt));
         assert!(!fixed_cache.exists());
         assert!(!uuid_cache.exists());
         assert!(root.join(MOBILEGESTALT_MARKER_REL).exists());
 
         // Subsequent boot with unchanged baseband state/identity keeps the newly built cache.
         std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
-        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, ""));
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, "", rt));
         assert!(fixed_cache.exists());
 
         // So does a changed host name or corner radius, once.
         let host = crate::iokit::HostProduct::parse(Some("Galaxy S24 Ultra"), Some("2")).stamp();
-        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host));
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
         assert!(!fixed_cache.exists());
         std::fs::write(&fixed_cache, b"fresh-name").unwrap();
-        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, &host));
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
         assert!(fixed_cache.exists());
 
+        // A runtime update changes what ikernel answers from the same registry.bin: rebuilt once, then kept.
+        let rt = (1000, 2);
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
+        assert!(!fixed_cache.exists());
+        std::fs::write(&fixed_cache, b"fresh-runtime").unwrap();
+        for _boot in 0..3 {
+            assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
+            assert_eq!(std::fs::read(&fixed_cache).unwrap(), b"fresh-runtime");
+        }
+
+        // A start without a battery reading: the next one, with the same marker otherwise, makes the cache again.
+        forget_mobilegestalt_marker(&root);
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
+        assert!(!fixed_cache.exists());
+        std::fs::write(&fixed_cache, b"with-battery").unwrap();
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, &host, rt));
+
         // Toggling baseband availability invalidates again.
-        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props, ""));
+        assert!(sync_mobilegestalt_cache_in_root(&root, false, &props, "", rt));
         assert!(!fixed_cache.exists());
 
         let _ = std::fs::remove_dir_all(&root);

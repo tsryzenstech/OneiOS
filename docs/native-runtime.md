@@ -1489,6 +1489,119 @@ guest PID, sampled filter, last identifier and flags in `xnuhost.log` as
 the most common sampled filter. This diagnostic does not establish that a
 high rate is erroneous.
 
+backboardd (pid 43) has one such line in each of three measured starts, 33 to 37 s
+in: 4096 events in 0.52 to 0.94 s, filter -8, Mach ports (2026-12-31, 24C69). It is a
+burst, not a loop. In iOS's log that second holds CoreBrightness's 120 Hz ramp to the host's
+level (one transaction and one brightness message per step), SpringBoard's first
+frames and the HID and touch clients that connect. No second line follows 30 s
+later, and the 120 Hz scroll benches have none. Which messages lead is not in the
+log. The other lines of that day (pid 52, 53 and 75, filters -1 and -17) are one each and were
+not traced.
+
+## The load of the first two minutes
+
+Measured on the S24 Ultra on 2026-12-31 (24C69, takeover) with the `thermal: 30 s`
+lines, in percent of one core (800 is all eight):
+
+| Start | 0-30 s | 30-60 s | 60-90 s | 90-120 s |
+|---|---|---|---|---|
+| 11:35:51, phone not touched for 160 s | 709 (sys 343) | 311 | 98 | 63 |
+| 11:43:07, Camera opened at 35 s, then Settings | 724 (sys 311) | 457 | 367 | 171 |
+
+Without a user the storm is about 60 s and 300 CPU seconds. The longer tail of the
+second start is the camera: `cameracaptured` had 34 CPU seconds and the GPU host 53
+of the first 165 s.
+
+launchd starts 254 to 258 jobs in the first minute, 6 a second, and nearly all of
+them once. No job is in a crash loop. launchd spent 3.7 s of wall time in
+`posix_spawn` for all of them, so the starts themselves are not the load. What the
+jobs do is. Two parts of it were repeated at every start for no new result:
+
+- MobileGestalt's cache was removed at every start. Fixed: [userland.md](userland.md),
+  "MobileGestalt's cache stays from boot to boot".
+- PosterBoard starts all 22 poster extensions with dynamic descriptors, 26 s in. It keeps
+  the date of their last answer in `TransientInfo-*-<kern.bootsessionuuid>.plist` in
+  mobile's temporary folder, which iOS empties at a restart. Its log then has
+  `Dynamic descriptors have exceeded expiration interval '28800.000000' by
+  63934458208 seconds` for each, though the store holds descriptors made minutes
+  before. iOS does this by design after a restart, so it stays the default.
+  `ikernel-features=-poster-refresh` (`poster_refresh.rs`) carries the dates over the
+  switch. PosterBoard's 8 hours still apply. The share of the CPU was not measured.
+  A/B: two starts within 8 hours with the switch, then two without. Compare the second
+  `thermal: 30 s` line and the count of `booted new instance` in PosterBoard's log (22
+  without the switch), and check that the lock screen and the wallpaper gallery look the
+  same.
+
+`backboardd` needed 6.4 to 7.8 s until its system shells could start, in four starts read on
+2026-12-31. 3.1 to 4.4 s of that was its `window server` stage, and most of that one question to MobileGestalt:
+0.9, 1.9, 2.0 and 3.0 s. `MobileGestaltHelper` was then waiting for the device's factory data (syscfg), 5.0 s
+each time, until `giving up waiting for match - runloop result is 3`. It looks for
+`syscfg-v2-data` in `IODeviceTree:/chosen` first, and only without it waits for the service
+`AppleDiagnosticDataAccessReadOnly`. iKernel now publishes an empty block there, as `fwprep` does
+for a Mac root (`publish_empty_syscfg`, 2027-01-01, host-tested, not booted). Keys are still
+not found, only at once. The helper waits a second time, for the Wi-Fi chip's vendor (`AppleOLYHAL`), and
+no program was seen waiting behind that, so it stays. On a phone, compare `window server ready in` in iOS's log, and expect one
+`giving up waiting for match` a start instead of two.
+
+Checked and not a cause: `analyticsd` is disabled, and CoreAnalytics' clients log
+`XPC message reply connection invalidated` thousands of times. In 24C69 the client
+drops such a message (it queues a retry only after an interrupted connection), and
+launchd sees one lookup per process. Swap traffic is 9 to 244 KiB/s in, 0 out.
+
+## Low Power Mode
+
+iOS's own switch (Settings, Control Center, the prompts at 20 and 10 percent) is the only
+control. Written 2027-01-01, host-tested, not booted.
+
+1. iOS announces the mode with the notify key `com.apple.system.lowpowermode` (state 1 or 0),
+   the one `NSProcessInfo.lowPowerModeEnabled` follows. Nothing polls it.
+2. [`oneios-misd`](userland.md#internet-sharing-service), which runs anyway, registers for the key. It reads the state
+   at its start and at each change, and writes it to the sysctl `kern.oneios_low_power`. iKernel takes
+   that write only from `/usr/libexec/oneios-misd`.
+3. The panel link tells xnuhost: the record `IDLP` with 1 or 0 in its second word. It goes only to a client
+   that has sent `IDRC`, because an older xnuhost closes the link at an unknown tag.
+4. xnuhost's `power_policy.rs` works out the limits and hands them to what already enforces such things:
+
+| Limit | Low Power Mode | Through |
+|---|---|---|
+| Frames | 60 a second | `IDRC` (rate in the second word, 0 for none) to iKernel, which holds `backboardd` at SwapBegin until the next frame is due, before it draws. The frame hint gets the same rate |
+| GPU floor, UI threads' `uclamp.min` | none | `kgsl_boost.rs`, as at its `Critical` step |
+| Background threads' `uclamp.max` | 256 | `thermal_link.rs` |
+| Other normal threads' `uclamp.max` | 768 | `thermal_link.rs`; realtime threads are left alone |
+
+Core Animation reads the panel's rate once, at its start, and then runs on a timer of its own (no start in the logs
+registers for the display's vsync), so the cap has to act where a frame begins. A frame over the cap is
+not drawn at all. Touches reach the picture up to one 120 Hz beat later. Apps may still run their own display links
+at 120 Hz; whether iOS slows those in this mode is for the phone to show.
+
+The panel itself stays in its 120 Hz mode and shows each frame for two beats. 90 and 80 Hz do not
+divide 120, so frames would alternate between one and two beats. The GPU's top clock is not
+limited, only its floor is gone: the kernel's limit would outlive a crash and leave One UI slow.
+
+The strictest of these limits, the heat steps and the 55 C battery safeguard always wins. No limit is
+written to a file of the kernel. The ceilings and floors end with the threads that carry them.
+Off switch: `ikernel-features=-low-power`.
+
+`ikernel-features=early-thermal` uses the same path for three stages by case temperature. They
+change after 5 s above and 20 s at 1.5 C below each threshold:
+
+| Case | GPU floor | Background ceiling | Other threads | Frames a second |
+|---|---|---|---|---|
+| 39 C | `Warm` | 448 | no limit | 120 |
+| 42 C | `Hot` | 320 | 896 | 120 |
+| 45 C | `Hot` | 192 | 768 | 60 |
+
+It is off by default until an A/B run shows that it holds the frame rate longer than the later steps do.
+
+On a phone, switch the mode on in Control Center and look for `oneios-misd: Low Power Mode on` in the guest's
+`/private/var/tmp/oneios-misd.log`, `ikernel: Low Power Mode on` and
+`ikernel: display: refresh cap 60 Hz` in iKernel's log, and
+`ikernel: power policy: Low Power Mode on` in xnuhost's. The same lines with `off` and `0 Hz`
+must follow when it is switched off. While scrolling, `the scanout:` must fall from about 120 frames a second to 60
+with steady 16.7 ms intervals. Not known: whether `powerd` accepts the mode on this device. Its
+program was not available to read. In the logs of 2026-12-31 it registers its Low Power Mode service, and
+SpringBoard loads the Control Center module.
+
 ## IPv4-mapped Network.framework connections
 
 Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both

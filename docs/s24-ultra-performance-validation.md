@@ -189,11 +189,22 @@ Not booted yet with these fixes. The proof on the next boot: the quiet `host CPU
 Light use (12.5 s, 170 % of 800 busy): the script's loops 4.3 s and the leftover feeder 3.8 s of 21.3 s of CPU,
 38 %, and 98 % of the page faults of the processes that lived through it; backboardd 3.9 s, the GPU host 1.3 s, xnuhost 1.1 s, SpringBoard 0.9 s.
 
+More were read from the same captures (`simpleperf stat --per-thread`, 6 s with the screen quiet) and fixed after
+that boot. Host-tested only:
+
+| What | Measured | State |
+|---|---|---|
+| `wifi-ctl-radio` read `wlan0`'s IPv6 routes with `ip -6 route show table all` on each 2 s check: a fork of xnuhost and a new process each time | 3254 system calls and 1739 page faults in 6 s, 1.5 % of a core, without the `ip` process itself | Fixed: a route netlink socket tells of IPv6 route and address changes; the routes are read after one, after a new plan, and once a minute |
+| `sensors` woke for each of the hub's 240 accelerometer and 240 gyroscope samples a second, of which iOS got 5 frames | 7546 system calls and 1562 switches in 6 s, 4.6 % of a core (half of what xnuhost used at rest); 7490 and 4.6 % in use | Fixed: the motion sockets rest for four samples and are read together with `recvmmsg`; about 60 turns a second are expected, `oneios-motion-gather=0` turns it off |
+
 Smaller or open:
 
-- The `sensors` thread takes 2.4 % of a core: the hub sends 240 samples a second of each motion sensor where iOS asks
-  for 5 to 60. `oneios-motion-batch=1` in `boot-args-add` asks for one report a period (off by default; the A/B compares
+- The hub still sends 240 samples a second of each motion sensor, and the kernel takes an interrupt for them.
+  `oneios-motion-batch=1` in `boot-args-add` asks the hub for one report a period (off by default; the A/B compares
   the thread's CPU, auto-rotation and motion, `runtime/bridges/sensors/README.md`).
+- In use, four workqueue threads of backboardd take about 7 % of a core each beside its render thread's 29 %: together
+  27 system calls, 10 switches and 3 ms of CPU a frame at about 87 frames a second. What they run is not known: the
+  captures have no call stacks of them. A `simpleperf record -g` of backboardd during a scroll would say.
 - At rest `m2v-complete`, `xh-ik-kgsl`, the GPU host's window thread and backboardd's two busiest threads make no system
   calls: the frame path has no busy loop. `xnuhost.log` grows by about ten lines a second in use, so logging is no cost.
 - The kernel time of the heavy stretches (sys 142 to 395 %) is not split by cause: only rest and light use were sampled.

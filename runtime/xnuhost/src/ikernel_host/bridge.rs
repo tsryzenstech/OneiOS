@@ -41,6 +41,7 @@ use super::mic_link::{self, MicLink};
 use super::net_uplink::{CellOwner, NetUplink};
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
+use super::power_policy::PowerPolicy;
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
 use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
@@ -145,6 +146,10 @@ pub struct Paths {
     pub gpu_level: GpuLevel,
     /// Animation boost hold duration in milliseconds (`gpu-anim-hold-ms`)
     pub gpu_anim_hold_ms: u32,
+    /// Follow iOS's Low Power Mode (`ikernel-features=-low-power` off)
+    pub low_power: bool,
+    /// Step down early and gently with the case temperature (`ikernel-features=early-thermal` on)
+    pub early_thermal: bool,
 }
 
 impl Default for Paths {
@@ -201,6 +206,8 @@ impl Default for Paths {
             panel_hz: 0,
             gpu_level: GpuLevel::Governor,
             gpu_anim_hold_ms: 0,
+            low_power: false,
+            early_thermal: false,
         }
     }
 }
@@ -212,6 +219,8 @@ pub struct Bridge {
     rates: Arc<Rates>,
     bright: Arc<Mutex<Option<Arc<Bright>>>>,
     kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>>,
+    /// Low Power Mode and heat: who may use how much
+    power: Arc<PowerPolicy>,
     net_uplink: Mutex<Option<NetUplink>>,
     cell: Mutex<Option<CellLink>>,
     input: Mutex<Option<Reader>>,
@@ -320,6 +329,7 @@ impl Bridge {
                 }
             }),
         );
+        let power = PowerPolicy::start(&panel, paths.low_power, paths.early_thermal);
         let environment = Arc::new(Environment::new(panel.clone()));
         *environment_rate.lock().unwrap_or_else(|e| e.into_inner()) = Some(environment.clone());
         let speaker = NativeSpeaker::new(format!("{}/oneios-audio", paths.bin));
@@ -330,6 +340,7 @@ impl Bridge {
             rates,
             bright,
             kgsl,
+            power,
             net_uplink: Mutex::new(None),
             cell: Mutex::new(None),
             input: Mutex::new(None),
@@ -429,6 +440,7 @@ impl Bridge {
             k.set_control_reporter(control.clone());
         }
         *self.kgsl.lock().unwrap_or_else(|e| e.into_inner()) = boost.clone();
+        self.power.attach_gpu(boost.clone());
         if !self.paths.scanout_socket.is_empty() {
             match ScanoutReceiver::start_drm_with_control(
                 &self.paths.scanout_socket,
@@ -562,6 +574,7 @@ impl Bridge {
             bg_backoff: true,
             control: self.control.clone(),
             kgsl: boost,
+            policy: Some(self.power.clone()),
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));
@@ -736,6 +749,7 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.power.stop();
         // Retire the slot before stopping other links. A late PCM packet cannot start a
         // replacement during return, and the current helper can restore the live index.
         if let Some(mut speaker) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {

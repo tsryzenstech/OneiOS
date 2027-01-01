@@ -81,7 +81,8 @@ What xnuhost has to supply for drm2kgsl, as crosvm does [F] (`drm2kgsl_renderer.
 | `userland/camera/OneiOSCaptureDevice.c` `post()` | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/camera_device.c` `post()` | MIT (the HakiOS authors) | the stream's Start and Stop notifications |
 
 Ideas only, no code: zizhan's ASTC on (`73df2a4`, `e3be892`; ours is the loader's `astc=` with NativeMetal's own
-layout) and its 60..120 reading of Core Animation's rates (our `sheng-vsync-min`).
+layout) and its 60..120 reading of Core Animation's rates (our `sheng-vsync-min`); ios-hyper's
+`components/power/sb_lowpower.c` (the notify key of Low Power Mode, passed to the kernel in a sysctl; ours is in `oneios-misd`).
 
 ### GPU (Metal on the Galaxy A56's Xclipse 540, iOS 16.5; added 2026-11-24)
 

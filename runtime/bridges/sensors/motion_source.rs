@@ -71,6 +71,7 @@ mod tests {
             coalesce_motion: false,
             batch_us: None,
             batch_to_rate: false,
+            gather_motion: false,
             timeout: crate::sensors::Options::default().timeout,
             wake: eventfd().unwrap(),
             streams: Mutex::new(Some(MotionDemand::ALL)),

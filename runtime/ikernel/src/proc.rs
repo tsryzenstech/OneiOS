@@ -2024,6 +2024,7 @@ fn apply_ui_sched_tier(path: &[u8]) {
 
     // SAFETY: setpriority(PRIO_PROCESS, 0, nice) adjusts only the calling thread under SCHED_OTHER.
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, tier.nice()) };
+    crate::threads::forget_own_nice();
     // SCHED_FLAG_KEEP_POLICY (0x08) | SCHED_FLAG_KEEP_PARAMS (0x10) | SCHED_FLAG_UTIL_CLAMP_MIN (0x20)
     let attr = SchedAttr {
         size: core::mem::size_of::<SchedAttr>() as u32,
@@ -2435,6 +2436,12 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
             libc::prctl(libc::PR_SET_NAME, base_cstr.as_ptr(), 0usize, 0usize, 0usize);
         }
         log_program(base_cstr);
+    }
+    if crate::poster_refresh::is_posterboard(path_cstr.to_bytes()) {
+        use std::os::unix::ffi::OsStrExt;
+        crate::poster_refresh::restore(std::path::Path::new(std::ffi::OsStr::from_bytes(
+            crate::path::root().to_bytes(),
+        )));
     }
     threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());

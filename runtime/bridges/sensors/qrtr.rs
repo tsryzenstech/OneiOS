@@ -78,6 +78,39 @@ pub struct Packet {
     pub len: usize,
 }
 
+/// Room for the datagrams one [`Socket::recv_many`] takes. Only the pages datagrams reach are ever touched.
+pub struct Batch {
+    data: Vec<u8>,
+    from: [SockaddrQrtr; Batch::PACKETS],
+    len: [usize; Batch::PACKETS],
+}
+
+impl Batch {
+    /// Twice what a motion stream sends between two turns of the hub's thread.
+    pub const PACKETS: usize = 8;
+
+    pub fn new() -> Batch {
+        Batch {
+            data: vec![0; MAX_PACKET * Self::PACKETS],
+            from: [SockaddrQrtr::default(); Self::PACKETS],
+            len: [0; Self::PACKETS],
+        }
+    }
+
+    /// Datagram `i` of the last receive, and its bytes.
+    pub fn packet(&self, i: usize) -> (Packet, &[u8]) {
+        let len = self.len[i];
+        let at = i * MAX_PACKET;
+        (Packet { node: self.from[i].node, port: self.from[i].port, len }, &self.data[at..at + len])
+    }
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A QRTR datagram socket with its own port.
 pub struct Socket {
     fd: OwnedFd,
@@ -168,6 +201,41 @@ impl Socket {
             return Err(io::Error::last_os_error());
         }
         Ok(Packet { node: a.node, port: a.port, len: n as usize })
+    }
+
+    /// The datagrams that are there, up to [`Batch::PACKETS`], in one call. Fewer than that: the socket is empty (or
+    /// its error is the next call's answer).
+    pub fn recv_many(&self, batch: &mut Batch) -> io::Result<usize> {
+        batch.from = [SockaddrQrtr::default(); Batch::PACKETS];
+        let mut io = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: MAX_PACKET }; Batch::PACKETS];
+        for (io, room) in io.iter_mut().zip(batch.data.chunks_exact_mut(MAX_PACKET)) {
+            io.iov_base = room.as_mut_ptr().cast();
+        }
+        // SAFETY: an all-zero mmsghdr is a valid empty one.
+        let mut msgs: [libc::mmsghdr; Batch::PACKETS] = unsafe { std::mem::zeroed() };
+        for ((msg, io), from) in msgs.iter_mut().zip(&mut io).zip(&mut batch.from) {
+            msg.msg_hdr.msg_name = (from as *mut SockaddrQrtr).cast();
+            msg.msg_hdr.msg_namelen = std::mem::size_of::<SockaddrQrtr>() as libc::socklen_t;
+            msg.msg_hdr.msg_iov = io;
+            msg.msg_hdr.msg_iovlen = 1;
+        }
+        // SAFETY: every header names one buffer and one address of `batch`, which outlives the call.
+        let n = unsafe {
+            libc::recvmmsg(
+                self.fd.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                Batch::PACKETS as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for (len, msg) in batch.len.iter_mut().zip(&msgs) {
+            *len = (msg.msg_len as usize).min(MAX_PACKET);
+        }
+        Ok(n as usize)
     }
 
     /// The servers of `service` (0: every service) the name server knows now, from its NEW_SERVER packets up to the

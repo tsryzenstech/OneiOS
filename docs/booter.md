@@ -2824,8 +2824,8 @@ To verify a phone boot with FairPlay enabled, check `xnuhost.log` for
 On iPhone profiles the registry builder also leaves out the NFC and Secure Element nodes of V54AP
 (`stockholm`, `hammerfest` and their `-spmi` nodes) and `/product/nfc-express`. They made iOS report a Secure
 Element that no host has. The proof is `IOKit registry: pruned 4 NFC and Secure Element node(s)`.
-`boot-args-add=oneios-nfc-hide=0` keeps them. MobileGestalt's cache is cleared while the staged `registry.bin` still
-holds `nfc-express`. Host-tested, not booted.
+`boot-args-add=oneios-nfc-hide=0` keeps them. MobileGestalt's cache is made again once when the
+runtime or this switch changes. Host-tested, not booted.
 
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
@@ -2888,7 +2888,9 @@ The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
 `ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
 
 On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
-Utility and background QoS still lower priority. Each image selects its scheduling
+Utility and background QoS still lower priority. A thread remembers the nice it gave
+itself and makes no `setpriority` call for the same one again (`set_own_nice`, host-tested
+only); once another thread has set its policy, it always makes the call. Each image selects its scheduling
 tier at exec and children inherit it until exec. On kernels rejecting the clamp
 ABI with E2BIG, xnuhost stops repeating the UI thread scan. The thermal limits,
 KGSL floor control, realtime policy and Android fallback are unchanged.
@@ -3252,7 +3254,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `net_uplink.rs` (`parse_ip6_routes`, `plan_ip6_commands_with_routes`) mirrors learned
   global/ULA IPv6 on-link prefixes and default routes on `wlan0` into table 208 alongside
   `fe80::/64` and `ff00::/8` (refreshed non-disruptively as SLAAC Router Advertisements
-  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged).
+  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged). The kernel's own IPv6 route and
+  address events (`Ipv6Watch`, a route netlink socket) say when to read them again, once a minute at the latest;
+  before 2026-12-31 every 2 s check ran `ip`. Without the socket (`no IPv6 route events` in `xnuhost.log`) it still does.
   `bsd_if.rs` (`NecpRoutes`, `net_necp_interfaces`, `netsrc_source`) and `bsd_net.rs`
   (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`, `COPY_INTERFACE`) align
   `HAS_IPV6` (`0x2c`), `NECP_INTERFACE_FLAG_IPV6_ROUTABLE` (`0x2000`), `netsrc_source`, and
@@ -3808,6 +3812,15 @@ the peak SoC and case readings, frame delivery and One UI return with the
 same workload. Setting `ONEIOS_THERMAL_SOC=95,105` explicitly restores
 the previous native cadence and backoff at those thresholds.
 
+Linux copies `uclamp.max` to the threads a thread starts. Until 2027-01-01 a thread born under a ceiling
+was recorded with that ceiling as its own, so it kept it after the heat was gone, and one born after the last
+scan was never looked at again. Now a thread nobody recorded that carries one of the session's ceilings
+counts as unlimited, and the end of a backoff lifts such threads too. Outside the S25 Ultra profile the ceiling
+also waits 6 s of cooler readings before it goes up again; it still goes down at once. A session log of
+2026-12-31 had it set on 1,481 threads, lifted after 0.9 s and set again 2 s later. Host-tested, not booted.
+On a phone, `bg backoff off (restored N thread(s)` should come at least 6 s after the last `bg backoff` line, and
+`phone ikernel bench` after a hot spell should match one before it.
+
 The December 15 [cold wallpaper check](port-handoff/turnip-scratch.md)
 on SM-S928B used this build of xnuhost. Its existing heavy policy applied
 `uclamp.max 320` to 1,681 background threads. After cooldown the host
@@ -3877,6 +3890,9 @@ waits for an A/B boot: none of them was booted on a phone yet. xnuhost passes th
 | `tsd-reads` | The shared cache's reads of the thread pointer take it from iKernel's own thread record through a stub, not from x18, which some callers use as a scratch register. Which instructions are reads is in `idroid-tsd-ADDRESS` beside the cache, written by `oneios-fwprep` when it prepares the cache; a root installed before has no index, and there libSystem and the Objective-C runtime are searched instead | #3605 |
 | `export-remap` | Memory that `mach_vm_remap` gives a second address moves into a file that a memory entry can name later. Without it such memory stays in a memory file of the process, and an entry made of it separates the two addresses | #2977 |
 | `frame-hint` | Performance hint sessions for the GPU host's and iOS's frame threads (compositor render/swap threads, SpringBoard and app main threads) against three quarters of the refresh period, via Android's `performance_hint` service or directly through the vendor's `IPower/default` HAL when `system_server` is stopped. Sessions close on `SIGHUP` when return to One UI starts and on `SIGTERM`. Without it `xnuhost` passes `--no-frame-hint` to `ikernel-gpuhost` and iKernel sends no `FRAME_THREAD`. A verified foreground app can request headroom before its first frame | #3081, #3623, #5192 |
+| `poster-refresh` | PosterBoard asks every poster extension for its dynamic descriptors at each start of iOS, as an iPhone does after a restart: 22 UIKit and Metal processes while SpringBoard draws its first frames. `-poster-refresh` keeps the dates of the last answers over the switch, so only the extensions older than PosterBoard's own 8 hours are asked ([native-runtime.md](native-runtime.md), "The load of the first two minutes"). Host-tested only: the default stays until an A/B boot | OneiOS |
+| `low-power` | iOS's Low Power Mode has an effect on the phone: iOS draws at 60 Hz, the GPU gets no floor, and iOS's threads get a speed ceiling. Everything goes back when it is switched off ([native-runtime.md](native-runtime.md), "Low Power Mode"). `-low-power`: only iOS's own part of it. Host-tested only | OneiOS |
+| `early-thermal` | **Off** unless named. Three early heat stages by case temperature, at 39, 42 and 45 C, in the same place. Host-tested only, its values are not measured | OneiOS |
 | `guest-oom-first` | ikernel, and so every iOS process, starts at `oom_score_adj` 800 (only ever raised); the GPU host and xnuhost keep the session's 500. When the host runs out of memory the kernel's OOM killer takes an iOS process (survived as a jetsam kill) before the GPU host, whose end ends the session (S23 Ultra, #527, #531, #551). Host-tested only | OneiOS |
 
 During continuous contact with a confirmed interactive GPU floor, the

@@ -192,9 +192,8 @@ Google Wallet afterwards. It would touch no payment data. Two limits:
 3. Call it in `build_registry()` after `prune_unbacked_display_subsystems()`, for phone profiles only, not Watch or Mac.
 4. Log one line with the number of nodes removed.
 5. Off switch: `oneios-nfc-hide=0` keeps them.
-6. MobileGestalt's cache must be rebuilt once. This phone's registry still holds `supports-spatial-audio-capture`, so the
-   existing code already clears the cache at every start (`cleared MobileGestalt cache` is in today's `xnuhost.log`). Add
-   `nfc-express` to `NEEDLES` for registries without that key.
+6. MobileGestalt's cache must be rebuilt once. Its marker holds the ikernel program and this switch
+   (`iokit::session_stamp`), so an update or a change of the switch does it.
 
 Leave `launchd.rs` alone: `nfcd` and `seserviced` stay disabled and `passd` stays on demand.
 

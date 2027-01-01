@@ -34,6 +34,8 @@ pub const IDDM: u32 = tag(b"IDDM");
 pub const IDCM: u32 = tag(b"IDCM");
 pub const IDNP: u32 = tag(b"IDNP");
 pub const IDCO: u32 = tag(b"IDCO");
+pub const IDLP: u32 = tag(b"IDLP");
+pub const IDRC: u32 = tag(b"IDRC");
 pub const IDAU: u32 = tag(b"IDAU");
 pub const IDBT: u32 = tag(b"IDBT");
 pub const IDTS: u32 = tag(b"IDTS");
@@ -149,6 +151,8 @@ pub enum PanelMsg {
     SensorRate { sensor: Sensor, interval_us: u32 },
     /// Display 3x3 linear-RGB colour matrix (Night Shift / True Tone): 36 bytes (9 little-endian f32) follow.
     ColorMatrix { seq: u32 },
+    /// iOS's Low Power Mode. Sent only to a client that sent 'IDRC'.
+    LowPower { on: bool },
 }
 
 impl PanelMsg {
@@ -167,6 +171,7 @@ impl PanelMsg {
                 None => Err(WireError::BadValue),
             },
             IDCX => Ok(PanelMsg::ColorMatrix { seq: a }),
+            IDLP => Ok(PanelMsg::LowPower { on: a != 0 }),
             other => Err(WireError::UnknownTag(other)),
         }
     }
@@ -187,6 +192,7 @@ impl PanelMsg {
             PanelMsg::Power { on, refresh_hz } => (IDPW, u32::from(on), refresh_hz, 0),
             PanelMsg::SensorRate { sensor, interval_us } => (IDSR, sensor as u32, interval_us, 0),
             PanelMsg::ColorMatrix { seq } => (IDCX, seq, 0, 0),
+            PanelMsg::LowPower { on } => (IDLP, u32::from(on), 0, 0),
         };
         put(&mut o, 0, t);
         put(&mut o, 1, a);
@@ -276,6 +282,11 @@ pub fn color_opt_in(enable: bool) -> [u8; 20] {
     record(IDCO, [u32::from(enable), 0, 0, 0])
 }
 
+/// 'IDRC': the most often iOS may draw, in Hz (0: as often as the panel can). It also asks for 'IDLP'.
+pub fn refresh_cap(hz: u32) -> [u8; 20] {
+    record(IDRC, [hz, 0, 0, 0])
+}
+
 /// A device motion sample: attitude quaternion (x, y, z, w), rotation rate (rad/s), user acceleration (g).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DeviceMotion {
@@ -325,6 +336,7 @@ pub enum ClientMsg {
     CompassMotion(CompassSample),
     NoPictures(bool),
     ColorOptIn(bool),
+    RefreshCap(u32),
 }
 
 impl ClientMsg {
@@ -351,6 +363,7 @@ impl ClientMsg {
             IDSN => ClientMsg::Sensor { sensor: w(1), xyz: [f(2), f(3), f(4)] },
             IDNP => ClientMsg::NoPictures(w(1) != 0),
             IDCO => ClientMsg::ColorOptIn(w(1) != 0),
+            IDRC => ClientMsg::RefreshCap(w(1)),
             IDDM => {
                 if b.len() < 48 {
                     return Ok(None);
@@ -589,6 +602,8 @@ mod tests {
         assert_eq!(IDCO, 0x4f43_4449);
         assert_eq!(IDCX, 0x5843_4449);
         assert_eq!(IDSR, 0x5253_4449);
+        assert_eq!(IDLP, 0x504c_4449);
+        assert_eq!(IDRC, 0x4352_4449);
         assert_eq!(IDSN, 0x4e53_4449);
         assert_eq!(IDDM, 0x4d44_4449);
         assert_eq!(IDAU, 0x5541_4449);
@@ -606,6 +621,8 @@ mod tests {
             PanelMsg::SensorRate { sensor: Sensor::Gyro, interval_us: 10_000 },
             PanelMsg::SensorRate { sensor: Sensor::AmbientLight, interval_us: 100_000 },
             PanelMsg::ColorMatrix { seq: 42 },
+            PanelMsg::LowPower { on: true },
+            PanelMsg::LowPower { on: false },
         ] {
             assert_eq!(PanelMsg::decode(&m.encode()), Ok(m));
         }

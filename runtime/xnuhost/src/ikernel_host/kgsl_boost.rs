@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -107,7 +107,7 @@ struct ThermalSample {
 
 /// Smooth thermal step-down state for the KGSL floor boost (with 2 C enclosure / 5 C SoC recovery hysteresis).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum ThermalTier {
+pub enum ThermalTier {
     #[default]
     Full,
     Warm,
@@ -485,6 +485,8 @@ struct Inner {
     last_touch_wake_ns: AtomicU64,
     last_busy_probe_ns: AtomicU64,
     stopped: AtomicBool,
+    /// The best step `power_policy.rs` allows (a [`ThermalTier`]): Low Power Mode or an early heat stage.
+    limit: AtomicU32,
     /// A `min_pwrlevel` write failed (said once).
     write_failed: AtomicBool,
     state: Mutex<State>,
@@ -523,6 +525,24 @@ impl State {
 }
 
 impl Inner {
+    fn limited(&self, tier: ThermalTier) -> ThermalTier {
+        tier.max(match self.limit.load(Ordering::Acquire) {
+            0 => ThermalTier::Full,
+            1 => ThermalTier::Warm,
+            2 => ThermalTier::Hot,
+            _ => ThermalTier::Critical,
+        })
+    }
+
+    /// An interactive hold: half as long while a limit is in force.
+    fn hold_now(&self) -> u64 {
+        if self.limit.load(Ordering::Relaxed) == ThermalTier::Full as u32 {
+            self.hold_ns
+        } else {
+            self.hold_ns / 2
+        }
+    }
+
     fn sample_thermal(&self, now_ns: u64) -> ThermalSample {
         let pushed_enclosure = self.pushed_enclosure.load(Ordering::Acquire);
         let mut sample = {
@@ -561,7 +581,7 @@ impl Inner {
             let sample = self.sample_thermal(now_ns);
             let (prev_applied, needs_restore, prev_tier, new_tier, target_idx) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let new_tier = st.thermal_filter.step(sample, now_ns);
+                let new_tier = self.limited(st.thermal_filter.step(sample, now_ns));
                 let target_idx = self.floors.index_for(new_tier, sample.kgsl_thermal_pwrlevel);
                 (st.applied_idx, st.needs_restore, st.thermal_tier, new_tier, target_idx)
             };
@@ -673,7 +693,7 @@ impl Inner {
         // brightness.sock can announce AOD or Off before IDPW. In the opposite order the
         // panel mode below already suppresses contact boosts. Input still reaches iOS.
         if !brightness_inactive {
-            self.arm_for(now_ns, Input::Contact, self.hold_ns);
+            self.arm_for(now_ns, Input::Contact, self.hold_now());
         }
     }
 
@@ -784,7 +804,7 @@ impl Inner {
                 }
                 (true, false)
             } else {
-                let restore_ui = st.arm_burst(now_ns, self.hold_ns);
+                let restore_ui = st.arm_burst(now_ns, self.hold_now());
                 if self.async_sysfs {
                     st.refresh_pending |= restore_ui;
                     let refresh = self.ui_refresh_due(&mut st, now_ns);
@@ -1034,6 +1054,7 @@ impl KgslBoost {
             last_touch_wake_ns: AtomicU64::new(0),
             last_busy_probe_ns: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
+            limit: AtomicU32::new(ThermalTier::Full as u32),
             write_failed: AtomicBool::new(false),
             state: Mutex::new(State {
                 active: false,
@@ -1163,8 +1184,20 @@ impl KgslBoost {
         self.inner.pushed_enclosure.store(true, Ordering::Release);
         let sample = ThermalSample { kgsl_thermal_pwrlevel: None, soc_deci_c, case_deci_c, batt_deci_c };
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let next_tier = st.thermal_filter.step(sample, now_ns);
+        let next_tier = self.inner.limited(st.thermal_filter.step(sample, now_ns));
         if st.active && next_tier != st.thermal_tier {
+            st.refresh_pending = true;
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// The best step allowed from now on; `Full` gives everything back. A floor that is held changes at once.
+    pub fn set_limit(&self, limit: ThermalTier) {
+        if self.inner.limit.swap(limit as u32, Ordering::AcqRel) == limit as u32 {
+            return;
+        }
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active {
             st.refresh_pending = true;
             self.inner.wake.notify_one();
         }
@@ -2396,6 +2429,44 @@ mod tests {
         assert_eq!(levels(), [APP_UCLAMP, 0, 64, UI_UCLAMP]);
         ui.set(false, 2 + UI_REFRESH_NS);
         assert_eq!(levels(), [128, 0, 64, 256]);
+    }
+
+    #[test]
+    fn a_limit_releases_the_floors_of_a_running_hold_and_gives_them_back() {
+        struct Cool(Arc<Mutex<Vec<usize>>>);
+        impl Sysfs for Cool {
+            fn write_min_pwrlevel(&self, idx: usize) -> bool {
+                self.0.lock().unwrap().push(idx);
+                true
+            }
+            fn poke_touch_wake(&self) {}
+            fn thermal_sample(&self) -> ThermalSample {
+                ThermalSample { case_deci_c: Some(350), ..ThermalSample::default() }
+            }
+        }
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (ui, threads, _) = mock_ui(vec![t(100, SCHED_OTHER, -8, 0)], None);
+        let boost = KgslBoost::with_sysfs(14, 0, 2000, Box::new(Cool(writes.clone())), false, Some(ui));
+        let level = || threads.lock().unwrap()[0].util_min;
+        let k = &boost.inner;
+        k.touch_at(1, false);
+        assert_eq!((level(), writes.lock().unwrap().clone()), (UI_UCLAMP, vec![0]));
+        boost.set_limit(ThermalTier::Critical);
+        assert!(k.state.lock().unwrap().refresh_pending, "the hold is looked at again at once");
+        k.watchdog_step(2);
+        assert_eq!((level(), writes.lock().unwrap().clone()), (0, vec![0, 14]));
+        boost.set_limit(ThermalTier::Full);
+        k.watchdog_step(3);
+        assert_eq!((level(), writes.lock().unwrap().clone()), (UI_UCLAMP, vec![0, 14, 0]));
+        // Under a limit a hold is half as long.
+        k.watchdog_step(3_000_000_000);
+        assert!(!k.state.lock().unwrap().active);
+        boost.set_limit(ThermalTier::Warm);
+        k.touch_at(4_000_000_000, false);
+        assert_eq!(k.state.lock().unwrap().hold_until_ns, 5_000_000_000);
+        assert_ne!(writes.lock().unwrap().last(), Some(&0), "warm is not the top clock");
+        boost.stop();
+        assert_eq!(writes.lock().unwrap().last(), Some(&14));
     }
 
     #[test]

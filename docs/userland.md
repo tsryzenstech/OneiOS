@@ -1107,6 +1107,22 @@ has `ikernel: product: name=Galaxy S24 Ultra;corner=2`. Only `SM-S928*` has valu
 iPhone's until `ikernel-product-name` or `ikernel-corner-radius` gives them one ([booter.md](booter.md)). Both facts are
 in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a change rebuilds that cache once.
 
+**MobileGestalt's cache stays from boot to boot (native engine, 2026-12-31).** Until then `iokit::prepare_registry`
+removed the cache whenever `registry.bin` held `front-cam-rotation-isp` or `supports-spatial-audio-capture`, two keys
+that ikernel strips in memory. The file on disk keeps them, so the "refresh once" ran at every start. Three starts of
+2026-12-31 have `ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys`. iOS's log of
+two of them has 121 and 123 processes with `Could not open .../com.apple.MobileGestalt.plist` in the first 12 s, and
+`MobileGestaltHelper` worked out 662 answers in the second one. Now the marker also has the size and time of the
+ikernel program (`rt=`), and that unlink is gone: a runtime update removes the cache once, the next starts keep it.
+It also has what a session's options change in the registry while `registry.bin` stays the same
+(`iokit::session_stamp`): the panel's density (`ikernel-ppi`) and rate, the environment sensors, and whether there is a
+pen, a compass, Bluetooth, GNSS and the codec link. A start without a battery reading in 2 s drops the marker, so a
+"no battery" answer lasts one session as before. In 24C69 libMobileGestalt's cache holds its version (the build) and a
+UUID that is a constant of the library, neither of them the boot's, so it stays valid over a restart (read, not run).
+`xnuhost.log` has `baseband: invalidated stale MobileGestalt cache` at the first start with a new runtime and
+`MobileGestalt cache: nothing to invalidate` after. Host tests cover the marker. Not run on the phone. To rebuild the
+cache by hand, delete `private/var/oneios/mobilegestalt-baseband-identity` in the stopped guest's root.
+
 - **Name** (24C69, read from the cache and the phone's files). `product-name` and `product-description` answer
   MobileGestalt's `marketing-name` and `PhysicalHardwareNameString`, the "iPhone 17 Pro Max" entries of the cache on
   the phone. `sub-product-type`, `unique-model`, the root's `model` and the serial stay as they are. `akd`, `adid`,
@@ -2208,7 +2224,8 @@ have, so its launchd job stays pruned. Without any owner of `com.apple.MobileInt
 [`oneios-misd`](../userland/ikernel-misd/oneios-misd.c) takes the service over. It keeps the state and the client
 counts, publishes them in the dynamic store under `com.apple.MobileInternetSharing`, and notifies NETRB clients. It
 answers only programs with the entitlement `com.apple.MobileInternetSharing.allow`, as `misd` does. The hotspot is
-off after every boot. Port forwarding and virtual machine networks are refused.
+off after every boot. Port forwarding and virtual machine networks are refused. The same daemon passes iOS's
+[Low Power Mode](native-runtime.md#low-power-mode) to the host.
 
 `fwprep` adds the job `org.oneios.misd` to the launchd cache when `/usr/libexec/oneios-misd` is in the guest and
 removes it with the binary. If the cache already has an owner of the service, that one is kept. The test talks to it

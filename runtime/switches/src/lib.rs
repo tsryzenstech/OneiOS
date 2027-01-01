@@ -166,9 +166,15 @@ pub const IKERNEL_FEATURES: &[&str] = &[
     "-tsd-reads",
     "frame-hint",
     "-frame-hint",
+    "poster-refresh",
+    "-poster-refresh",
     // xnuhost's own (not passed to ikernel): iOS's process tree ahead of the GPU host in the OOM killer's order (#551).
     "guest-oom-first",
     "-guest-oom-first",
+    "low-power",
+    "-low-power",
+    "early-thermal",
+    "-early-thermal",
 ];
 
 /// The switches, in the order of xnuhost's `switches:` line (takeover-stops, which the line does not have, after
@@ -634,8 +640,10 @@ pub const SWITCHES: &[Switch] = &[
             "iKernel",
             "iDroid features",
             "Comma-separated iDroid features to disable (-name) or re-enable (name): port-limit, fault-handlers, \
-             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint. \
-             Empty leaves every feature on by default.",
+             export-remap, queued-present, qos-policy, compass-motion, soft-pacga, home-cores, tsd-reads, frame-hint, \
+             poster-refresh, guest-oom-first, low-power (iOS's Low Power Mode slows the phone down too). \
+             early-thermal (gentle limits from 39 C of case temperature) is off unless named. \
+             Empty leaves every other feature on.",
         )
     },
     Switch {

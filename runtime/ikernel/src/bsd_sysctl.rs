@@ -339,6 +339,8 @@ static kEntries: &[Entry] = &[
     e!("machdep.cpu.thread_count", [0], || i32(ncpu() as i64)),
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
     e!("kern.oneios_jailbreak", [0], || i32(i64::from(BOOT_JAILBREAK.load(Ordering::Acquire)))),
+    // iOS's Low Power Mode: oneios-misd writes what powerd announced (userland/ikernel-misd), the host reads it.
+    e!("kern.oneios_low_power", [0], || i32(i64::from(crate::hostlink::low_power()))),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
 ];
 const kCount: c_int = kEntries.len() as c_int;
@@ -378,8 +380,35 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
     kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
 }
 
+const LOW_POWER_NAME: &str = "kern.oneios_low_power";
+/// The one program that may say it: it does nothing with it but pass powerd's own state on.
+const LOW_POWER_WRITER: &[u8] = b"/usr/libexec/oneios-misd";
+
+fn this_program() -> &'static [u8] {
+    // SAFETY: written only by exec_image, before any thread of the new image runs.
+    crate::global::cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes()
+}
+
+fn write_low_power(program: &[u8], newp: u64, newlen: u64) -> Sys {
+    if program != LOW_POWER_WRITER {
+        return Sys::fail(d::EPERM_);
+    }
+    let mut on = 0i32;
+    if newlen != 4 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !copy_in(core::ptr::from_mut(&mut on).cast(), newp, 4) {
+        return Sys::fail(d::EFAULT_);
+    }
+    crate::hostlink::set_low_power(on != 0);
+    Sys::ok(0)
+}
+
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
+        if e.name == LOW_POWER_NAME {
+            return write_low_power(this_program(), a[4], a[5]);
+        }
         // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
         return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak") {
             Sys::fail(d::EPERM_)
@@ -1083,6 +1112,17 @@ mod tests {
             assert_eq!(hv_vmm_present_for(exe, true), 0, "expected VMM hidden for {:?}", exe);
             assert_eq!(hv_vmm_present_for(exe, false), 0, "expected VMM hidden for {:?}", exe);
         }
+    }
+
+    #[test]
+    fn only_misd_says_low_power_mode() {
+        let e = &kEntries[by_name(LOW_POWER_NAME.as_bytes()).unwrap()];
+        let on = 1i32;
+        let newp = core::ptr::from_ref(&on) as u64;
+        assert_eq!(table_request(e, &[0, 0, 0, 0, newp, 4]), Sys::fail(d::EPERM_), "the test is not misd");
+        assert_eq!(write_low_power(b"/Applications/A.app/A", newp, 4), Sys::fail(d::EPERM_));
+        assert_eq!(write_low_power(LOW_POWER_WRITER, newp, 8), Sys::fail(d::EINVAL_));
+        assert!(matches!((e.get)(), Value::I32(0)));
     }
 
     #[test]

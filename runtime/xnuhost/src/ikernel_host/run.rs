@@ -393,7 +393,7 @@ fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
 
 /// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
 /// xnuhost's own words of `ikernel-features`, kept out of what ikernel reads (it has no such feature).
-const XNUHOST_FEATURES: &[&str] = &["guest-oom-first"];
+const XNUHOST_FEATURES: &[&str] = &["guest-oom-first", "low-power", "early-thermal"];
 
 fn features_env(env: &mut Vec<String>, settings: &Settings) {
     let ours = |w: &&str| XNUHOST_FEATURES.contains(&w.trim().trim_start_matches('-'));
@@ -521,14 +521,11 @@ fn pdn_profile(config: &Config) -> Option<&str> {
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
-    let enabled = |key| {
-        config
-            .boot_args
-            .split_ascii_whitespace()
-            .filter_map(|arg| arg.split_once('='))
-            .rfind(|&(k, _)| k == key)
-            .is_some_and(|(_, value)| value == "1")
+    let switch = |key| {
+        let args = config.boot_args.split_ascii_whitespace().filter_map(|arg| arg.split_once('='));
+        args.rev().find(|&(k, _)| k == key).map(|(_, value)| value)
     };
+    let enabled = |key| switch(key) == Some("1");
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
@@ -537,6 +534,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         batch_to_rate: enabled("oneios-motion-batch"),
+        gather_motion: switch("oneios-motion-gather") != Some("0"),
         ..onebridges::sensors::Options::default()
     })
 }
@@ -920,6 +918,8 @@ pub fn main(config: &Config) -> i32 {
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
+        low_power: s.feature_on("low-power"),
+        early_thermal: s.feature_asked("early-thermal"),
     };
     let touch_wire_mode = match (guest_os, s.input) {
         (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
@@ -1774,12 +1774,14 @@ mod tests {
         let options = sensor_hub_options(&config).unwrap();
         assert!(options.light && options.motion && options.pressure);
         assert!(!options.proximity);
-        assert!(!options.batch_to_rate);
+        assert!(!options.batch_to_rate && options.gather_motion);
         assert_eq!(options.hz, 25);
         assert_eq!(options.light_index, Some(1));
 
         config.boot_args = "oneios-motion-batch=1".into();
         assert!(sensor_hub_options(&config).unwrap().batch_to_rate);
+        config.boot_args = "oneios-motion-gather=0".into();
+        assert!(!sensor_hub_options(&config).unwrap().gather_motion);
 
         config.sensors = crate::config::Sensors::Off;
         assert!(sensor_hub_options(&config).is_none());
@@ -2056,6 +2058,14 @@ mod tests {
         s.set("ikernel-features", "-guest-oom-first").unwrap();
         features_env(&mut env, &s);
         assert!(env.is_empty());
+        // So are Low Power Mode (on by default) and the early heat stages (off by default).
+        assert!(s.feature_on("low-power") && !s.feature_asked("early-thermal"));
+        s.set("ikernel-features", "early-thermal,-low-power").unwrap();
+        assert!(!s.feature_on("low-power") && s.feature_asked("early-thermal"));
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
+        s.set("ikernel-features", "early-thermal,-early-thermal").unwrap();
+        assert!(!s.feature_asked("early-thermal"));
     }
 
     #[test]

@@ -452,27 +452,6 @@ fn prepare_registry() {
             }
         }
     }
-    // Older V54AP registries carry a 270 degree camera rotation and advertise 4-mic
-    // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
-    // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
-    // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
-    // `nfc-express` stands for the NFC nodes of prune_unbacked_nfc.
-    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture", b"nfc-express"];
-    if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
-        return;
-    }
-    let mut cache_hp = [0u8; path::kMax];
-    path::resolve(
-        c"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
-        true,
-        &mut cache_hp,
-        None,
-        None,
-    );
-    // SAFETY: NUL-terminated host path inside the guest root.
-    if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
-        logf!("ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys");
-    }
 }
 
 // ---- the C++'s constants and helpers ----------------------------------------------------------
@@ -2389,6 +2368,27 @@ pub fn host_product_stamp() -> String {
     HOST_PRODUCT.get().map(HostProduct::stamp).unwrap_or_default()
 }
 
+/// The part of MobileGestalt's cache fingerprint for what this session's options and links change in the registry that
+/// `build_registry` makes from the same `registry.bin`: the panel's density and rate, and which device nodes exist.
+/// Called before the first fork, after the arguments and `features::init()`.
+pub fn session_stamp() -> String {
+    let sensors = std::env::var("IDROID_ENVIRONMENT_SENSORS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0) & 7;
+    let nodes = [
+        std::env::var("IDROID_PEN").is_ok_and(|v| v == "1"),
+        crate::features::on(crate::features::Feature::CompassMotion),
+        crate::bt::is_available(),
+        crate::gnss::is_available(),
+        crate::codec::is_available(),
+        nfc_hidden(),
+    ];
+    session_stamp_of(kPanelPpi(), hostlink::g_refresh_hz.load(Ordering::Relaxed), sensors, nodes)
+}
+
+fn session_stamp_of(ppi: u32, hz: c_int, sensors: u8, nodes: [bool; 6]) -> String {
+    let nodes = nodes.iter().enumerate().fold(0u32, |bits, (i, on)| bits | (u32::from(*on) << i));
+    format!(";ppi={ppi};hz={hz};sensors={sensors};nodes={nodes:#x}")
+}
+
 /// Called once in main(), before the first fork.
 pub fn set_host_product(product: HostProduct) {
     let _ = HOST_PRODUCT.set(product);
@@ -2489,6 +2489,7 @@ fn build_registry() {
             }
         }
     }
+    publish_empty_syscfg(building_nodes());
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sanitize_audio_capture();
@@ -2549,6 +2550,20 @@ fn build_registry() {
         car_touch::add_slot();
     }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
+}
+
+/// A factory data block (syscfg) with no entry in `IODeviceTree:/chosen`, where iOS looks first. There is none here, and
+/// without the property MobileGestalt waits 5 s for a diagnostics service that never comes. Its helper answers one
+/// question at a time meanwhile, so at every start backboardd stood still for up to 3 s behind it. Each lookup in the
+/// empty block ends as it did after the wait: not found. `fwprep` gives a Mac root the same.
+fn publish_empty_syscfg(nodes: &mut [Node]) {
+    // 'SCfg', size, room, version 2.2, flags, number of entries.
+    const EMPTY: [u32; 6] = [0x5343_6667, 24, 24, 0x0002_0002, 0, 0];
+    for n in nodes.iter_mut().filter(|n| n.name == b"chosen" && n.planes & 2 != 0) {
+        if n.props.get(b"syscfg-v2-data").is_none() {
+            set_prop(&mut n.props, b"syscfg-v2-data", vbytes(&EMPTY.map(u32::to_le_bytes).concat()));
+        }
+    }
 }
 
 /// The iPhone's panel promises 8 times the light of plain white for HDR. iOS then draws plain white darker by the headroom
@@ -4270,7 +4285,7 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     }
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
     if by_host {
-        let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
+        let hz = hostlink::active_refresh_hz();
         let period_ns = frame_hint_period_ns(brightness::display_power_mode(), hz);
         let start = frames_now_ns();
         let copied = Some(&mut result.copied);
@@ -4505,6 +4520,7 @@ struct Swaps {
     pace: bool,
     last_present_ns: u64,
     producers: usize,
+    capped_begin_ns: u64, // when the last frame under a refresh cap was due to start
 }
 /// g_swaps_lock (with what it guards) and g_swaps_changed, which a fork's child constructs again.
 static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
@@ -4530,6 +4546,7 @@ static g_swaps_lock: Global<Mutex<Swaps>> = Global::new(Mutex::new(Swaps {
     pace: false,
     last_present_ns: 0,
     producers: 0,
+    capped_begin_ns: 0,
 }));
 static g_swaps_changed: Global<Condvar> = Global::new(Condvar::new());
 // Separate from the worker's notify_one: a producer must never consume the worker's wake.
@@ -4599,6 +4616,46 @@ fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, 
     hold.producers -= 1;
     hold.note.paced += 1;
     hold.note.timeouts += u64::from(result.timed_out());
+}
+
+/// When the next frame may start under a refresh cap: on an even grid while frames follow each other, at once after a
+/// pause. Core Animation's timer wakes early by up to a millisecond; that is not a frame too many.
+fn capped_begin(last_ns: u64, now_ns: u64, period_ns: u64) -> u64 {
+    let due = last_ns.saturating_add(period_ns);
+    if last_ns == 0 || now_ns >= due.saturating_add(period_ns) {
+        now_ns
+    } else {
+        due
+    }
+}
+
+/// Holds the compositor at SwapBegin, before it draws, while the host caps the rate (Low Power Mode, heat). Core
+/// Animation here runs on its own timer at the panel's rate, read once at its start, so this is where a cap can act
+/// without a restart: a frame is not drawn at all, rather than drawn and dropped. Never longer than one period.
+fn cap_swap_begin(
+    mut hold: std::sync::MutexGuard<'_, Swaps>,
+    taken: &Condvar,
+    panel_hz: i32,
+    hz: i32,
+    powered: impl Fn() -> bool,
+) {
+    const EARLY_NS: u64 = 1_000_000;
+    if hz <= 0 || hz >= panel_hz || !powered() {
+        hold.capped_begin_ns = 0;
+        return;
+    }
+    let now = frames_now_ns();
+    let begin = capped_begin(hold.capped_begin_ns, now, refresh_period_ns(hz));
+    hold.capped_begin_ns = begin;
+    let wait = begin.saturating_sub(now);
+    if wait <= EARLY_NS {
+        return;
+    }
+    // The panel going off wakes it (swaps_blank), as for the worker's pacing.
+    hold.producers += 1;
+    let wait = std::time::Duration::from_nanos(wait);
+    let (mut hold, _) = taken.wait_timeout_while(hold, wait, |_| powered()).unwrap_or_else(|e| e.into_inner());
+    hold.producers -= 1;
 }
 
 fn getpid() -> c_int {
@@ -5370,7 +5427,7 @@ extern "C" fn vsync_ticks(_: *mut c_void) -> *mut c_void {
             since = 0;
             (ticks, late, dropped) = (0, 0, 0);
         }
-        let hz = vsync_hz(mode, hostlink::g_refresh_hz.load(Ordering::Relaxed));
+        let hz = vsync_hz(mode, hostlink::active_refresh_hz());
         if hz == 0 {
             brightness::wait_for_power_change(mode, -1);
             continue;
@@ -5457,7 +5514,7 @@ fn vsync_register(conn: usize, port: u32, callback: u64, refcon: u64) {
             conn as c_uint,
             port as c_uint,
             if port == 0 { c", none yet".as_ptr() } else { c"".as_ptr() },
-            vsync_hz(brightness::display_power_mode(), hostlink::g_refresh_hz.load(Ordering::Relaxed)) as c_uint,
+            vsync_hz(brightness::display_power_mode(), hostlink::active_refresh_hz()) as c_uint,
             hold.clients.len() as c_uint
         );
     }
@@ -9470,6 +9527,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         hostlink::g_refresh_hz.load(Ordering::Relaxed),
                         panel_is_on,
                     );
+                    cap_swap_begin(
+                        swaps_lock(),
+                        swap_taken(),
+                        hostlink::g_refresh_hz.load(Ordering::Relaxed),
+                        hostlink::active_refresh_hz(),
+                        panel_is_on,
+                    );
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)
@@ -10553,6 +10617,29 @@ mod tests {
     }
 
     #[test]
+    fn each_session_option_changes_the_gestalt_stamp() {
+        let on = [true; 6];
+        let base = session_stamp_of(505, 120, 7, on);
+        assert_eq!(base, ";ppi=505;hz=120;sensors=7;nodes=0x3f");
+        let mut all = vec![
+            base.clone(),
+            session_stamp_of(460, 120, 7, on),
+            session_stamp_of(505, 60, 7, on),
+            session_stamp_of(505, 120, 0, on),
+        ];
+        for i in 0..on.len() {
+            let mut nodes = on;
+            nodes[i] = false;
+            all.push(session_stamp_of(505, 120, 7, nodes));
+        }
+        let count = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), count);
+        assert_eq!(session_stamp_of(505, 120, 7, on), base);
+    }
+
+    #[test]
     fn conventional_notch_preserves_product_display_metadata() {
         let mut props = Value::default();
         set_prop(&mut props, b"island-notch-location", vbytes(&144u32.to_le_bytes()));
@@ -11487,6 +11574,46 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
         assert_eq!(s.g_swaps.len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_cap_keeps_frames_on_an_even_grid() {
+        let period = refresh_period_ns(60);
+        let beat = refresh_period_ns(120);
+        // Core Animation asks at every beat of the panel, and again as soon as it has drawn.
+        let (mut last, mut now, mut begins) = (0, 1_000_000_000, Vec::new());
+        for _ in 0..12 {
+            let begin = capped_begin(last, now, period);
+            begins.push(begin);
+            last = begin;
+            now = begin.max(now) + beat;
+        }
+        assert!(begins.windows(2).all(|w| w[1] - w[0] == period), "{begins:?}");
+        // After a pause the first frame starts at once.
+        assert_eq!(capped_begin(last, last + 2 * period, period), last + 2 * period);
+        // A little late is not a pause: the grid stays.
+        assert_eq!(capped_begin(last, last + period + beat, period), last + period);
+    }
+
+    #[test]
+    fn a_refresh_cap_holds_the_compositor_for_less_than_a_period() {
+        let state = Mutex::new(Swaps::default());
+        let taken = Condvar::new();
+        let begin = |panel, hz, on: bool| {
+            let start = std::time::Instant::now();
+            cap_swap_begin(state.lock().unwrap(), &taken, panel, hz, || on);
+            start.elapsed()
+        };
+        begin(120, 60, true);
+        let second = begin(120, 60, true);
+        assert!(second.as_millis() >= 14, "{second:?}");
+        // No cap, or the panel off: nothing is held, and nothing is left for the next cap.
+        for (hz, on) in [(120, true), (60, false)] {
+            begin(120, 60, true);
+            begin(120, hz, on);
+            assert_eq!(state.lock().unwrap().capped_begin_ns, 0);
+        }
+        assert_eq!(state.lock().unwrap().producers, 0);
     }
 
     /// iDroid #3422: the host gives the last event to the GPU with the present; any before it are waited for here.
@@ -13030,6 +13157,21 @@ mod tests {
         g_io_stats.store(saved_stats, Ordering::Release);
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn mobilegestalt_finds_an_empty_syscfg_instead_of_waiting_for_one() {
+        let node = |name: &[u8], planes| Node { name: name.to_vec(), planes, ..Default::default() };
+        let mut nodes = vec![node(b"chosen", 2), node(b"chosen", 2), node(b"product", 2), node(b"chosen", 1)];
+        set_prop(&mut nodes[1].props, b"syscfg-v2-data", vbytes(b"its own"));
+        publish_empty_syscfg(&mut nodes);
+        let data = nodes[0].props.get(b"syscfg-v2-data").unwrap();
+        assert_eq!(data.t, T::kData);
+        // What libMobileGestalt checks: 24 bytes or more, the magic, and room for the number of entries at 0x14.
+        let word = |at: usize| u32::from_le_bytes(data.s[at..at + 4].try_into().unwrap());
+        assert_eq!((data.s.len(), word(0), word(4), word(0x14)), (24, 0x5343_6667, 24, 0));
+        assert_eq!(nodes[1].props.get(b"syscfg-v2-data").unwrap().s, b"its own");
+        assert!(nodes[2..].iter().all(|n| n.props.get(b"syscfg-v2-data").is_none()));
     }
 
     #[test]

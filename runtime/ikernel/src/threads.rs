@@ -275,23 +275,61 @@ pub fn nice_for_bsdthread_create(tier: ProcessSchedTier, flags: u32) -> c_int {
 
 /// Applies a Linux `SCHED_OTHER` nice value to host thread `tid` (`0` = calling thread).
 /// Best-effort: never switches scheduling policy and stays within `RLIMIT_NICE`.
-fn set_thread_nice(tid: c_int, nice: c_int) {
+fn set_thread_nice(tid: c_int, nice: c_int) -> bool {
     let clamped = nice.clamp(kNiceFloor, kNiceCeiling);
     // SAFETY: setpriority(PRIO_PROCESS, tid, nice) adjusts only the target thread's CFS nice.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, clamped);
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, clamped) == 0 }
+}
+
+/// `set_thread_nice` for the calling thread, without the system call when it has that nice already. libdispatch sets a
+/// worker's QoS for each queue it drains, and most classes of an interactive process share one nice.
+fn set_own_nice(nice: c_int) {
+    let nice = nice.clamp(kNiceFloor, kNiceCeiling);
+    // SAFETY: the calling thread's own block, or none.
+    let Some(th) = (unsafe { current_thread().as_ref() }) else {
+        set_thread_nice(0, nice);
+        return;
+    };
+    let had = th.host_nice.load(Ordering::SeqCst);
+    if had == nice {
+        return;
+    }
+    let now = if set_thread_nice(0, nice) { nice } else { kNiceUnset };
+    if had != kNiceShared {
+        // Fails when another thread set this one's nice meanwhile: it stays kNiceShared.
+        let _ = th.host_nice.compare_exchange(had, now, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// `set_thread_nice` for `th`, which may be another thread. From then on neither knows the other's last nice, so `th`
+/// makes the system call each time.
+fn set_nice_of(th: &ThreadHost, nice: c_int) {
+    if ptr::eq(th, current_thread()) {
+        set_own_nice(nice);
+    } else {
+        th.host_nice.store(kNiceShared, Ordering::SeqCst);
+        set_thread_nice(th.host_tid, nice);
+    }
+}
+
+/// The calling thread's nice was set without `set_own_nice`.
+pub(crate) fn forget_own_nice() {
+    // SAFETY: the calling thread's own block, or none.
+    if let Some(th) = unsafe { current_thread().as_ref() } {
+        let _ =
+            th.host_nice.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n != kNiceShared).then_some(kNiceUnset));
     }
 }
 
 pub(crate) fn reset_helper_nice() {
-    set_thread_nice(0, current_process_sched_tier().baseline_nice());
+    set_own_nice(current_process_sched_tier().baseline_nice());
 }
 
 /// Applies the QoS-mapped Linux nice for `pthread_priority_t` `pp` to the calling thread.
 /// Intended for `bsdthread_ctl` QoS updates without requiring `CAP_SYS_NICE`.
 pub fn apply_qos_nice_for_priority(pp: u64) {
     let nice = nice_for_pthread_priority(current_process_sched_tier(), pp);
-    set_thread_nice(0, nice);
+    set_own_nice(nice);
 }
 
 /// Maps a packed XNU importance (relative to `BASEPRI_DEFAULT = 31`) to a Linux nice value
@@ -353,7 +391,7 @@ fn change_state(th: &ThreadHost, change: qos::Change) {
         // Again if another change came meanwhile: the last nice set is the last state's.
         let state = th.sched_state.load(Ordering::SeqCst);
         let nice = nice_for_state(current_process_sched_tier(), state, th.base_nice.load(Ordering::SeqCst));
-        set_thread_nice(th.host_tid, nice);
+        set_nice_of(th, nice);
         if th.sched_state.load(Ordering::SeqCst) == state {
             return;
         }
@@ -403,7 +441,9 @@ pub fn reset_own_state_with_qos(initial_qos: u32) {
     let base = tier.baseline_nice();
     let state = qos::state_of(initial_qos);
     let nice = nice_for_state(tier, state, base);
-    set_thread_nice(0, nice);
+    // fork and exec: whatever the block says, ask the kernel.
+    forget_own_nice();
+    set_own_nice(nice);
     start_state_packed(state, base);
 }
 
@@ -458,7 +498,7 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         // process/QoS tier, and background pthreads do not inherit nice -8 / -4. Before the port is published: from
         // then on another thread can find this one and set a policy on it.
         let base = current_process_sched_tier().baseline_nice();
-        set_thread_nice(0, s.initial_nice);
+        set_own_nice(s.initial_nice);
         start_state_packed(s.initial_state, base);
     }
     let initial = if s.worker.is_null() {
@@ -543,13 +583,16 @@ const kKeventDataSize: u64 = 32 * 1024;
 static g_kevent_requested: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)]; // [0] normal, [1] manager
 static g_manager_busy: AtomicBool = AtomicBool::new(false); // one event manager thread at a time
 
-const kNiceUnset: c_int = i32::MIN;
+pub(crate) const kNiceUnset: c_int = i32::MIN;
+/// `ThreadHost::host_nice` of a thread whose nice another thread set.
+const kNiceShared: c_int = i32::MAX;
 
 struct Worker {
     stack_base: u64, // guard page at stack_base
     port: ipc::ThreadPort,
     host_tid: AtomicI32,  // Linux tid of this worker thread (0 until host_thread_main starts)
     last_nice: AtomicI32, // last applied Linux nice (kNiceUnset before first apply)
+    boosted: AtomicBool,  // last_nice was set by the thread that woke this one
     wake: AtomicI32,
     req: Request,
     next_idle: *mut Worker,
@@ -804,8 +847,11 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
         } else if let Some(th) = unsafe { current_thread().as_ref() } {
             th.base_nice.store(want_nice, Ordering::SeqCst);
         }
+        if w.boosted.swap(false, Ordering::Acquire) {
+            forget_own_nice();
+        }
         if touched || w.last_nice.load(Ordering::Relaxed) != want_nice {
-            set_thread_nice(0, want_nice);
+            set_own_nice(want_nice);
             w.last_nice.store(want_nice, Ordering::Release);
         }
     }
@@ -827,6 +873,7 @@ fn allocate_worker() -> *mut Worker {
         port: ipc::ThreadPort::create(),
         host_tid: AtomicI32::new(0),
         last_nice: AtomicI32::new(kNiceUnset),
+        boosted: AtomicBool::new(false),
         wake: AtomicI32::new(0),
         req: Request::default(),
         next_idle: ptr::null_mut(),
@@ -909,6 +956,7 @@ fn dispatch_worker_request(rq: &Request) {
                 if tid > 0 && prev != kNiceUnset && want_nice < prev {
                     set_thread_nice(tid, want_nice);
                     (*w).last_nice.store(want_nice, Ordering::Release);
+                    (*w).boosted.store(true, Ordering::Release);
                 }
                 (*w).wake.store(1, Ordering::Release);
                 futex(&(*w).wake, FUTEX_WAKE_PRIVATE, 1);
@@ -1574,6 +1622,39 @@ mod tests {
         go.send(()).unwrap();
         t.join().unwrap();
         assert!(!change_thread_state(port, qos::Change::Realtime), "the thread is gone");
+    }
+
+    #[test]
+    fn a_thread_is_not_given_the_nice_it_has() {
+        std::thread::spawn(|| {
+            let th = thread_prepare();
+            // SAFETY: this thread's live block.
+            let th = unsafe { &*th };
+            // SAFETY: plain query of this thread.
+            let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            start_state(0, 0);
+            change_own_state(qos::Change::Background(true));
+            assert_eq!((nice(), th.host_nice.load(Ordering::SeqCst)), (10, 10));
+            // Behind its back: a call that asks for the same nice does not reach the kernel.
+            // SAFETY: this thread's own nice.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 12) };
+            change_own_state(qos::Change::Background(true));
+            assert_eq!(nice(), 12);
+            // A setter that says so, and another thread's, are not trusted to have left it.
+            forget_own_nice();
+            set_own_nice(13);
+            assert_eq!(nice(), 13);
+            let addr = th as *const ThreadHost as usize;
+            // SAFETY: this thread waits for the other one, so its block outlives it.
+            std::thread::spawn(move || set_nice_of(unsafe { &*(addr as *const ThreadHost) }, 14)).join().unwrap();
+            assert_eq!((nice(), th.host_nice.load(Ordering::SeqCst)), (14, kNiceShared));
+            forget_own_nice();
+            set_own_nice(15);
+            assert_eq!((nice(), th.host_nice.load(Ordering::SeqCst)), (15, kNiceShared));
+            thread_retire();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

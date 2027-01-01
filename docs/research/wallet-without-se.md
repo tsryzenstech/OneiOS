@@ -64,7 +64,7 @@ its dead connection 448 times. **[P]**
 `prune_unbacked_nfc()` in `runtime/ikernel/src/iokit.rs` removes the four nodes and `/product/nfc-express` when the
 registry is loaded, on iPhone profiles only. MobileGestalt then answers NO, in `passd` too, and PassKit takes the branch
 it already has for a device with no Secure Element. Nothing is patched in the guest, no answer is faked, and no image
-rebuild is needed. MobileGestalt's cached answers are cleared when the source registry holds `nfc-express`.
+rebuild is needed. MobileGestalt's cache is made again once: its marker holds the ikernel program and this switch.
 
 - Off switch: `boot-args-add=oneios-nfc-hide=0` keeps the nodes.
 - What disappears: offers of Apple Pay in Wallet, Settings, Setup Assistant and Safari. None of them could work.
