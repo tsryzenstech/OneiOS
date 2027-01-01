@@ -291,9 +291,19 @@ On 24C69 it also needs two things that were missing until 2026-12-31:
   identifier before every start, so the daemon needs a runtime built with it.
   `update --face-unlock` refuses an older one.
 
-Host-tested on macOS 27.3: the daemon's detector and faceprint on the CPU with
-the same weights, and the late MobileGestalt cache. Enrollment, matching and
-the daemon's camera have not run on a phone.
+**The enrollment is a full turn of the head** (2027-01-01; host-tested, not booted). Until then the
+daemon stopped after 8 prints, about 6 s. Apple's ring is filled by the head angles the daemon reports, so
+it froze half full and the second scan never came. Now one request covers both of Apple's scans: the angles
+go on until Apple's screen says it is complete, and only then is anything saved. The prints are one of the
+straight look, one for each of 16 directions and one more for each of 8 sides turned wide, 25 at most
+(`userland/ikernel-faceid/turn.h`). Apple's ring itself fills in eighths.
+
+- **Nobody has to finish the circle.** "Done" beside "Cancel" can be pressed after 6 prints and keeps
+  them, as Apple's own accessibility option does. "Cancel" keeps nothing; a face enrolled before stays.
+- **More prints, the same threshold.** A print is kept only if it is the face of the others (cosine 0.80 to
+  their average). On a Mac with the same network, 14 different faces from stock pictures (most of them children, two
+  drawn) gave 0.3 to 0.78 against each other, and 0.83 at worst in any size or light tried, against the threshold of
+  0.90. That is a small sample: no relatives, hardly an adult.
 
 Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration

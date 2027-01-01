@@ -3862,7 +3862,7 @@ pub(crate) fn plan_units(
                         cache_key: key.into(),
                         label: key.into(),
                         sources: vec![require_file(&dir.join(source))?],
-                        extra_inputs: vec![],
+                        extra_inputs: vec![require_file(&dir.join("turn.h"))?],
                         entitlements: if dynamic { None } else { Some(require_file(&dir.join("entitlements.plist"))?) },
                         plist_copy: None,
                         dest_rel: Path::new("guest").join(path),
