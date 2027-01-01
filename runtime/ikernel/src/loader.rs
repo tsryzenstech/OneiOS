@@ -17,6 +17,7 @@ use crate::sys::{errno, mcontext_t, ucontext_t};
 use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 
 pub(crate) mod airplay;
+pub(crate) mod extract;
 pub(crate) mod preflight;
 pub(crate) mod radio;
 pub(crate) mod readahead;
