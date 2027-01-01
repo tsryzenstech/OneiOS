@@ -55,6 +55,21 @@ fn optional_camera_zoom_member_is_included_only_when_built() {
 }
 
 #[test]
+fn optional_wallet_member_requires_its_own_dylib_identity() {
+    use oneios_testkit::fixture::signed_macho;
+    let root = stage("wallet-member", &[]);
+    let guest = root.join(IKERNEL_GUEST);
+    let member = guest.join(IKERNEL_WALLET);
+    assert!(!ikernel_guest_files_in(&guest).any(|(name, _)| name == IKERNEL_WALLET));
+    std::fs::create_dir_all(member.parent().unwrap()).unwrap();
+    std::fs::write(&member, signed_macho("org.oneios.Wallet", 6, true, b"wallet").0).unwrap();
+    assert!(ikernel_guest_files_in(&guest).any(|(name, mode)| name == IKERNEL_WALLET && mode == 0o755));
+    own_guest_code(&guest, IKERNEL_WALLET, Some((MH_DYLIB, "org.oneios.Wallet"))).unwrap();
+    assert!(own_guest_code(&guest, IKERNEL_WALLET, Some((MH_DYLIB, "org.oneios.Headset"))).is_err());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn optional_boot_guard_and_passcode_require_their_own_dylib_identities() {
     use oneios_testkit::fixture::signed_macho;
     let root = stage("boot-guard", &[]);

@@ -615,6 +615,7 @@ oneios-tool phone ikernel install-jailbreak # after return to One UI
 oneios-tool build ikernel guest --guest-parts netbench           # Android and iOS TCP comparison -> bench/
 oneios-tool build ikernel guest --guest-parts passcode --out out/ikernel-passcode # experimental signed iOS passcode library
 oneios-tool build ikernel guest --guest-parts headset --out out/ikernel-headset # opt-in AirPods Max look for one headset
+oneios-tool build ikernel guest --guest-parts wallet --out out/ikernel-wallet # opt-in rows behind the add button of Wallet
 oneios-tool build ikernel gpu [--gpu-parts sources,lib,host,record,driver,bundle,bundle-mac,native-metal]
 oneios-tool build ikernel guest --guest-parts audio-mac,dns-mac,mac-input  # macOS guest bundles (macOS or Linux cross-compile with MACOS_SDK) -> guest-mac/
 oneios-tool build ikernel ref [--src DIR]                        # C++ reference ikernel (NDK CMake + Ninja) -> bin/ikernel-ref
@@ -747,6 +748,9 @@ With iOS stopped, install both with
 `oneios-tool phone ikernel update --ikernel out/ikernel-headset/bin/ikernel --headset out/ikernel-headset/guest/usr/local/lib/liboneios-headset.dylib`.
 An iKernel without the insertion rule never loads the library. For a complete local package add
 `--with-ikernel-headset` to `oneios-tool build all --with-ikernel`; it combines with the passcode and Face ID options.
+
+The opt-in [Wallet add button library](../userland/wallet/README.md) works the same way: `--guest-parts wallet --out
+out/ikernel-wallet`, `phone ikernel update --ikernel FILE --wallet FILE`, or `--with-ikernel-wallet` for a complete package.
 
 For [Personal Hotspot](hardware.md#native-ikernel-personal-hotspot), build the guest service alone with
 `oneios-tool build ikernel guest --guest-parts misd`. It needs `ikernel`, `xnuhost` and the phone's own `oneios-tool` from the same source, because the last one writes the
