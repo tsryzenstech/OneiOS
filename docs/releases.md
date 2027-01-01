@@ -2276,6 +2276,16 @@ tools/oneios-tool/target/release/oneios-tool release 0.1.130 --skip-tests --buil
   --base out/release-fork/base/oneios-runtime-0.1.129-arm64.tar.zst --apk out/release-fork/ci-apk/ci-OneiOS-*.apk
 ```
 
+On macOS, Mesa's build needs Homebrew's bison and flex instead of Xcode's, and a Python with `mako`, `pyyaml` and
+`packaging`. Put both first in `PATH` before the release command:
+
+```sh
+scripts/setup/get-references.sh XnuPrelink                                       # once: the pairing fixtures
+python3 -m venv out/pyenv && out/pyenv/bin/pip install mako pyyaml packaging    # once
+export PATH="$PWD/out/pyenv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:$PATH"
+export ANDROID_NDK_ROOT="$HOME/Library/Android/sdk/ndk/28.2.13676358"
+```
+
 The files are in `out/release-local/0.1.130/files/`. The same command without `--build-only` builds, creates the drafts,
 checks their checksums and publishes `v0.1.130` and `sapd-kit-0.1.130`, tags included. Publishing needs a clean checkout
 whose HEAD is on `origin/main`, whose `origin` is this fork and whose `app/` commit is on `oneos-app`. `gh` has to be
