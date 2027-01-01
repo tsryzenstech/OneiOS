@@ -2005,8 +2005,14 @@ only these two jobs, matching fresh preparation. A second run left the cache
 byte-identical. S24 Ultra Boot 33 installed that cache. The Passbook widget, passd and
 financed retained their process IDs across an 84.7 second AOD cycle. Neither Boot 32
 watchdog kill recurred in the first four minutes. The log showed no NFC retry loop.
-This does not establish payment or account functionality. The [Wallet study](port-handoff/wallet-bridge.md) explains why
-Apple Pay cannot initialise and what can work.
+This does not establish payment or account functionality.
+
+`passd` decided that there is no Secure Element while the Wallet app, Settings and SpringBoard were told that there is
+one, so Wallet offered Apple Pay that `passd` refused. Since 2027-01-01 iKernel does not serve the NFC nodes behind
+that answer, and all of them see a device without a Secure Element ([switch `oneios-nfc-hide`](switches.md)).
+Ordinary `.pkpass` passes need no Secure Element. Host-tested, not booted. [Wallet without a Secure
+Element](research/wallet-without-se.md) has the trace, the map of the interface and the next experiments. The earlier
+[Wallet bridge study](port-handoff/wallet-bridge.md) covers Google Wallet.
 
 ## Persistent icon recovery
 
