@@ -6,6 +6,7 @@ pub mod attest;
 pub mod bundle;
 pub mod diff;
 pub mod mem;
+pub mod panel;
 pub mod parse;
 pub mod redact;
 pub mod reports;

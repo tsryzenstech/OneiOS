@@ -3474,6 +3474,27 @@ mod kms {
         })
     }
 
+    /// `struct sync_fence_info`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct SyncFenceInfo {
+        obj_name: [u8; 32],
+        driver_name: [u8; 32],
+        status: i32,
+        flags: u32,
+        timestamp_ns: u64,
+    }
+    const _: () = assert!(std::mem::size_of::<SyncFenceInfo>() == 80);
+
+    /// A sync_file of more than one fence is EINVAL here: a KMS out-fence has one.
+    pub fn fence_time_ns(fd: RawFd) -> Option<u64> {
+        let mut fence = SyncFenceInfo::default();
+        let mut info = SyncFileInfo { num_fences: 1, fences_ptr: (&raw mut fence) as u64, ..SyncFileInfo::default() };
+        let read = call(fd, SYNC_FILE_INFO, &mut info);
+        (read && info.num_fences == 1 && info.status == 1 && fence.status == 1 && fence.timestamp_ns != 0)
+            .then_some(fence.timestamp_ns)
+    }
+
     pub(super) fn fence_completed_by(mut query: impl FnMut() -> std::io::Result<i32>) -> bool {
         loop {
             match query() {
@@ -6381,6 +6402,11 @@ pub fn restore_dumb_fb() -> Option<OwnedFd> {
 /// Whether a `sync_file` fence has signaled with success status (`SYNC_FILE_INFO`).
 pub fn fence_completed(fd: RawFd) -> bool {
     kms::fence_completed(fd)
+}
+
+/// When a `sync_file` of one fence signaled with success (CLOCK_MONOTONIC ns); None before that, or after an error.
+pub fn fence_time_ns(fd: RawFd) -> Option<u64> {
+    kms::fence_time_ns(fd)
 }
 
 /// drm: a frame of the guest's, written by `write(view, rect)` straight into the panel's next buffer (B,G,R,X 8-bit,

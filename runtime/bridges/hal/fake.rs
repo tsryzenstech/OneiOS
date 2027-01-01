@@ -141,6 +141,7 @@ impl Fake {
                 }
                 format!("threads {tids:?}")
             }
+            power::SEND_HINT if version >= 4 => format!("hint {}", r.i32()),
             _ => return Err(aidl::UNKNOWN_TRANSACTION),
         };
         let bad = if r.is_bad() || r.position() != r.size() { " (malformed)" } else { "" };

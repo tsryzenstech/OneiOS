@@ -318,6 +318,9 @@ pub struct Settings {
     /// ikernel-hint-run-delay=0|1 (0): iOS's frame hint counts the time its main thread waited for a core
     /// (`IKERNEL_HINT_RUN_DELAY=1` in `ikernel-gpuhost`)
     pub hint_run_delay: bool,
+    /// ikernel-hint-motion=0|1 (1): the frame hint asks for headroom after a short pause in an animation and for
+    /// frames that missed a refresh (0: `IKERNEL_HINT_MOTION=0` in `ikernel-gpuhost`)
+    pub hint_motion: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
     pub hdr: bool,
     /// ikernel-camera-zoom=auto|lens|fused (auto): `fused` keeps the logical rear camera open and moves its zoom
@@ -385,6 +388,7 @@ const KEYS: &[&str] = &[
     "ikernel-scanout-ubwc",
     "ikernel-resident-frames",
     "ikernel-hint-run-delay",
+    "ikernel-hint-motion",
     "ikernel-hdr",
     "ikernel-camera-zoom",
     "ikernel-camera-ring",
@@ -434,6 +438,7 @@ impl Default for Settings {
             scanout_ubwc: true,
             resident_frames: false,
             hint_run_delay: false,
+            hint_motion: true,
             hdr: false,
             camera_fused_zoom: None,
             camera_ring: true,
@@ -593,6 +598,7 @@ impl Settings {
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-resident-frames" => self.resident_frames = parse_bool(value)?,
             "ikernel-hint-run-delay" => self.hint_run_delay = parse_bool(value)?,
+            "ikernel-hint-motion" => self.hint_motion = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
             "ikernel-hotspot" => self.hotspot = if value == "auto" { None } else { Some(parse_bool(value)?) },
@@ -673,6 +679,7 @@ impl Settings {
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-resident-frames" => self.resident_frames = lower.resident_frames,
                 "ikernel-hint-run-delay" => self.hint_run_delay = lower.hint_run_delay,
+                "ikernel-hint-motion" => self.hint_motion = lower.hint_motion,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
                 "ikernel-hotspot" => self.hotspot = lower.hotspot,
@@ -1480,7 +1487,7 @@ mod tests {
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
         assert!(s.scanout_ubwc);
-        assert!(!s.resident_frames && !s.hint_run_delay);
+        assert!(!s.resident_frames && !s.hint_run_delay && s.hint_motion);
         assert!(!s.hdr);
         assert!(!s.gpu_adapt);
         assert_eq!(s.set("ikernel-hdr", "auto"), Err(KeyError::Bad));
@@ -1521,6 +1528,7 @@ mod tests {
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
         lower.set("ikernel-resident-frames", "1").unwrap();
         lower.set("ikernel-hint-run-delay", "1").unwrap();
+        lower.set("ikernel-hint-motion", "0").unwrap();
 
         s.merge_under(&lower);
         assert!(!s.vsync, "higher layer vsync=0 wins");
@@ -1538,7 +1546,10 @@ mod tests {
         lens.set("ikernel-camera-zoom", "auto").unwrap();
         assert!(lens.camera_fused_zoom_on("SM-S928B"));
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
-        assert!(s.resident_frames && s.hint_run_delay, "the lower layer sets what the higher one does not");
+        assert!(
+            s.resident_frames && s.hint_run_delay && !s.hint_motion,
+            "the lower layer sets what the higher one does not"
+        );
 
         let mut adapt_hi = Settings::default();
         let mut adapt_lo = Settings::default();

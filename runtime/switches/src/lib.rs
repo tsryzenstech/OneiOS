@@ -1295,6 +1295,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-scanout-ubwc"),
     flag("ikernel-resident-frames"),
     flag("ikernel-hint-run-delay"),
+    flag("ikernel-hint-motion"),
     flag("ikernel-jailbreak"),
     flag("ikernel-tweaks"),
     key("ikernel-hotspot", Kind::Choice(&["auto", "0", "1"])),

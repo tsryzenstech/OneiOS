@@ -3021,6 +3021,10 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
     }
     let gesture = String::from_utf8_lossy(gesture);
     println!("{}", bench_scanout(&gesture));
+    // Ten-second windows: the first one can hold some time before the touch.
+    if let Some(summary) = oneios_log::panel::summary(gesture.lines()) {
+        println!("{summary}");
+    }
     if let Some(summary) = bench_swaps(&gesture) {
         println!("{summary}");
     }

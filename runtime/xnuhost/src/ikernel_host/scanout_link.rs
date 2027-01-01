@@ -27,6 +27,7 @@ use xh_core::{loge, logi};
 
 use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
+use super::panel_pace::PanelPace;
 use crate::display::{self, ImportedFb};
 
 /// Fixed packet size of the scanout protocol (bytes).
@@ -471,6 +472,10 @@ pub trait ScanoutBackend: Send + 'static {
         self.restore()
     }
     fn fence_completed(&self, fd: RawFd) -> bool;
+    /// When a fence signalled (CLOCK_MONOTONIC), once it has.
+    fn fence_time_ns(&self, _fd: RawFd) -> Option<u64> {
+        None
+    }
     /// True when each commit's `out_fence` signals when THAT commit's buffer finishes being read by the display
     /// controller (Qualcomm `msm_drm` CRTC `output_fence` / `CrtcSdeOutputFence`, which signals at `ctl_done_irq` /
     /// `PP_DONE`). When true, replacing `prev` releases `prev` with `prev.out_fence` instead of waiting on Commit N's
@@ -670,6 +675,10 @@ impl ScanoutBackend for DrmScanoutBackend {
         display::fence_completed(fd)
     }
 
+    fn fence_time_ns(&self, fd: RawFd) -> Option<u64> {
+        display::fence_time_ns(fd)
+    }
+
     fn out_fence_releases_self(&self) -> bool {
         self.sde_output_fence
     }
@@ -772,6 +781,7 @@ struct ScanoutStats {
     skipped: u32,
     dropped: u32,
     ebusy: u32,
+    panel: PanelPace,
 }
 
 impl ScanoutStats {
@@ -784,8 +794,12 @@ impl ScanoutStats {
         if now.saturating_sub(self.since_ns) >= 10_000_000_000 {
             if self.flipped > 0 || self.skipped > 0 || self.dropped > 0 {
                 let line = format!(
-                    "ikernel: scanout: {} frames flipped ({} skipped, {} dropped, {} ebusy) in 10 s",
-                    self.flipped, self.skipped, self.dropped, self.ebusy
+                    "ikernel: scanout: {} frames flipped ({} skipped, {} dropped, {} ebusy) in 10 s{}",
+                    self.flipped,
+                    self.skipped,
+                    self.dropped,
+                    self.ebusy,
+                    self.panel.take().unwrap_or_default()
                 );
                 logi!("{}", line);
                 if let Some(c) = control {
@@ -795,7 +809,8 @@ impl ScanoutStats {
                     c.report(|r| r.display.fps = Some(fps));
                 }
             }
-            *self = ScanoutStats { since_ns: now, ..Default::default() };
+            let panel = std::mem::take(&mut self.panel);
+            *self = ScanoutStats { since_ns: now, panel, ..Default::default() };
         }
     }
 }
@@ -849,6 +864,8 @@ struct Connection {
     blank_fence: Option<OwnedFd>,
     waiting_busy: bool,
     flip_err_logged: bool,
+    /// The own fence of the frame released last, whose time the next release reads (`panel_pace.rs`).
+    done_fence: Option<OwnedFd>,
     stats: ScanoutStats,
     kms_owner: Arc<AtomicBool>,
 }
@@ -872,6 +889,7 @@ impl Connection {
             blank_fence: None,
             waiting_busy: false,
             flip_err_logged: false,
+            done_fence: None,
             stats: ScanoutStats::default(),
             kms_owner,
         }
@@ -1032,10 +1050,19 @@ impl Connection {
                     let own_fence = if self_release { prev.out_fence } else { None };
                     let release_fence = own_fence.as_ref().or_else(|| self.pending_out_fence());
                     self.send_released(prev.buffer, prev.seq, prev.shown_ns, release_fence)?;
-                    if let Some(fbuf) = self.forgotten_active.remove(&prev.buffer) {
+                    if self_release {
+                        // The frame before `prev` has left the panel by now; `prev` may still be on its way. One
+                        // without a time breaks the series instead of looking like a missed refresh.
+                        let done = self.done_fence.take().and_then(|f| backend.fence_time_ns(f.as_raw_fd()));
+                        self.stats.panel.record(done.unwrap_or(0), backend.refresh_mhz());
+                    }
+                    self.done_fence = if let Some(fbuf) = self.forgotten_active.remove(&prev.buffer) {
                         let retire_fence = own_fence.or_else(|| self.pending_out_fence()?.try_clone().ok());
                         self.retiring.push(RetiringBuffer { buf: fbuf, fence: retire_fence });
-                    }
+                        None
+                    } else {
+                        own_fence
+                    };
                 }
                 self.reap_retiring(backend);
                 self.stats.maybe_log(ready.control.as_ref());
@@ -1915,6 +1942,8 @@ mod tests {
         flipped_dims: Vec<(u32, u32, u32)>,
         restored: usize,
         out_fences_to_signal: Vec<OwnedFd>,
+        /// What `fence_time_ns` answers, in order.
+        fence_times: std::collections::VecDeque<Option<u64>>,
         restore_fences_to_signal: Vec<OwnedFd>,
     }
 
@@ -2033,6 +2062,10 @@ mod tests {
             let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
             // SAFETY: non-blocking poll check on test eventfd.
             unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+        }
+
+        fn fence_time_ns(&self, _: RawFd) -> Option<u64> {
+            self.state.0.lock().unwrap().fence_times.pop_front().flatten()
         }
 
         fn out_fence_releases_self(&self) -> bool {
@@ -2687,6 +2720,7 @@ mod tests {
             s.out_fences_to_signal.push(fence3);
             s.out_fences_to_signal.push(fence2);
             s.out_fences_to_signal.push(fence1);
+            s.fence_times = [Some(1_000_000_000), Some(1_008_322_830)].into();
         }
         let mut rx = ScanoutReceiver::start_with_backend(&sock, backend).unwrap();
         let client = connect_seqpacket(&sock).unwrap();
@@ -2768,6 +2802,8 @@ mod tests {
         );
 
         rx.stop();
+        // The second release read when Frame 1 had left the panel, the first had nothing to read.
+        assert_eq!(state.0.lock().unwrap().fence_times.len(), 1);
     }
 
     #[test]

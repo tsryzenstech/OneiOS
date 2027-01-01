@@ -3706,6 +3706,35 @@ What this does not explain: the completion thread (`m2v-complete`) was blocked i
 at the longest, with only 29 ms of that for flash. The waits for a free core were at most 17 ms. What held it is open.
 This was read from the counters after the fact; the switch is host-tested, not booted.
 
+##### The first frames after a pause, 1 January 2027
+
+Read again from the same day's logs (five session logs with the `KMS us` traces, 93,000 intervals). Nothing here
+was measured with the change below: it is host-tested, not booted.
+
+- **Misses gather behind short pauses.** Laying each commit on the panel's refreshes, 34 to 42 % of the first four frames
+  after a pause of more than 50 ms came at least one refresh late, 22 % of the next four, 15 % up to the 16th, 10 % up to
+  the 32nd and 5 % otherwise. The range is from not knowing where in a refresh the panel takes a frame. The pauses between
+  the swipes of a scroll are 120 to 150 ms.
+- **The panel's own period is 8.3228 ms** (120.15 Hz) in every clean run, not 1/120 s, and a hitch does not move the
+  phase: 95 % of the clean runs on either side of one agree within 0.5 ms.
+- **The power HAL was told that all was well.** The frame hint reported the time from the swap to the picture, 1 to 4 ms
+  against a target of 6.25 ms, in 268 of 271 windows, also for frames that were a refresh late: what held them was
+  before the swap, where only an app's main thread was counted, not the compositor's or SpringBoard's. Headroom after a
+  pause was asked for only from 250 ms on. And a session's `sendHint`, which Android has for work that resumes, was not
+  sent at all to the vendor's HAL, which is the one that answers in a session.
+
+Now the first frame after a pause of 50 to 250 ms in a full-rate animation asks for headroom as one after an idle gap
+does, and both send the HAL `CPU_LOAD_RESUME` (version 4 and later; `CPU_LOAD_UP` at an app's launch). A frame at least
+half a refresh late in a full-rate stream is reported to the session of iOS's threads at twice the target. Each is one
+report for one frame; there is no lasting floor. A picture that runs at 30 or 60 fps stops counting as late after at most
+three frames, and updates ten times a second never do. `ikernel-hint-motion=0` takes all of it out. What a vendor's HAL
+makes of a report is its own: on the phone the `the frame hint:` line counts the pauses and the late frames, and
+xnuhost's `ikernel: scanout: ... ; panel:` line shows whether the share late after a pause falls.
+
+The intervals between commits are not what the eye sees: two frames in flight can take up a late commit, and the
+`>12.5ms` counts hold both. The `panel:` part counts the times the kernel signalled each frame's own fence
+([booter.md](booter.md)).
+
 #### S24 Ultra release check on 15 December 2026
 
 The [0.1.92 package](https://github.com/akshaynexus/OneiOS/releases/tag/v0.1.92)

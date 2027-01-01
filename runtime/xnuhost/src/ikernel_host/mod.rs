@@ -36,6 +36,7 @@ pub mod net_uplink;
 pub mod options;
 mod package_apps;
 pub mod panel;
+mod panel_pace;
 pub mod pen_link;
 pub mod power_policy;
 pub mod realtime;
