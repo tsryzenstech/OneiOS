@@ -1711,8 +1711,12 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
             // clonefileat(src_dirfd, src, dst_dirfd, dst, flags); fclonefileat(srcfd, dst_dirfd,
             // dst, flags). Flags: CLONE_NOFOLLOW 1, CLONE_NOOWNERCOPY 2, CLONE_ACL 4.
             let byfd = n == B_fclonefileat;
+            // A descriptor whose last name is gone is cloned from the descriptor: no path leads to it.
+            let unnamed = byfd && is_unlinked_file(a[0] as c_int);
             let fl = a[if byfd { 3 } else { 4 }] as u32;
-            let e = if byfd {
+            let e = if unnamed {
+                0
+            } else if byfd {
                 let mut g = [0; path::kMax];
                 let e = fd_guest_path(a[0] as c_int, &mut g);
                 if e != 0 {
@@ -1739,7 +1743,12 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 } else {
                     // Only root keeps the source's owners; anyone else owns the copy.
                     let own = (fl & 2) != 0 || (*proc::cred()).euid != 0;
-                    let e = clone_tree(cbuf(&hp), cbuf(&hp2), own, fl & 4 != 0, 0);
+                    let acl = fl & 4 != 0;
+                    let e = if unnamed {
+                        clone_unlinked(a[0] as c_int, cbuf(&hp2), own, acl)
+                    } else {
+                        clone_tree(cbuf(&hp), cbuf(&hp2), own, acl, 0)
+                    };
                     ilog!(kLoad, "clonefile %s -> %s flags %#x: %d", hp.as_ptr(), hp2.as_ptr(), fl, e);
                     if e != 0 {
                         Sys::fail(e)
@@ -3092,6 +3101,57 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptor_without_a_name_is_cloned_from_itself() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::fd::AsRawFd;
+        crate::shm::init();
+        proc::init_first(1);
+        let base = std::env::temp_dir().join(format!("ikernel-unnamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("private/var");
+        std::fs::create_dir_all(&parent).unwrap();
+        path::set_root(&std::ffi::CString::new(base.as_os_str().as_encoded_bytes()).unwrap());
+        let temporary = parent.join("segment.tmp");
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&temporary).unwrap();
+        file.write_all(b"a whole segment").unwrap();
+        let fd = file.as_raw_fd() as u64;
+        let name = guest_value(*b"com.example.kept\0");
+        assert_eq!(call(B_fsetxattr, &[fd, name, name, 4, 0, 0]), Sys::ok(0));
+        assert_eq!(call(B_fchmod, &[fd, 0o640]), Sys::ok(0));
+        std::fs::remove_file(&temporary).unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        let cwd = d::AT_FDCWD_ as u64;
+        let target = guest_value(*b"/private/var/segment\0");
+        assert_eq!(call(B_fclonefileat, &[fd, cwd, target, 3]), Sys::ok(0));
+        let segment = parent.join("segment");
+        assert_eq!(std::fs::read(&segment).unwrap(), b"a whole segment");
+        let host = std::ffi::CString::new(segment.as_os_str().as_encoded_bytes()).unwrap();
+        let mut st = unsafe { zeroed::<libc::stat>() };
+        assert_eq!(unsafe { libc::lstat(host.as_ptr(), &mut st) }, 0);
+        d::apply_guest_mode(&mut st, Some(&host), -1, false, true, true);
+        assert_eq!(st.st_mode as u32 & 0o7777, 0o640);
+        let mut kept = [0u8; 8];
+        let n = unsafe {
+            libc::getxattr(host.as_ptr(), c"user.com.example.kept".as_ptr(), kept.as_mut_ptr().cast(), kept.len())
+        };
+        assert_eq!(&kept[..n as usize], b"com.");
+        // The caller's own offset did not move, and an existing name is never replaced, whoever holds it.
+        let mut rest = String::new();
+        file.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "hole segment");
+        assert_eq!(call(B_fclonefileat, &[fd, cwd, target, 3]), Sys::fail(d::EEXIST_));
+        // Another file under the old name is not the one the descriptor holds.
+        std::fs::write(&temporary, b"somebody else's").unwrap();
+        let second = guest_value(*b"/private/var/second\0");
+        assert_eq!(call(B_fclonefileat, &[fd, cwd, second, 3]), Sys::ok(0));
+        assert_eq!(std::fs::read(parent.join("second")).unwrap(), b"a whole segment");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn extended_security_round_trips_and_clones_only_with_clone_acl() {
         if !crate::kevent::tests::isolated_kevent_test() {
             return;
@@ -3867,10 +3927,13 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
-    let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
-    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
+    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & FORK_VALID != 0 {
         return Sys::fail(d::EINVAL_);
     }
+    // The fork group of a bulk listing is always the ATTR_CMNEXT_* one. FileProvider's fpfs_fgetdirentries asks for
+    // ATTR_CMNEXT_EXT_FLAGS without FSOPT_ATTR_CMN_EXTENDED; refused, iCloud Drive could not list its own folders.
+    // What is not known here stays out of the returned set, which the callers read.
+    let options = if list.fork != 0 { a[4] | revision::EXTENDED } else { a[4] };
     let mut walked = [0; path::kMax];
     let mut sealed_parent = None;
     let host = if path::sealed_directory(guest) {
@@ -3918,7 +3981,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
                 cbuf(&cg),
                 &list,
                 &mut rec[..8184],
-                1 | (a[4] & (8 | revision::EXTENDED)),
+                1 | (options & (8 | revision::EXTENDED)),
                 -1,
                 sealed_parent,
             );
@@ -3990,6 +4053,158 @@ pub(crate) fn copy_stream(input: &mut impl std::io::Read, output: &mut impl std:
     }
 }
 
+/// Whether `fd` is a regular file whose last name was removed.
+fn is_unlinked_file(fd: c_int) -> bool {
+    // SAFETY: fstat writes one stat.
+    unsafe {
+        let mut st = zeroed::<libc::stat>();
+        libc::fstat(fd, &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink == 0
+    }
+}
+
+/// fclonefileat of a file that has no name any more. Biome writes each segment into a temporary file it has already
+/// unlinked and clones the descriptor to the segment's name; looked up by path that was ENOENT, and nothing was stored.
+unsafe fn clone_unlinked(fd: c_int, dst: &CStr, own: bool, copy_acl: bool) -> c_int {
+    let mut link = [0u8; 32];
+    libc::snprintf(link.as_mut_ptr().cast(), link.len(), c"/proc/self/fd/%d".as_ptr(), fd);
+    // Opened again: the copy starts at 0 and leaves the caller's file offset alone.
+    let src = libc::open(link.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if src < 0 {
+        return d::err(errno());
+    }
+    let mut st = zeroed::<libc::stat>();
+    let mut e = if libc::fstat(src, &mut st) != 0 { d::err(errno()) } else { clone_data(src, &st, dst) };
+    if e == 0 {
+        let mut guest = st;
+        d::apply_guest_mode(&mut guest, None, src, true, true, true);
+        e = clone_attributes(cbuf(&link), src, &guest, dst, own, copy_acl);
+    }
+    libc::close(src);
+    e
+}
+
+/// The data of the regular file `in_fd` (read from its offset) in a new file `dst`; removes `dst` on an error.
+unsafe fn clone_data(in_fd: c_int, st: &libc::stat, dst: &CStr) -> c_int {
+    let mode = ((st.st_mode as u32 & 0o7777) | 0o600) as libc::c_uint;
+    let out_fd = libc::open(dst.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, mode);
+    if out_fd < 0 {
+        return d::err(errno());
+    }
+    let mut e = 0;
+    let mut cloned = false;
+    if !G_FICLONE_UNSUPPORTED.load(Relaxed) {
+        if libc::ioctl(out_fd, 0x40049409u32 as _, in_fd) == 0 {
+            cloned = true;
+        } else if matches!(errno(), libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS) {
+            G_FICLONE_UNSUPPORTED.store(true, Relaxed);
+        }
+    }
+    if !cloned {
+        let mut left = st.st_size;
+        while left > 0 && e == 0 {
+            let k = libc::syscall(
+                libc::SYS_copy_file_range,
+                in_fd,
+                null_mut::<libc::off_t>(),
+                out_fd,
+                null_mut::<libc::off_t>(),
+                left as usize,
+                0usize,
+            );
+            if k > 0 {
+                left -= k as libc::off_t;
+                continue;
+            }
+            if k == 0 {
+                break;
+            }
+            if errno() == libc::EINTR {
+                continue;
+            }
+            // Both descriptors remain live until the common close below.
+            use std::os::fd::FromRawFd;
+            let mut src = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(in_fd));
+            let mut dst = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(out_fd));
+            let error = copy_stream(&mut *src, &mut *dst);
+            if error != 0 {
+                e = d::err(error);
+            }
+            break;
+        }
+    }
+    if libc::close(out_fd) != 0 && e == 0 {
+        e = d::err(errno());
+    }
+    if e != 0 {
+        libc::unlink(dst.as_ptr());
+    }
+    e
+}
+
+/// What a clone keeps beside the data: attributes, ACL, mode, flags and owner. `guest` is the source as the guest sees
+/// it. The source is read through `held` when that is a descriptor, else by its name.
+unsafe fn clone_attributes(
+    src: &CStr,
+    held: c_int,
+    guest: &libc::stat,
+    dst: &CStr,
+    own: bool,
+    copy_acl: bool,
+) -> c_int {
+    let kind = guest.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFLNK {
+        // The firmware's own attributes (not the ones the mode and owner are kept in).
+        let mut names = [0u8; 4096];
+        let mut value = [0u8; 8192];
+        let n = if held >= 0 {
+            libc::flistxattr(held, names.as_mut_ptr().cast(), names.len())
+        } else {
+            libc::llistxattr(src.as_ptr(), names.as_mut_ptr().cast(), names.len())
+        };
+        let mut i = 0isize;
+        while i < n {
+            let name = CStr::from_ptr(names.as_ptr().add(i as usize).cast());
+            let nb = name.to_bytes();
+            i += nb.len() as isize + 1;
+            if !nb.starts_with(b"user.") || nb.starts_with(b"user.idroid.") || name == ACL_ATTR {
+                continue;
+            }
+            let v = if held >= 0 {
+                libc::fgetxattr(held, name.as_ptr(), value.as_mut_ptr().cast(), value.len())
+            } else {
+                libc::lgetxattr(src.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len())
+            };
+            if v >= 0 {
+                libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
+            }
+        }
+        if copy_acl && kind == libc::S_IFREG {
+            let e = clone_acl(src, held, dst);
+            if e != 0 {
+                libc::unlink(dst.as_ptr());
+                return e;
+            }
+        }
+        // The copy was made through the host, under the caller's umask; a clone keeps the source's mode whatever the
+        // umask, so it is set, not compared with what was asked for.
+        d::set_guest_mode(Some(dst), -1, guest.st_mode as u32 & 0o7777, false);
+        let mut fl = d::get_guest_flags((held < 0).then_some(src), held, held >= 0);
+        if d::g_macos_ssv.load(Relaxed) {
+            fl &= !d::UF_TRACKED_;
+        }
+        if fl != 0 {
+            d::set_guest_flags(Some(dst), -1, fl, false);
+        }
+    }
+    if own {
+        let cr = *proc::cred();
+        d::set_owner(Some(dst), -1, cr.euid, cr.egid, false, true);
+    } else {
+        d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
+    }
+    0
+}
+
 /// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
 /// with the guest's modes, extended attributes and (unless the caller is to own the copy)
 /// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
@@ -4029,7 +4244,7 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, copy_acl: bool, depth: c
             return d::err(errno());
         }
         if copy_acl {
-            let e = clone_acl(src, dst);
+            let e = clone_acl(src, -1, dst);
             if e != 0 {
                 libc::rmdir(dst.as_ptr());
                 return e;
@@ -4075,107 +4290,17 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, copy_acl: bool, depth: c
         if in_fd < 0 {
             return d::err(errno());
         }
-        let mode = ((st.st_mode as u32 & 0o7777) | 0o600) as libc::c_uint;
-        let out_fd = libc::open(dst.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, mode);
-        if out_fd < 0 {
-            let e = d::err(errno());
-            libc::close(in_fd);
-            return e;
-        }
-        let mut e = 0;
-        let mut cloned = false;
-        if !G_FICLONE_UNSUPPORTED.load(Relaxed) {
-            if libc::ioctl(out_fd, 0x40049409u32 as _, in_fd) == 0 {
-                cloned = true;
-            } else if matches!(errno(), libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::ENOSYS) {
-                G_FICLONE_UNSUPPORTED.store(true, Relaxed);
-            }
-        }
-        if !cloned {
-            let mut left = st.st_size;
-            while left > 0 && e == 0 {
-                let k = libc::syscall(
-                    libc::SYS_copy_file_range,
-                    in_fd,
-                    null_mut::<libc::off_t>(),
-                    out_fd,
-                    null_mut::<libc::off_t>(),
-                    left as usize,
-                    0usize,
-                );
-                if k > 0 {
-                    left -= k as libc::off_t;
-                    continue;
-                }
-                if k == 0 {
-                    break;
-                }
-                if errno() == libc::EINTR {
-                    continue;
-                }
-                // Both descriptors remain live until the common close below.
-                use std::os::fd::FromRawFd;
-                let mut src = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(in_fd));
-                let mut dst = core::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(out_fd));
-                let error = copy_stream(&mut *src, &mut *dst);
-                if error != 0 {
-                    e = d::err(error);
-                }
-                break;
-            }
-        }
+        let e = clone_data(in_fd, &st, dst);
         libc::close(in_fd);
-        if libc::close(out_fd) != 0 && e == 0 {
-            e = d::err(errno());
-        }
         if e != 0 {
-            libc::unlink(dst.as_ptr());
             return e;
         }
     } else {
         return d::ENOTSUP_;
     }
-    if kind != libc::S_IFLNK {
-        // The firmware's own attributes (not the ones the mode and owner are kept in).
-        let mut names = [0u8; 4096];
-        let mut value = [0u8; 8192];
-        let n = libc::llistxattr(src.as_ptr(), names.as_mut_ptr().cast(), names.len());
-        let mut i = 0isize;
-        while i < n {
-            let name = CStr::from_ptr(names.as_ptr().add(i as usize).cast());
-            let nb = name.to_bytes();
-            i += nb.len() as isize + 1;
-            if !nb.starts_with(b"user.") || nb.starts_with(b"user.idroid.") || name == ACL_ATTR {
-                continue;
-            }
-            let v = libc::lgetxattr(src.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len());
-            if v >= 0 {
-                libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
-            }
-        }
-        if copy_acl && kind == libc::S_IFREG {
-            let e = clone_acl(src, dst);
-            if e != 0 {
-                libc::unlink(dst.as_ptr());
-                return e;
-            }
-        }
-        // The copy was made through the host, under the caller's umask; a clone keeps the source's mode whatever the
-        // umask, so it is set, not compared with what was asked for.
-        d::set_guest_mode(Some(dst), -1, guest.st_mode as u32 & 0o7777, false);
-        let mut fl = d::get_guest_flags(Some(src), -1, false);
-        if d::g_macos_ssv.load(Relaxed) {
-            fl &= !d::UF_TRACKED_;
-        }
-        if fl != 0 {
-            d::set_guest_flags(Some(dst), -1, fl, false);
-        }
-    }
-    if own {
-        let cr = *proc::cred();
-        d::set_owner(Some(dst), -1, cr.euid, cr.egid, false, true);
-    } else {
-        d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
+    let e = clone_attributes(src, -1, &guest, dst, own, copy_acl);
+    if e != 0 {
+        return e;
     }
     if d::is_macos_sealed_host_path(src) {
         // Copy the same timestamps the guest read from System, including
@@ -4352,9 +4477,9 @@ fn set_acl(host: &CStr, held: c_int, data: &[u8]) -> c_int {
 }
 
 #[inline(never)]
-fn clone_acl(src: &CStr, dst: &CStr) -> c_int {
+fn clone_acl(src: &CStr, held: c_int, dst: &CStr) -> c_int {
     let mut acl = [0; ACL_MAX_SIZE];
-    let n = read_acl(src, -1, false, &mut acl);
+    let n = read_acl(src, held, false, &mut acl);
     if n == 0 {
         0
     } else {

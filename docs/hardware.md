@@ -6783,6 +6783,17 @@ with no gyro, magnetometer or fused motion requests. Expect zero new gyro
 and magnetometer samples, working orientation changes and prompt motion
 and compass delivery on wake. No battery saving has been measured.
 
+### Proximity with the display off
+
+In a call the phone at the ear makes iOS turn its display off, and only the sensor's "far" turns it on again. Until
+2027-01-01 the display-off pause stopped the proximity stream with all the others, so "far" never came and the screen
+stayed dark after the call until the side key was pressed. A proximity sensor that reads near when the display goes
+off now keeps its on-change stream until it reads far. Every other stream still stops, and a phone put down uncovered
+stops them all as before. This covers the native and the hosted engine.
+
+Host-tested, not booted. In a call, `sensors: paused: iOS's display is off, every stream but the covered proximity
+sensor's stopped on the hub` follows the phone to the ear, and `sensors: resumed` follows taking it away.
+
 ### Native iKernel Boot 21 sensor report attribution
 
 At `265066.227`, Boot 21 logged the same pair of unsolicited SSC error indications on all six clients, with sample
@@ -6865,7 +6876,8 @@ limits scaled to the host panel's 500 nits; a brightness default, so with an A/B
 - `pick_rate()` selects an exact or lower supported ODR (preventing magnetometer ODR overshoot); `pressure` streams at
   the lowest rate `>= 1 Hz`; `proximity` subscribes on-change and decodes both `SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`
   (769: `0=FAR, 1=NEAR`, raw) and fallback `1025` distance events. `Hub::start_with(Listeners { motion, light, pressure,
-  proximity })` fans out all sensors on one `poll()` thread, stops every stream on display-off, and re-sends cached
+  proximity })` fans out all sensors on one `poll()` thread, stops every stream on display-off (a covered proximity
+  sensor's once it is uncovered), and re-sends cached
   light/barometer/proximity values on display-on wake. `Hub::start(motion, light)` remains backwards-compatible.
 - Motion frames go to a third virtio-input device, `/arm-io/input-N` "OneiOS motion sensors" (INPUT_PROP_ACCELEROMETER;
   the gravity vector 256 per g in iOS's sign, 16 per degree per second, 16 per microtesla); xnuhost adds `oneios-motion=7`
@@ -7080,6 +7092,20 @@ turns it off.
 The native 24B156 display bridge reports the swap ID and Mach handoff time through
 type 3 frame-info notifications. See [the native runtime notes](native-runtime.md#lock-screen-frame-info-on-24b156)
 for the selector contract and lock-screen validation steps. Host-tested only.
+
+### Wi-Fi positioning beside a joined network
+
+locationd positions from Wi-Fi scans while GNSS looks for its first fix, and drops every network last seen before its
+request (`WifiScan, addAps, scan, returned, 7, ... keep, 0, ... stale, 7`). Joined, the host answered its requests
+from networks up to 120 s old (`wifi-joined-scan=cache`), so nearly every one was useless and locationd asked again
+every 6 s for the whole session. A wildcard request within 12 s of the last one now gets a radio scan once the
+networks are 8 s old, then 20, 40 and 80 s, and then the 120 s of every other client (`RETRY_SCAN_REUSE` in
+`runtime/xnuhost/src/ikernel_host/net_uplink.rs`). That is at most four extra scans in a run of requests. wifid's own
+scans, about 35 s apart, stay cached. The age of a network is never changed: a wrong age would give a wrong place.
+
+Host-tested, not booted. The 12 s comes from the requests seen in one day of logs, not from locationd's code. On the
+phone, look for several `wifi control: scan done` lines in the first two minutes of a location session, and `keep` or
+`insert` above 0 in the `addAps` lines of `ioslog`. Apple's positioning service must also know the networks.
 
 ### Native GNSS availability
 

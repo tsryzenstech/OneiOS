@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v36\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v35\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v36-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v37\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v36\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v37-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -122,7 +122,14 @@ const RESTORE_ONCE: &[&str] = &[
     FINDMYDEVICED,
     SEARCHPARTYD,
     CLOUDPAIRD,
+    // iCloud storage: the quota, its offers and the notices in Settings. Started when one of them is asked for.
+    "com.apple.ind",
 ];
+// Older preparations turned this off for no lasting reason; mobileassetd asks for it about 30 times a boot.
+const INBOXUPDATERD: &str = "com.apple.inboxupdaterd";
+/// Kept in disabled.plist as an enabled override of a job that does not exist, so that it stays beside the overrides
+/// it speaks for on every path that copies them: [`enable_restored_jobs`] has run on this root.
+const ENABLED_JOBS_MARKER: &str = "com.oneios.enabled-jobs.v1";
 const PASSD: &str = "com.apple.passd";
 const FINANCED: &str = "com.apple.financed";
 const STOREFRONT: &[&str] = &[
@@ -313,7 +320,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
-    "com.apple.ind",
     "com.apple.ndoagent",
     "com.apple.bookassetd",
     "com.apple.watchlistd",
@@ -501,6 +507,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v36-noapp\n"
+                        | b"p1-2-v35\n"
                         | b"p1-2-v35-noapp\n"
                         | b"p1-2-v34\n"
                         | b"p1-2-v34-noapp\n"
@@ -658,6 +666,40 @@ fn clear_pruned_disables(root: &Path, restored: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Once per root, drop the `true` overrides earlier preparations left for jobs that are wanted now. A job whose
+/// definition had stayed in the cache kept its override for good: healthd was never started on such a phone, and
+/// Health, the pedometer and Medical ID failed. What the owner disables with launchctl after this stays disabled.
+fn enable_restored_jobs(root: &Path) -> Result<()> {
+    let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    crate::data::update_preference(path, 0o644, |old| {
+        let mut disabled = match old {
+            Some(raw) => {
+                unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?
+            }
+            None => Dictionary::new(),
+        };
+        if disabled.contains_key(ENABLED_JOBS_MARKER) {
+            return Ok(None);
+        }
+        for &label in LAUNCHD_REENABLED_LABELS
+            .iter()
+            .chain(RESTORE_ONCE)
+            .chain(STOREFRONT)
+            .chain(SIRI_SERVICES)
+            .chain(&[INBOXUPDATERD])
+        {
+            if disabled.get(label).and_then(Value::as_boolean) == Some(true) {
+                disabled.remove(label);
+            }
+        }
+        disabled.insert(ENABLED_JOBS_MARKER.into(), b(false));
+        marshal_xml_indent(&Value::Dictionary(disabled)).map(Some)
+    })
+}
+
 /// Recover missing stock jobs on an existing root without reapplying the full
 /// first-install disable policy or overwriting later explicit user choices.
 pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
@@ -666,6 +708,7 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
     let original = xpc.join("launchd.plist.orig");
     let on_demand = native_on_demand_services();
     if cache.is_file() && original.is_file() {
+        enable_restored_jobs(root)?;
         let mut current = parse_launchd_doc(&read_file(&cache)?)?;
         let mut stock = parse_launchd_doc(&read_file(original)?)?;
         let jobs = current
@@ -1135,11 +1178,11 @@ mod tests {
             assert_eq!(disabled.get(label), Some(&b(true)));
         }
         // A second sync must not undo the owner's later explicit disables.
-        write_plist(
-            db.join("disabled.plist"),
-            &dict([("com.apple.cloudd", b(true)), ("com.apple.appstored", b(true))]),
-        )
-        .unwrap();
+        let mut later = disabled;
+        for label in ["com.apple.cloudd", "com.apple.appstored"] {
+            later.insert(label.into(), b(true));
+        }
+        write_plist(db.join("disabled.plist"), &Value::Dictionary(later)).unwrap();
         sync_ikernel_daemons(root, false).unwrap();
         let flags = unmarshal(&fs::read(db.join("disabled.plist")).unwrap()).unwrap().into_dictionary().unwrap();
         for label in ["com.apple.cloudd", "com.apple.appstored"] {
@@ -1486,7 +1529,10 @@ mod tests {
         write_plist(xpc.join("launchd.plist.orig"), &stock).unwrap();
         restore_pruned_jobs(root, false).unwrap();
         assert_eq!(parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(), fresh);
-        assert_eq!(unmarshal(&fs::read(&flags).unwrap()).unwrap(), dict([("com.apple.OTACrashCopier", b(true))]));
+        assert_eq!(
+            unmarshal(&fs::read(&flags).unwrap()).unwrap(),
+            dict([("com.apple.OTACrashCopier", b(true)), (ENABLED_JOBS_MARKER, b(false))])
+        );
     }
 
     #[test]
@@ -1726,7 +1772,10 @@ mod tests {
             assert!(!migrated.contains_key(label), "{label}");
             assert_eq!(migrated.get("com.example.disabled"), Some(&b(true)));
 
-            write_plist(&disabled, &flags).unwrap();
+            // launchctl changes one entry and keeps the others.
+            let mut later = migrated;
+            later.insert(label.into(), b(true));
+            write_plist(&disabled, &Value::Dictionary(later)).unwrap();
             sync_ikernel_daemons(root, sync.unwrap_or(false)).unwrap();
             let after_sync = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
             assert_eq!(after_sync.get(label), Some(&b(true)));
@@ -2517,6 +2566,61 @@ mod tests {
         assert!(restored.contains_key("MachServices"));
         for eager in ["RunAtLoad", "KeepAlive", "LaunchEvents"] {
             assert!(!restored.contains_key(eager));
+        }
+    }
+
+    #[test]
+    fn icloud_storage_is_on_demand_on_fresh_and_migrated_iphone_roots() {
+        for stamp in [b"p1-2-v35\n".as_slice(), b"p1-2-v36\n", b"p1-2-v36-noapp\n"] {
+            check_on_demand_migration("com.apple.ind", "com.apple.ind.xpc", stamp);
+        }
+    }
+
+    #[test]
+    fn overrides_of_jobs_still_in_the_cache_are_dropped_once() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
+        fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        // The state of a phone prepared long ago: the definition is there, the override too.
+        let jobs = dict([(
+            "LaunchDaemons",
+            dict([(
+                "/System/Library/LaunchDaemons/com.apple.healthd.plist",
+                dict([("Label", s(HEALTHD)), ("MachServices", dict([("com.apple.healthd.server", b(true))]))]),
+            )]),
+        )]);
+        write_plist(xpc.join("launchd.plist"), &jobs).unwrap();
+        write_plist(xpc.join("launchd.plist.orig"), &jobs).unwrap();
+        let path = db.join("disabled.plist");
+        let read = || unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+        write_plist(
+            &path,
+            &dict([
+                (HEALTHD, b(true)),
+                (INBOXUPDATERD, b(true)),
+                (FAIRPLAYD, b(true)),
+                ("com.apple.backupd", b(true)),
+                ("com.example.mine", b(true)),
+            ]),
+        )
+        .unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        let off = read();
+        assert!(!off.contains_key(HEALTHD) && !off.contains_key(INBOXUPDATERD));
+        for kept in [FAIRPLAYD, "com.apple.backupd", "com.example.mine"] {
+            assert_eq!(off.get(kept), Some(&b(true)), "{kept}");
+        }
+        // A later launchctl disable is the owner's.
+        let mut mine = off;
+        mine.insert(HEALTHD.into(), b(true));
+        write_plist(&path, &Value::Dictionary(mine)).unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        assert_eq!(read().get(HEALTHD), Some(&b(true)));
+        for label in LAUNCHD_DISABLED_LABELS {
+            assert!(!RESTORE_ONCE.contains(label) && !LAUNCHD_REENABLED_LABELS.contains(label), "{label} is both");
         }
     }
 

@@ -2455,13 +2455,13 @@ mod tests {
         let mut rec = [0u32; 12];
         let out = in_guest(&rec);
         // iDroid #3351: refused whole, before an entry is read. NAME and RETURNED_ATTRS are required, a volume group
-        // and the fork bits are not taken, and ATTR_CMNEXT_* only with FSOPT_ATTR_CMN_EXTENDED.
+        // and the fork bits are not taken.
         for (attrs, options) in [
             ([5u32, 0x80180000, 0, 0, 0, 0], 0x20),
             ([5, 0x00180001, 0, 0, 0, 0], 0x20),
             ([5, 0x80180001, 1, 0, 0, 0], 0x20),
             ([5, 0x80180001, 0, 0, 0, 1], 0x20),
-            ([5, 0x80180001, 0, 0, 0, 0x10], 0),
+            ([5, 0x80180001, 0, 0, 0, 0x201], 8),
         ] {
             let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, options];
             assert_eq!(syscall(B_getattrlistbulk, &args), Sys::fail(darwin::EINVAL_));
@@ -2474,6 +2474,21 @@ mod tests {
         assert_eq!(&rec[..6], &[48, 0x80180001, 0, 0, 0, 0]);
         assert_eq!(rec[8], 1);
         assert_ne!(rec[9], 0);
+        // FileProvider's own request (fpfs_fgetdirentries, 24C69): ATTR_CMNEXT_EXT_FLAGS, and only
+        // FSOPT_PACK_INVAL_ATTRS. Its parser takes every field at a fixed offset and reads the returned set.
+        let attrs = [5u32, 0xc61e_c60b, 0, 2, 0x205, 0x200];
+        let mut rec = [0u32; 64];
+        let out = in_guest(&rec);
+        let again = std::fs::File::open(test_root().join("private/var/mobile/revision-bulk")).unwrap();
+        let args = [again.as_raw_fd() as u64, in_guest(&attrs), out, 256, 8];
+        assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(1));
+        assert!(crate::trap::copy_in(rec.as_mut_ptr().cast(), out, 256));
+        assert_eq!(&rec[1..6], &[0xc61e_c60b, 0, 0, 0x205, 0]);
+        assert_eq!(rec[0x24 / 4], 1, "a regular file");
+        assert_eq!(rec[0x6c / 4] & 0o170000, 0o100000, "its mode");
+        assert_ne!(rec[0x78 / 4], 0, "its document id");
+        assert_eq!(rec[0x90 / 4], 1, "its link count");
+        assert_eq!(rec[0x9c / 4], 3, "its length");
     }
 
     #[test]
