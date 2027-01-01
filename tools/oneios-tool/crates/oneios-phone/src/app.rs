@@ -555,7 +555,7 @@ pub fn doctor(fork: &Fork) -> Result<()> {
 fn download_release(version: &str, repo: Option<&str>, into: &Path) -> Result<(PathBuf, &'static str)> {
     plain(version, "the version")?;
     let (tag, default_repo, pattern, id) = if version.starts_with('v') {
-        (version.to_owned(), "akshaynexus/OneiOS", "OneiOS-*-debug.apk".to_owned(), APP_ID)
+        (version.to_owned(), oneios_common::repo::REPO, "OneiOS-*-debug.apk".to_owned(), APP_ID)
     } else {
         (format!("oneios-{version}"), "akshaynexus/OneOS", format!("OneOS-oneios-{version}-debug.apk"), LEGACY_APP_ID)
     };
@@ -791,7 +791,7 @@ mod tests {
         fs::write(
             path,
             format!(
-                "android {{\n    defaultConfig {{\n        applicationId = \"com.akshaynexus.oneios\"\n{body}    }}\n}}\n"
+                "android {{\n    defaultConfig {{\n        applicationId = \"com.tsryzenstech.oneios\"\n{body}    }}\n}}\n"
             ),
         )
         .unwrap();
@@ -803,7 +803,7 @@ mod tests {
         let dir = s.dir("fork");
         gradle(&dir, "        versionCode = 115\n        versionName = \"0.4.86\"\n");
         let v = source_version(&Fork { dir, how: "test" }).unwrap();
-        assert_eq!((v.id.as_str(), v.name.as_str(), v.code), ("com.akshaynexus.oneios", "0.4.86", 115));
+        assert_eq!((v.id.as_str(), v.name.as_str(), v.code), ("com.tsryzenstech.oneios", "0.4.86", 115));
     }
 
     #[test]

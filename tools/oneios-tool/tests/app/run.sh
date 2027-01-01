@@ -35,7 +35,7 @@ cat > "$F/app-android/app/build.gradle.kts" <<'G'
 android {
     compileSdk { version = release(37) }
     defaultConfig {
-        applicationId = "com.akshaynexus.oneios"
+        applicationId = "com.tsryzenstech.oneios"
         versionCode = 115
         versionName = "0.4.86"
     }
@@ -48,7 +48,7 @@ echo "# root script of the stand-in fork" > "$F/app-android/app/src/full/assets/
 for k in a b; do
   openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/$k.key" -out "$W/$k.der" -outform DER -days 2 -subj "/CN=stand-in $k" 2>/dev/null
   "$TOOL" debug mkapk "$W/$k.apk" "$W/$k.der" "apk $k"
-  printf 'Packages:\n  Package [com.akshaynexus.oneios] (1a2b3c4):\n    versionCode=117 minSdk=31 targetSdk=37\n    versionName=0.4.88\n' > "$W/$k.apk.package.txt"
+  printf 'Packages:\n  Package [com.tsryzenstech.oneios] (1a2b3c4):\n    versionCode=117 minSdk=31 targetSdk=37\n    versionName=0.4.88\n' > "$W/$k.apk.package.txt"
 done
 certa=$(openssl dgst -sha256 "$W/a.der" | sed 's/.*= //'); certb=$(openssl dgst -sha256 "$W/b.der" | sed 's/.*= //')
 cat > "$F/app-android/gradlew" <<G
@@ -145,7 +145,7 @@ export ONEOS_DIR=$F
 
 # ---- version
 out=$(app version --no-phone 2>&1)
-for want in "applicationId: com.akshaynexus.oneios \(the full flavour; probe: com.akshaynexus.oneios.probe\)" "versionName: 0.4.86 \(full: 0.4.86, probe: 0.4.86-probe\)" "versionCode: 115" "commit: [0-9a-f]{7,} \(branch oneios\), clean"; do
+for want in "applicationId: com.tsryzenstech.oneios \(the full flavour; probe: com.tsryzenstech.oneios.probe\)" "versionName: 0.4.86 \(full: 0.4.86, probe: 0.4.86-probe\)" "versionCode: 115" "commit: [0-9a-f]{7,} \(branch oneios\), clean"; do
   printf '%s\n' "$out" | grep -Eq "^$want$" && ok "version: $want" || bad "version: $want" "$(printf '%s' "$out" | tr '\n' '|')"
 done
 echo "oneos.series=fold8" > "$F/app-android/gradle.properties"
@@ -153,7 +153,7 @@ check "version: the series suffix and a dirty tree" 0 "full: 0.4.86-fold8" app v
 check "version: dirty" 0 "dirty \(1 changed files\)" app version --no-phone
 rm "$F/app-android/gradle.properties"
 P=$W/phone; export FAKE_PHONE=$P; make_phone "$P"
-mkdir -p "$P/data/app/~~fake==/com.akshaynexus.oneios-1=="; cp "$W/a.apk" "$P/data/app/~~fake==/com.akshaynexus.oneios-1==/base.apk"
+mkdir -p "$P/data/app/~~fake==/com.tsryzenstech.oneios-1=="; cp "$W/a.apk" "$P/data/app/~~fake==/com.tsryzenstech.oneios-1==/base.apk"
 check "version with a phone: the installed version" 0 "^installed: 0.4.86 \(versionCode 115\) on FAKE0001$" app version
 check "version with a phone: the installed certificate" 0 "^installed certificate sha256: $certa$" app version
 check "version with no phone attached" 0 "^installed: not asked \(no phone on adb" env FAKE_DEVICES= "$TOOL" app version
@@ -207,14 +207,14 @@ rm -rf "$P/data/app" "$P/.fake/package.txt"
 # Legacy OneOS is signed by b. It must remain untouched by installing OneiOS signed by a.
 old=$P/data/app/~~fake==/com.fahadali.oneos-1==/base.apk
 mkdir -p "$(dirname "$old")" && cp "$W/b.apk" "$old"
-sed 's/com.akshaynexus.oneios/com.fahadali.oneos/' "$W/b.apk.package.txt" > "$P/.fake/legacy-package.txt"
+sed 's/com.tsryzenstech.oneios/com.fahadali.oneos/' "$W/b.apk.package.txt" > "$P/.fake/legacy-package.txt"
 check "version: legacy fallback" 0 "^installed applicationId: com\.fahadali\.oneos$" app version
 check "version: legacy certificate" 0 "^installed certificate sha256: $certb$" app version
 cp "$W/a.apk.package.txt" "$P/.fake/next-package.txt"   # what the phone says after an install
-installed() { cmp -s "$1" "$P/data/app/~~fake==/com.akshaynexus.oneios-1==/base.apk"; }
+installed() { cmp -s "$1" "$P/data/app/~~fake==/com.tsryzenstech.oneios-1==/base.apk"; }
 check "install: first OneiOS install alongside legacy" 0 "^installed now: 0.4.88 \(versionCode 117\)$" app install
 cmp -s "$W/b.apk" "$old" && ok "install: legacy package preserved" || bad "install: legacy package changed"
-check "version: both installed, OneiOS wins" 0 "^installed applicationId: com\.akshaynexus\.oneios$" app version
+check "version: both installed, OneiOS wins" 0 "^installed applicationId: com\.tsryzenstech\.oneios$" app version
 check "version: both installed, OneiOS certificate" 0 "^installed certificate sha256: $certa$" app version
 installed "$W/a.apk" && ok "install: the built APK is on the phone" || bad "install: the APK on the phone"
 grep -q "^-s FAKE0001 install -r $F/app-android/app/build/outputs/apk/full/debug/app-full-debug.apk$" "$W/adb.log" && ok "install: adb install -r" || bad "install: the adb command" "$(grep install "$W/adb.log" | tail -n 1)"
@@ -259,7 +259,7 @@ grep -q "^gh release download oneios-0.4.88 --repo akshaynexus/OneOS --pattern O
 check "install --release: explicit legacy repo" 0 "oneios-0.4.88 --repo test/legacy" app install --release 0.4.88 --repo test/legacy --dir "$W/dl"
 sed 's/0.4.88/0.5.198/;s/versionCode=117/versionCode=327/' "$W/a.apk.package.txt" > "$P/.fake/next-package.txt"
 check "install --release: OneiOS tag" 0 "^installed now: 0\.5\.198 \(versionCode 327\)$" app install --release v0.1.121 --dir "$W/dl"
-grep -Fq 'gh release download v0.1.121 --repo akshaynexus/OneiOS --pattern OneiOS-*-debug.apk --pattern OneiOS-*-debug.apk.sha256 ' "$W/gh.log" && ok "install --release: OneiOS repository and asset patterns" || bad "install --release: OneiOS gh command"
+grep -Fq 'gh release download v0.1.121 --repo tsryzenstech/OneiOS --pattern OneiOS-*-debug.apk --pattern OneiOS-*-debug.apk.sha256 ' "$W/gh.log" && ok "install --release: OneiOS repository and asset patterns" || bad "install --release: OneiOS gh command"
 (cd "$W/dl" && sha256sum -c --status OneiOS-0.5.198-debug.apk.sha256) && ok "install --release: keeps the verified pair" || bad "install --release: saved files"
 check "install --release: explicit OneiOS repo" 0 "v0.1.121 --repo test/current" app install --release v0.1.121 --repo test/current --dir "$W/dl"
 installed "$W/a.apk" && cmp -s "$W/b.apk" "$old" && ok "install --release: both packages intact" || bad "install --release: packages"

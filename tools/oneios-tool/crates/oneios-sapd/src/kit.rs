@@ -1,6 +1,6 @@
 //! `oneios-tool sapd kit-fetch --out DIR [--release TAG]`: the SAPD kit on the phone, without a PC.
 //!
-//! The kit is a separate release asset of `akshaynexus/OneiOS` (`sapd-kit-<VERSION>.tar.zst` on the release
+//! The kit is a separate release asset of [`REPO`] (`sapd-kit-<VERSION>.tar.zst` on the release
 //! `sapd-kit-<VERSION>`, docs/releases.md, "The SAPD kit"): `sapd-ios`, the inject and compatibility dylibs under
 //! `lib/`, the signed arm64e `oneios-init` (and `oneios-oslog` when the build made one) and a `NOTICE`. It carries
 //! nothing of Apple's: the four pinned files the SAP engine loads (`CoreFP`, `CommerceKit`, `CommerceCore`,
@@ -45,7 +45,9 @@ use crate::{
 };
 
 /// The repository the kit is published on.
-pub const REPO: &str = "akshaynexus/OneiOS";
+pub const REPO: &str = oneios_common::repo::REPO;
+/// Where a kit is taken from when `REPO` has not published it (this tree is a fork of that project).
+pub const FALLBACK_REPO: &str = oneios_common::repo::UPSTREAM;
 /// The tag prefix of a kit release: `sapd-kit-<VERSION>`.
 pub const KIT_TAG_PREFIX: &str = "sapd-kit-";
 /// The service manager the kit carries (the addon path's `--service-manager`).
@@ -198,7 +200,8 @@ pub fn usage() -> &'static str {
     "usage: oneios-tool sapd kit-fetch --out DIR [--release TAG]\n\
      \x20 DIR     the directory the kit is placed in (absent or empty; nothing outside it is written)\n\
      \x20 TAG     the release to take the kit from: sapd-kit-<VERSION> or <VERSION>\n\
-     \x20         (without it: the newest sapd-kit-* release of akshaynexus/OneiOS)"
+     \x20         (without it: the newest sapd-kit-* release of this fork)\n\
+     \x20 A kit the fork has not published is taken from the upstream project."
 }
 
 /// `--out DIR [--release TAG]`. `Err` is a wrong command line (the caller prints [`usage`] and exits 3).
@@ -254,14 +257,14 @@ pub fn kit_asset(version: &str) -> String {
     format!("sapd-kit-{version}.tar.zst")
 }
 
-/// The download URL of an asset of a release.
-pub fn asset_url(tag: &str, name: &str) -> String {
-    format!("https://github.com/{REPO}/releases/download/{tag}/{name}")
+/// The download URL of an asset of a repository's release.
+pub fn asset_url(repo: &str, tag: &str, name: &str) -> String {
+    format!("https://github.com/{repo}/releases/download/{tag}/{name}")
 }
 
-/// The GitHub API's list of the repository's releases (newest first).
-pub fn releases_url() -> String {
-    format!("https://api.github.com/repos/{REPO}/releases?per_page=100")
+/// The GitHub API's list of a repository's releases (newest first).
+pub fn releases_url(repo: &str) -> String {
+    format!("https://api.github.com/repos/{repo}/releases?per_page=100")
 }
 
 // --------------------------------------------------------------------------------------------- what happened
@@ -379,23 +382,33 @@ pub fn run_with_apple(io: &dyn KitIo, opts: &Opts, assets: &[Asset], source: &Ap
 
 /// The steps of a run, once `DIR` is known to be empty.
 fn place(io: &dyn KitIo, opts: &Opts, dir: &Path, assets: &[Asset], source: &AppleSource) -> Result<Outcome> {
-    let version = match &opts.release {
-        Some(version) => version.clone(),
-        None => match newest_kit_tag(io)? {
-            Some(version) => version,
-            None => return Ok(Outcome::Nothing(format!("no {KIT_TAG_PREFIX}* release of {REPO} is published"))),
-        },
+    let (repo, version) = match &opts.release {
+        Some(version) => (repo_of(io, version)?, version.clone()),
+        None => {
+            let newest = |repo| anyhow::Ok(kit_versions(io, repo)?.into_iter().next().map(|version| (repo, version)));
+            match newest(REPO)?.map_or_else(|| newest(FALLBACK_REPO), |found| Ok(Some(found)))? {
+                Some(found) => found,
+                None => {
+                    return Ok(Outcome::Nothing(format!(
+                        "no {KIT_TAG_PREFIX}* release of {REPO} or {FALLBACK_REPO} is published"
+                    )))
+                }
+            }
+        }
     };
+    if repo != REPO {
+        eprintln!("sapd kit-fetch: {REPO} has no such kit, taking {} from {repo}", kit_tag(&version));
+    }
     let tag = kit_tag(&version);
     let asset = kit_asset(&version);
 
     // The archive and its checksum; the digest is checked before a single byte is unpacked.
     let sum = io
-        .get(&asset_url(&tag, &format!("{asset}.sha256")))
+        .get(&asset_url(repo, &tag, &format!("{asset}.sha256")))
         .with_context(|| format!("download {asset}.sha256 from the release {tag}"))?;
     let expected = parse_sha256_line(&sum).with_context(|| format!("{asset}.sha256 of the release {tag}"))?;
     let archive = dir.join(format!(".{asset}"));
-    io.download(&asset_url(&tag, &asset), &archive)
+    io.download(&asset_url(repo, &tag, &asset), &archive)
         .with_context(|| format!("download {asset} from the release {tag}"))?;
     let (bytes, digest) =
         oneios_common::sha256_file(&archive).with_context(|| format!("hash {}", archive.display()))?;
@@ -424,21 +437,30 @@ pub fn parse_sha256_line(text: &[u8]) -> Result<String> {
     Ok(first.to_ascii_lowercase())
 }
 
-/// The newest `sapd-kit-*` release of the repository, as its version; `None` when there is none.
-pub fn newest_kit_tag(io: &dyn KitIo) -> Result<Option<String>> {
-    let body = io.get(&releases_url()).context("list the repository's releases (GitHub API)")?;
+/// Which repository has the kit of this version. The upstream project's is only used when the fork's own list of
+/// releases says it has none: a failed download must not swap the kit for another build of the same number.
+fn repo_of(io: &dyn KitIo, version: &str) -> Result<&'static str> {
+    let sum = asset_url(REPO, &kit_tag(version), &format!("{}.sha256", kit_asset(version)));
+    if io.open(&sum).is_ok() {
+        return Ok(REPO);
+    }
+    match kit_versions(io, REPO) {
+        Ok(published) if !published.iter().any(|v| v == version) => Ok(FALLBACK_REPO),
+        _ => Ok(REPO),
+    }
+}
+
+/// The versions of a repository's `sapd-kit-*` releases, newest first.
+pub fn kit_versions(io: &dyn KitIo, repo: &str) -> Result<Vec<String>> {
+    let body = io.get(&releases_url(repo)).context("list the repository's releases (GitHub API)")?;
     let text = String::from_utf8_lossy(&body);
     let value = oneios_common::json::parse(&text).map_err(|e| anyhow!("the GitHub API's answer is not JSON: {e}"))?;
     let Some(list) = value.as_list() else { bail!("the GitHub API's answer is not a list of releases") };
-    for release in list {
-        let Some(tag) = release.get("tag_name").and_then(|v| v.as_str()) else { continue };
-        if let Some(version) = tag.strip_prefix(KIT_TAG_PREFIX) {
-            if let Ok(version) = check_version(version) {
-                return Ok(Some(version));
-            }
-        }
-    }
-    Ok(None)
+    Ok(list
+        .iter()
+        .filter_map(|release| release.get("tag_name")?.as_str()?.strip_prefix(KIT_TAG_PREFIX))
+        .filter_map(|version| check_version(version).ok())
+        .collect())
 }
 
 // ------------------------------------------------------------------------------------------- the kit archive

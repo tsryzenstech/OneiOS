@@ -7,6 +7,7 @@ pub mod json;
 pub mod logs;
 pub mod progress;
 pub mod pyrepr;
+pub mod repo;
 
 use anyhow::{Context, Result};
 use std::fs::File;

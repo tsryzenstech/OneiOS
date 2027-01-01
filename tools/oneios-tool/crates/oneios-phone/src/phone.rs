@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Where `adb push` puts the files before root's script takes them (stage.sh's TMP).
 const TMP: &str = "/data/local/tmp/oneios-stage-tmp";
-pub const APP_ID: &str = "com.akshaynexus.oneios";
+/// This fork's manager (app/app-android/app/build.gradle.kts). It installs beside upstream's.
+pub const APP_ID: &str = "com.tsryzenstech.oneios";
+/// Upstream OneiOS's manager, signed with another key.
+pub(crate) const UPSTREAM_APP_ID: &str = "com.akshaynexus.oneios";
 pub(crate) const LEGACY_APP_ID: &str = "com.fahadali.oneos";
 const ROOT_SH: &str = "/data/local/tmp/oneios/bin/oneios_root.sh";
 
@@ -47,9 +50,9 @@ fn package_version(dump: &str, id: &str) -> Option<(u64, String)> {
     Some((code?, name.to_owned()))
 }
 
-/// Prefer the manager on the new package even when the old installation is retained for migration.
+/// The fork's manager first, then upstream's, then the old OneOS package, when several are installed.
 pub(crate) fn installed_manager(adb: &Adb) -> Result<Option<(&'static str, u64, String)>> {
-    for id in [APP_ID, LEGACY_APP_ID] {
+    for id in [APP_ID, UPSTREAM_APP_ID, LEGACY_APP_ID] {
         if let Some((code, name)) = installed_app(adb, id)? {
             return Ok(Some((id, code, name)));
         }
@@ -73,7 +76,7 @@ pub fn status(adb: &Adb) -> Result<()> {
     println!("{}", crate::host::line(&crate::host::read(adb)?));
     match installed_manager(adb)? {
         Some((id, code, name)) => println!("app: {id} {name} (versionCode {code})"),
-        None => println!("app: {APP_ID} is not installed (also checked {LEGACY_APP_ID})"),
+        None => println!("app: {APP_ID} is not installed (also checked {UPSTREAM_APP_ID} and {LEGACY_APP_ID})"),
     }
     // The session pid file survives a successful return; do not fall back to it for a live-process report.
     let probe = adb.root(&format!(
@@ -286,7 +289,7 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     let code = match version_code {
         Some(code) => code,
         None => installed_manager(adb)?
-            .ok_or_else(|| anyhow!("manager is not installed ({APP_ID} or {LEGACY_APP_ID}). Run oneios-tool app install or supply --version-code N"))?
+            .ok_or_else(|| anyhow!("manager is not installed ({APP_ID}, {UPSTREAM_APP_ID} or {LEGACY_APP_ID}). Run oneios-tool app install or supply --version-code N"))?
             .1,
     };
     let before = phone_epoch(adb)?;

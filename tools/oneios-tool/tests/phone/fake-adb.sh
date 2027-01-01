@@ -106,7 +106,7 @@ install)
   [ -f "$t" ] || t=$P/.fake/next-package.txt
   id=$(sed -n 's/^ *Package \[\([^]]*\)\].*/\1/p' "$t")
   case "$id" in
-    com.akshaynexus.oneios) record=package.txt ;;
+    com.tsryzenstech.oneios) record=package.txt ;;
     com.fahadali.oneos) record=legacy-package.txt ;;
     *) echo "fake-adb: unexpected package $id" >&2; exit 1 ;;
   esac

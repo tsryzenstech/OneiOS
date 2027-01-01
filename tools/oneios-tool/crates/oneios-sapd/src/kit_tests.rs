@@ -428,8 +428,8 @@ fn server(version: &str, archive: &[u8], digest: Option<&str>) -> FakeIo {
     let asset = kit_asset(version);
     let digest = digest.map(str::to_string).unwrap_or_else(|| oneios_common::sha256_hex(archive));
     FakeIo::new()
-        .with(&asset_url(&tag, &format!("{asset}.sha256")), format!("{digest}  {asset}\n").as_bytes())
-        .with(&asset_url(&tag, &asset), archive)
+        .with(&asset_url(REPO, &tag, &format!("{asset}.sha256")), format!("{digest}  {asset}\n").as_bytes())
+        .with(&asset_url(REPO, &tag, &asset), archive)
 }
 
 #[test]
@@ -465,9 +465,13 @@ fn a_directory_that_is_not_empty_is_refused_and_left_alone() {
 fn nothing_to_do_when_no_kit_release_is_published() {
     let dir = temp("none");
     let out = dir.join("kit");
-    let io = FakeIo::new().with(&releases_url(), b"[{\"tag_name\": \"v1.2.3\"}]");
+    let none = b"[{\"tag_name\": \"v1.2.3\"}]";
+    let io = FakeIo::new().with(&releases_url(REPO), none).with(&releases_url(FALLBACK_REPO), none);
     let outcome = run(&io, &Opts { out: out.clone(), release: None }).unwrap();
-    assert_eq!(outcome, Outcome::Nothing(format!("no {KIT_TAG_PREFIX}* release of {REPO} is published")));
+    assert_eq!(
+        outcome,
+        Outcome::Nothing(format!("no {KIT_TAG_PREFIX}* release of {REPO} or {FALLBACK_REPO} is published"))
+    );
     assert!(!out.exists(), "nothing to do writes nothing");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -475,12 +479,36 @@ fn nothing_to_do_when_no_kit_release_is_published() {
 #[test]
 fn the_newest_kit_release_is_the_one_without_a_tag() {
     let io = FakeIo::new().with(
-        &releases_url(),
+        &releases_url(REPO),
         b"[{\"tag_name\": \"v1.2.4\"}, {\"tag_name\": \"sapd-kit-1.2.3\"}, {\"tag_name\": \"sapd-kit-1.0.0\"}]",
     );
-    assert_eq!(newest_kit_tag(&io).unwrap(), Some("1.2.3".to_string()));
-    let io = FakeIo::new().with(&releases_url(), b"[{\"tag_name\": \"v1.2.4\"}]");
-    assert_eq!(newest_kit_tag(&io).unwrap(), None);
+    assert_eq!(kit_versions(&io, REPO).unwrap(), ["1.2.3", "1.0.0"]);
+    let io = FakeIo::new().with(&releases_url(REPO), b"[{\"tag_name\": \"v1.2.4\"}]");
+    assert!(kit_versions(&io, REPO).unwrap().is_empty());
+}
+
+#[test]
+fn upstreams_kit_is_used_only_when_the_fork_has_not_published_it() {
+    let dir = temp("fallback");
+    let sum = |repo: &str, version: &str| asset_url(repo, &kit_tag(version), &format!("{}.sha256", kit_asset(version)));
+    let asked = |io: &FakeIo, release: Option<&str>| {
+        // No archive is served, so every run fails after it chose the repository.
+        run(io, &Opts { out: dir.join("kit"), release: release.map(str::to_string) }).unwrap_err();
+        io.opened.borrow().last().cloned().unwrap()
+    };
+    let list = |version: &str| format!("[{{\"tag_name\": \"sapd-kit-{version}\"}}]").into_bytes();
+
+    let io = FakeIo::new().with(&releases_url(REPO), b"[]").with(&releases_url(FALLBACK_REPO), &list("1.2.3"));
+    assert_eq!(asked(&io, None), sum(FALLBACK_REPO, "1.2.3"));
+    assert_eq!(asked(&io, Some("1.2.3")), sum(FALLBACK_REPO, "1.2.3"));
+
+    let io = FakeIo::new().with(&releases_url(REPO), &list("2.0.0")).with(&releases_url(FALLBACK_REPO), &list("9.0.0"));
+    assert_eq!(asked(&io, None), sum(REPO, "2.0.0"));
+    // Published by the fork, yet its download fails: no other build of that number takes its place.
+    assert_eq!(asked(&io, Some("2.0.0")), sum(REPO, "2.0.0"));
+    // The list cannot be read: nothing says the fork lacks it.
+    assert_eq!(asked(&FakeIo::new(), Some("1.2.3")), sum(REPO, "1.2.3"));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

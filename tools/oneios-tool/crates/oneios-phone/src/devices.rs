@@ -161,7 +161,7 @@ mod tests {
     use super::*;
 
     /// The manifest committed at the repo root as `devices.json` (the OneOS app fetches it from
-    /// raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json when no runtime is staged yet) is exactly what
+    /// raw.githubusercontent.com/REPO/main/devices.json when no runtime is staged yet) is exactly what
     /// this tree's host table prints: byte for byte, as `oneios-tool devices --json` writes it. A host-row change
     /// without a refreshed commit fails here, with the one command that refreshes it.
     #[test]

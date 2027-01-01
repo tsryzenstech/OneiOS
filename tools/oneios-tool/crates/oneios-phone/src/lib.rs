@@ -1139,7 +1139,7 @@ pub enum AppCommand {
         /// OneiOS release tag (v0.1.121) or legacy OneOS app version (0.4.86). Requires gh and a matching .sha256
         #[arg(long, value_name = "TAG_OR_VERSION")]
         release: Option<String>,
-        /// Override akshaynexus/OneiOS for v-tags or akshaynexus/OneOS for legacy versions
+        /// Override this fork's repository for v-tags or akshaynexus/OneOS for legacy versions
         #[arg(long)]
         repo: Option<String>,
         /// Where --release puts the download
