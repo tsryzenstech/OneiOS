@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 int main(void)
@@ -34,6 +35,12 @@ int main(void)
     const headset_protocol *picun = headset_protocol_find(0x05d6, 0x000a);
     assert(picun && picun == headset_protocols[0] && !headset_protocols[1]);
     assert(!headset_protocol_find(0x05d6, 0x000b) && !headset_protocol_find(0, 0));
+    assert(!headset_protocol_find(0x004c, 0x200a)); /* real AirPods Max: never ours */
+    assert(headset_protocol_named("picun") == picun && !headset_protocol_named("x") && !headset_protocol_named(NULL));
+    assert(headset_name_is_picun("PICUN F8") && headset_name_is_picun("Picun") && headset_name_is_picun("picun-B8"));
+    assert(!headset_name_is_picun("Picunia") && !headset_name_is_picun("My Picun") && !headset_name_is_picun(NULL));
+    assert(!headset_retry_delay(0, true) && headset_retry_delay(1, true) == 5 && headset_retry_delay(5, true) == 300);
+    assert(!headset_retry_delay(6, true) && headset_retry_delay(1, false) == 5 && !headset_retry_delay(2, false));
 
     /* Frames as the maker's app builds them; the last byte was made with the app's own CRC table. */
     uint8_t frame[HEADSET_FRAME_MAX];
@@ -48,9 +55,11 @@ int main(void)
     SAME(headset_frame_noise(frame, HEADSET_MODE_ANC), 0xfc, 0xfa, 0x03, 0x76, 0x01, 0x00, 0x00, 0xb8);
     SAME(headset_frame_noise(frame, HEADSET_MODE_TRANSPARENCY), 0xfc, 0xfa, 0x03, 0x76, 0x02, 0x00, 0x00, 0x5c);
     SAME(headset_frame_leak_on(frame), 0xfc, 0xfa, 0x01, 0x90, 0x01, 0xdb);
+    SAME(headset_frame_query(frame, HEADSET_COMMAND_BATTERY), 0xfc, 0xfa, 0x00, 0x74, 0x1d);
     /* No other command, among them the factory reset (0x70), can be built. */
     for (unsigned command = 0; command < 256; command++) {
-        bool ours = command == HEADSET_COMMAND_NOISE || command == HEADSET_COMMAND_LEAK;
+        bool ours = command == HEADSET_COMMAND_NOISE || command == HEADSET_COMMAND_LEAK
+            || command == HEADSET_COMMAND_BATTERY;
         assert((headset_frame_query(frame, (uint8_t)command) != 0) == ours);
     }
     assert(!headset_frame_noise(frame, 0) && !headset_frame_noise(frame, 3) && !headset_frame_noise(frame, 8));
@@ -66,6 +75,34 @@ int main(void)
     assert(!headset_frame_read(empty, sizeof(empty), &command, &value));
     assert(headset_noise_mode(0) == HEADSET_MODE_OFF && headset_noise_mode(1) == HEADSET_MODE_ANC);
     assert(headset_noise_mode(2) == HEADSET_MODE_TRANSPARENCY && !headset_noise_mode(3) && !headset_noise_mode(255));
+
+    /* Battery, as the app reads it: whether a side is there, then its charge. */
+#define PACKET(...) ((const uint8_t[]) { 0xfc, 0xfa, __VA_ARGS__ })
+#define BATTERY(...) headset_battery_read(PACKET(__VA_ARGS__), sizeof(PACKET(__VA_ARGS__)))
+    assert(BATTERY(4, 0x74, 1, 80, 0, 0, 0) == 80 && BATTERY(4, 0x74, 0, 0, 1, 55, 0) == 55);
+    assert(BATTERY(4, 0x74, 1, 80, 1, 70, 0) == 70 && BATTERY(2, 0x74, 1, 100, 0) == 100);
+    assert(BATTERY(4, 0x74, 1, 255, 1, 0, 0) == -1 && BATTERY(4, 0x74, 0, 80, 0, 80, 0) == -1);
+    assert(BATTERY(4, 0x74, 1, 80) == -1 && BATTERY(1, 0x74, 1, 80) == -1 && BATTERY(0, 0x74, 0) == -1); /* cut short */
+    assert(BATTERY(4, 0x76, 1, 80, 1, 80, 0) == -1 && headset_battery_read(NULL, 9) == -1);
+    /* No packet, however broken, is read past its end or gives a value out of range. */
+    uint32_t seed = 1;
+    for (int i = 0; i < 200000; i++) {
+        uint8_t junk[12];
+        for (size_t j = 0; j < sizeof(junk); j++)
+            junk[j] = (uint8_t)((seed = seed * 1103515245u + 12345u) >> 16);
+        if (i & 1)
+            junk[3] = HEADSET_COMMAND_BATTERY;
+        size_t length = seed % (sizeof(junk) + 1);
+        uint8_t *exact = malloc(length ? length : 1);
+        assert(exact);
+        memcpy(exact, junk, length);
+        int percent = headset_battery_read(exact, length);
+        assert(percent == -1 || (percent >= 1 && percent <= 100));
+        headset_frame_read(exact, length, &command, &value);
+        unsigned ignored;
+        assert(headset_advert_read(&address, exact, length, &ignored) == HEADSET_ADVERT_OTHER);
+        free(exact);
+    }
 
     /* Advertisements in the layouts the app reads. The address is 02:00:5E:10:AB:CD. */
     unsigned number;

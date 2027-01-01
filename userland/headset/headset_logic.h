@@ -32,16 +32,18 @@ enum {
 /*
  * The control protocol of Picun's headsets, read from the frames that Picun's own Android app builds (README.md).
  * A frame is FC FA, the length of the data, a command, the data, and a CRC-8/MAXIM over all of that. Without data it
- * asks for the value. Only the two commands below can be built here: the same channel also resets the headset.
+ * asks for the value. Only the commands below can be built here: the same channel also resets the headset.
  */
 #define HEADSET_FRAME_MAX 8
 enum {
+    HEADSET_COMMAND_BATTERY = 0x74, /* only asked. left there, left %, right there, right %; 0 and 255 are no value */
     HEADSET_COMMAND_NOISE = 0x76, /* mode, scene, level; modes 0 off, 1 noise cancelling, 2 transparency */
     HEADSET_COMMAND_LEAK = 0x90,  /* 0 off (bass), 1 leak proof, 2 vocal */
 };
 enum { HEADSET_LEAK_ON = 1 };
 
 typedef struct {
+    const char *name;
     uint16_t vendor, product; /* of the chip maker, shared by many headsets: only a reason to look for the service */
     const char *service, *notify, *write;
 } headset_protocol;
@@ -49,6 +51,13 @@ typedef struct {
 /* NULL-terminated. */
 extern const headset_protocol *const headset_protocols[];
 const headset_protocol *headset_protocol_find(unsigned vendor, unsigned product);
+const headset_protocol *headset_protocol_named(const char *name);
+/* True for the name a Picun headset leaves the factory with. The owner may have given it another one. */
+bool headset_name_is_picun(const char *name);
+
+/* Seconds to wait after the nth failure in a row, 0 to stop until the headset connects again. A headset that only has
+ * the chip maker's numbers, and may be of another brand, gets one more try; a chosen one gets five. */
+unsigned headset_retry_delay(unsigned failures, bool chosen);
 
 /* Each returns the length of the frame, 0 when there is none to send. */
 size_t headset_frame_query(uint8_t out[HEADSET_FRAME_MAX], uint8_t command);
@@ -57,6 +66,8 @@ size_t headset_frame_leak_on(uint8_t out[HEADSET_FRAME_MAX]);
 
 /* The command and first value of a reply or notification. False for anything else, or for one without a value. */
 bool headset_frame_read(const void *bytes, size_t length, uint8_t *command, uint8_t *value);
+/* The charge in percent of a 0x74 reply, the lower one of two sides; -1 when it has none. */
+int headset_battery_read(const void *bytes, size_t length);
 /* The HEADSET_MODE_ bit for the value of a 0x76 reply; 0 for a value that is not known. */
 unsigned headset_noise_mode(uint8_t value);
 

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define QUIET_SECONDS 4.0
 
@@ -66,6 +67,7 @@ bool headset_is_apple_model(const char *model)
 }
 
 static const headset_protocol picun = {
+    .name = "picun",
     .vendor = 0x05d6, /* Zhuhai Jieli, the chip maker */
     .product = 0x000a,
     .service = "0000ECD0-22ED-CCDB-79C7-71482B33C801",
@@ -83,6 +85,28 @@ const headset_protocol *headset_protocol_find(unsigned vendor, unsigned product)
     return NULL;
 }
 
+const headset_protocol *headset_protocol_named(const char *name)
+{
+    for (const headset_protocol *const *one = headset_protocols; name && *one; one++) {
+        if (!strcmp((*one)->name, name))
+            return *one;
+    }
+    return NULL;
+}
+
+bool headset_name_is_picun(const char *name)
+{
+    /* A word of its own, at the start: "PICUN F8". */
+    return name && !strncasecmp(name, "picun", 5) && (!name[5] || name[5] == ' ' || name[5] == '-' || name[5] == '_');
+}
+
+unsigned headset_retry_delay(unsigned failures, bool chosen)
+{
+    static const unsigned seconds[] = { 5, 15, 45, 120, 300 };
+    size_t count = chosen ? sizeof(seconds) / sizeof(*seconds) : 1;
+    return failures && failures <= count ? seconds[failures - 1] : 0;
+}
+
 static uint8_t crc8(const uint8_t *bytes, size_t length)
 {
     uint8_t crc = 0;
@@ -96,7 +120,9 @@ static uint8_t crc8(const uint8_t *bytes, size_t length)
 
 static size_t frame(uint8_t out[HEADSET_FRAME_MAX], uint8_t command, const uint8_t *data, size_t count)
 {
-    if ((command != HEADSET_COMMAND_NOISE && command != HEADSET_COMMAND_LEAK) || count + 5 > HEADSET_FRAME_MAX)
+    bool known = command == HEADSET_COMMAND_NOISE || command == HEADSET_COMMAND_LEAK
+        || (command == HEADSET_COMMAND_BATTERY && !count);
+    if (!known || count + 5 > HEADSET_FRAME_MAX)
         return 0;
     out[0] = 0xfc;
     out[1] = 0xfa;
@@ -141,6 +167,20 @@ bool headset_frame_read(const void *bytes, size_t length, uint8_t *command, uint
     *command = b[3];
     *value = b[4];
     return true;
+}
+
+int headset_battery_read(const void *bytes, size_t length)
+{
+    const uint8_t *b = bytes;
+    int lowest = -1;
+    if (!b || length < 5 || b[3] != HEADSET_COMMAND_BATTERY || length < 4u + b[2])
+        return -1;
+    for (unsigned side = 0; side + 2u <= b[2] && side < 4; side += 2) {
+        int percent = b[4 + side] ? b[5 + side] : 0;
+        if (percent >= 1 && percent <= 100 && (lowest < 0 || percent < lowest))
+            lowest = percent;
+    }
+    return lowest;
 }
 
 unsigned headset_noise_mode(uint8_t value)

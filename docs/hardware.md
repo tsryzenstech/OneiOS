@@ -1595,13 +1595,16 @@ negotiates is unverified.
   the controller's packet credits keep the guest far below the 512 frames at which iKernel's transmit queue would drop
   one. No change was made to the bridge.
 
+- LDAC or aptX on a headset makes no difference here: iOS offers neither, so the best both sides have is AAC.
+
 To see the real values, connect a headset, play music and look in iOS's log for `A2DP configured at`: it names the
 codec, the sample rate, the bitpool or bitrate, and the packet interval.
 
-[userland/headset](../userland/headset/README.md) can show one chosen headset as AirPods Max. It changes
-presentation and the media volume limit, not the Bluetooth identity or the audio path. For a Picun headset it also
-opens a GATT connection from `audioaccessoryd`, sets the headset's noise control from Control Center and keeps its
-leak-proof mode on. Host-tested, not yet run on a phone.
+[userland/headset](../userland/headset/README.md) shows one headset as AirPods Max: a Picun one by itself when it
+connects, another one when chosen. It changes presentation and the media volume limit, not the Bluetooth identity or the
+audio path. For a Picun headset it also opens a GATT connection from `audioaccessoryd`, sets the headset's noise control
+from Control Center, keeps its leak-proof mode on and reads its charge. Host-tested; no headset has connected in a phone
+log yet.
 
 ### The phone [F]
 

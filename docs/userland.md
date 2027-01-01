@@ -1232,11 +1232,12 @@ and tunnel activation need verification on the guest.
 ## One headset shown as AirPods Max
 
 The opt-in `headset` guest part ([userland/headset](../userland/headset/README.md)) is inserted by iKernel into
-SpringBoard, Settings and `audioaccessoryd` on iPhone iOS 27 when the file is in the guest. It adds a switch to a
-headset's page in Settings > Bluetooth. For the one headset chosen there, it changes the symbol, shows the AirPods Max
-connection banner and limits media volume. It leaves `bluetoothd` and Apple services alone. For a Picun
-headset it also offers noise control in Control Center and keeps the headset's leak-proof mode on, over a GATT
-connection held by `audioaccessoryd`. Host-tested, not yet run on a phone.
+SpringBoard, Settings and `audioaccessoryd` on iPhone iOS 27 when the file is in the guest. A Picun headset is recognized
+when it connects; any other one is chosen with a switch on its page in Settings > Bluetooth. That headset gets the
+AirPods Max symbol and connection banner, and a media volume limit if wanted. It leaves `bluetoothd` and Apple services
+alone. For a Picun headset it also offers noise control in Control Center, keeps the headset's leak-proof mode on and
+shows its charge, over a GATT connection held by `audioaccessoryd`. Its settings file can turn the recognition off or
+exclude a headset. Host-tested; on a phone it has loaded, but no headset has connected yet.
 
 ## 6. Boot contract: what the booter and kernel must provide
 
