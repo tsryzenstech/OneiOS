@@ -3013,6 +3013,7 @@ process exits. Explicit personas retain their assigned value.
 | `ikernel-camera-zoom` | `auto` | `auto\|lens\|fused`: rear lens changes. `auto` is `fused` on the S24 Ultra (SM-S928*) and `lens` elsewhere. `lens` opens each sensor as its own Android camera, `fused` moves the logical camera's zoom ratio instead and takes YUV stills. See [native camera stream changes](#native-camera-stream-changes); not booted |
 | `ikernel-camera-ring` | `1` | `0\|1`: previews stay in the camera helper's ring for a provider that can map it, `0` sends each through the socket. See [native camera stream changes](#native-camera-stream-changes); not booted |
 | `ikernel-camera-warm` | `1` | `0\|1`: a closed camera stays configured for 0.7 s ([hardware.md](hardware.md#camera-delay-2027-01-01-host-tested-not-booted)), `0` closes it at once; not booted |
+| `ikernel-encoder-frames` | `1` | `0\|1`: raw video frames reach the encoder helper in shared memory ([hardware.md](hardware.md#camera-delay-2027-01-01-host-tested-not-booted)), `0` sends them through two sockets; not booted |
 | `ikernel-input` | `auto` | `auto\|trackpad\|touch-mouse`: touchscreen mode (`auto` uses `IDTP` relative trackpad on macOS and `IDTC` multitouch on iOS; `touch-mouse` sends rotated `IDPT` absolute pointer events on macOS) |
 
 For [iKernel video playback](hardware.md#ikernel-video-bursts), xnuhost requeues a decoder

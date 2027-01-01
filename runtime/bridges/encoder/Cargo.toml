@@ -66,6 +66,11 @@ path = "tests/decoder_async.rs"
 name = "interrupt"
 path = "tests/interrupt.rs"
 
+# Frames in shared memory through the helper process (2027-01-01).
+[[test]]
+name = "shared_frames"
+path = "tests/shared_frames.rs"
+
 # The worker waits for an encoder's units (2026-11-25): its wake-ups over a 2 s stream through a backend that wakes it,
 # one that cannot (the old 1 ms looks), and the helper process.
 [[test]]

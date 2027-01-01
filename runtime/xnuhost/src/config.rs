@@ -4238,6 +4238,7 @@ impl Config {
             "ikernel-hdr" => on(self.ikernel.hdr),
             "ikernel-camera-ring" => on(self.ikernel.camera_ring),
             "ikernel-camera-warm" => on(self.ikernel.camera_warm),
+            "ikernel-encoder-frames" => on(self.ikernel.encoder_frames),
             "ikernel-camera-zoom" => {
                 self.ikernel.camera_fused_zoom.map_or("auto", |fused| if fused { "fused" } else { "lens" }).to_string()
             }

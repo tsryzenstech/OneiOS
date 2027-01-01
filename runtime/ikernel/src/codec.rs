@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 mod avc;
 mod bits;
 mod display;
+mod frames;
 
 use display::FTVC;
 
@@ -122,6 +123,10 @@ pub const MSG_ENC_FEED: u16 = 0x0011;
 pub const MSG_ENC_DRAIN: u16 = 0x0012;
 pub const MSG_ENC_SET_BITRATE: u16 = 0x0013;
 pub const MSG_ENC_CLOSE: u16 = 0x0014;
+pub const MSG_ENC_FRAMES: u16 = 0x0015;
+pub const MSG_ENC_FEED_AT: u16 = 0x0016;
+/// In the HELLO_REPLY's flags: the host takes the two messages above.
+const FLAG_SHARED_FRAMES: u16 = 1 << 2;
 pub const MSG_ENC_OPENED: u16 = 0x0090;
 pub const MSG_ENC_CODED: u16 = 0x0091;
 pub const MSG_ENC_EOS: u16 = 0x0092;
@@ -2328,6 +2333,26 @@ fn send_all_blocking(fd: RawFd, mut data: &[u8]) -> bool {
     true
 }
 
+/// One nonblocking sendmsg of `data` with `fd` on it, as send(2) answers.
+fn send_with_fd(sock: RawFd, data: &[u8], fd: RawFd) -> isize {
+    let mut iov = libc::iovec { iov_base: data.as_ptr().cast_mut().cast(), iov_len: data.len() };
+    let mut control = [0u64; 8];
+    // SAFETY: one SCM_RIGHTS message in an aligned buffer with room for it; all of it lives across the call.
+    unsafe {
+        let mut msg: libc::msghdr = zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(4) as _;
+        ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
+        libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL)
+    }
+}
+
 fn recv_hello_reply(fd: RawFd) -> Option<(OcdcHeader, Vec<u8>, OwnedFd)> {
     let mut head = [0u8; OCDC_HEADER_LEN];
     let mut got = 0usize;
@@ -2654,7 +2679,7 @@ struct LinkIo {
     dead: AtomicBool,
     // Owned packets and their partial-write offsets. Keep raw frames in the
     // strip workers' original allocation all the way to send(2).
-    tx: Mutex<VecDeque<(Arc<Vec<u8>>, usize)>>,
+    tx: Mutex<VecDeque<(Arc<Vec<u8>>, usize, Option<OwnedFd>)>>,
     next_tag: AtomicU32,
     pending_opens: Mutex<HashMap<u32, Arc<(Mutex<PendingOpen>, Condvar)>>>,
     session_routes: Mutex<HashMap<u32, (bool, Arc<(Mutex<SessionShared>, Condvar)>)>>,
@@ -2662,12 +2687,17 @@ struct LinkIo {
 
 impl LinkIo {
     fn send(&self, bytes: impl Into<Arc<Vec<u8>>>) -> bool {
+        self.send_with(bytes.into(), None)
+    }
+
+    /// The same, with a descriptor on its first byte.
+    fn send_with(&self, bytes: Arc<Vec<u8>>, fd: Option<OwnedFd>) -> bool {
         if self.dead.load(Ordering::Acquire) {
             return false;
         }
         {
             let mut tx = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            tx.push_back((bytes.into(), 0));
+            tx.push_back((bytes, 0, fd));
         }
         wake_eventfd(self.wake.as_raw_fd());
         true
@@ -2791,10 +2821,13 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
         }
         if fds[1].revents & libc::POLLOUT != 0 {
             let mut tx = io.tx.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some((packet, offset)) = tx.front_mut() {
+            while let Some((packet, offset, fd)) = tx.front_mut() {
                 let slice = &packet[*offset..];
-                // SAFETY: nonblocking send on valid socket.
-                let n = unsafe { libc::send(sock_fd, slice.as_ptr().cast(), slice.len(), libc::MSG_NOSIGNAL) };
+                let n = match fd {
+                    // SAFETY: nonblocking send on valid socket.
+                    None => unsafe { libc::send(sock_fd, slice.as_ptr().cast(), slice.len(), libc::MSG_NOSIGNAL) },
+                    Some(fd) => send_with_fd(sock_fd, slice, fd.as_raw_fd()),
+                };
                 if n < 0 {
                     let kind = std::io::Error::last_os_error().kind();
                     if matches!(kind, std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
@@ -2807,6 +2840,7 @@ extern "C" fn io_thread_entry(arg: *mut c_void) -> *mut c_void {
                 if n == 0 {
                     break;
                 }
+                *fd = None; // it went with the first byte
                 *offset += n as usize;
                 if *offset == packet.len() {
                     tx.pop_front();
@@ -3176,6 +3210,8 @@ struct EncodeWorkerArg {
     coded_w: u32,
     coded_h: u32,
     output_sample_bytes: usize,
+    /// the host takes frames in shared memory
+    share_frames: bool,
     host_session: u32,
     shared: Arc<(Mutex<SessionShared>, Condvar)>,
     queue: Arc<Mutex<GuestQueue>>,
@@ -3364,7 +3400,12 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let raw_size = (arg.coded_w as usize) * (arg.coded_h as usize) * 3 / 2 * arg.output_sample_bytes;
     let header =
         OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
-    let mut packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
+    // Frames go in shared memory where they can, through the socket in `packet` otherwise.
+    let mut frames = arg.share_frames.then(|| frames::FramePool::new(raw_size)).flatten().and_then(|(pool, fd)| {
+        let hello = ocdc_message(MSG_ENC_FRAMES, arg.host_session, &pool.describe());
+        arg.io.send_with(Arc::new(hello), Some(fd)).then_some(pool)
+    });
+    let mut packet = Arc::new(Vec::new());
     let mut last_pts_us = None;
     let mut last_frame_at: Option<Instant> = None;
     let mut bitrate = arg.controls.bitrate;
@@ -3452,13 +3493,10 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 };
                 // Reuse the previous packet once the nonblocking writer has finished.
                 // If it is still in flight, allocate a fresh one without cloning its pixels.
-                if Arc::get_mut(&mut packet).is_none() {
+                let slot = frames.as_ref().and_then(frames::FramePool::take);
+                if slot.is_none() && Arc::get_mut(&mut packet).is_none_or(|p| p.is_empty()) {
                     packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
                 }
-                let bytes = Arc::get_mut(&mut packet).unwrap();
-                bytes[..OCDC_HEADER_LEN].copy_from_slice(&header);
-                let pack_buf = &mut bytes[OCDC_HEADER_LEN..];
-                pack_buf[0..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
                 let restore = item.restore && pending_restore.is_none();
                 // VideoToolbox gives an exact number of pictures, which can
                 // change mid-stream and need not be a whole second.
@@ -3466,17 +3504,25 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     && item.sync_interval != u32::MAX
                     && since_sync >= item.sync_interval;
                 let flags = u32::from(item.force_key || request_sync || restore || due);
-                pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
+                let pixels = match (slot, &mut frames) {
+                    (Some(slot), Some(frames)) => &mut frames.frame(slot)[..raw_size],
+                    _ => {
+                        let bytes = Arc::get_mut(&mut packet).unwrap();
+                        bytes[..OCDC_HEADER_LEN].copy_from_slice(&header);
+                        let (head, pixels) = bytes[OCDC_HEADER_LEN..].split_at_mut(12);
+                        head[..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
+                        head[8..].copy_from_slice(&flags.to_le_bytes());
+                        pixels
+                    }
+                };
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
                     if arg.codec == FTVC {
                         // SAFETY: with_surface holds the existing, read-locked
                         // IOSurface until all strips have finished packing it.
-                        return unsafe {
-                            display::pack_surface(&mut pack_buf[12..], arg.width, arg.height, layout, base)
-                        };
+                        return unsafe { display::pack_surface(pixels, arg.width, arg.height, layout, base) };
                     }
                     copy_surface_to_encoder(
-                        &mut pack_buf[12..],
+                        pixels,
                         arg.output_sample_bytes,
                         arg.coded_w,
                         arg.coded_h,
@@ -3489,7 +3535,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     )
                 })
                 .unwrap_or(false);
+                let give_back = || {
+                    if let (Some(slot), Some(frames)) = (slot, &frames) {
+                        frames.give_back(slot);
+                    }
+                };
                 if !copied {
+                    give_back();
                     failed += 1;
                     emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
                     continue;
@@ -3500,13 +3552,24 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 }
                 if item.bitrate != 0 && item.bitrate != bitrate {
                     if !arg.io.send(ocdc_message(MSG_ENC_SET_BITRATE, arg.host_session, &item.bitrate.to_le_bytes())) {
+                        give_back();
                         failed += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_ENCODER_MALFUNCTION));
                         continue;
                     }
                     bitrate = item.bitrate;
                 }
-                if arg.io.send(packet.clone()) {
+                let sent = match slot {
+                    Some(slot) => {
+                        let mut at = [0u8; 16];
+                        at[..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
+                        at[8..12].copy_from_slice(&flags.to_le_bytes());
+                        at[12..].copy_from_slice(&slot.to_le_bytes());
+                        arg.io.send(ocdc_message(MSG_ENC_FEED_AT, arg.host_session, &at))
+                    }
+                    None => arg.io.send(packet.clone()),
+                };
+                if sent {
                     since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
@@ -3705,6 +3768,7 @@ struct Client {
     queue: Arc<Mutex<GuestQueue>>,
     decode_codecs: u32,
     encode_codecs: u32,
+    share_frames: bool,
     avconferenced: bool,
     display_avc: bool,
     backend_name: String,
@@ -3773,6 +3837,7 @@ impl Client {
             queue: Arc::new(Mutex::new(GuestQueue { queue_addr: 0, notify_port: 0 })),
             decode_codecs,
             encode_codecs,
+            share_frames: head.flags & FLAG_SHARED_FRAMES != 0,
             avconferenced: sender == c"/usr/libexec/avconferenced",
             display_avc: display::allowed(sender, crate::identity::phone(), encode_codecs),
             backend_name,
@@ -4650,6 +4715,7 @@ impl Client {
             coded_w,
             coded_h,
             output_sample_bytes: s.output_sample_bytes,
+            share_frames: self.share_frames && !tiles,
             host_session,
             shared: s.shared.clone(),
             queue: self.queue.clone(),
@@ -6188,13 +6254,22 @@ mod tests {
 
     #[test]
     fn airplayd_ftvc_uses_avc_and_keeps_source_timing_through_the_codec_socket() {
+        airplayd_ftvc(false);
+    }
+
+    #[test]
+    fn frames_go_in_shared_memory_once_the_host_has_mapped_it() {
+        airplayd_ftvc(true);
+    }
+
+    fn airplayd_ftvc(in_place: bool) {
         let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let path = temp_sock_path("ftvc");
         let listener = UnixListener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             let (socket, _) = listener.accept().unwrap();
             let fd = socket.as_raw_fd();
-            mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, 1);
+            mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, if in_place { 1 | FLAG_SHARED_FRAMES } else { 1 });
             let (h, open) = recv_ocdc(fd).unwrap();
             assert_eq!(h.kind, MSG_ENC_OPEN);
             let fields: Vec<_> = open.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
@@ -6203,9 +6278,39 @@ mod tests {
             reply[..4].copy_from_slice(&h.session.to_le_bytes());
             assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 37, &reply)));
             let mut prev_pts = 0i64;
+            let word = |at: *mut u8, index: usize| {
+                // SAFETY: a state word of the mapping below, which the process keeps.
+                unsafe { &*at.add(64 * index).cast::<AtomicU32>() }
+            };
+            let shared = in_place.then(|| {
+                let (h, said, memory) = recv_hello_reply(fd).unwrap();
+                assert_eq!((h.kind, h.session), (MSG_ENC_FRAMES, 37));
+                let size = u64::from_le_bytes(said[..8].try_into().unwrap()) as usize;
+                let slot = u64::from_le_bytes(said[8..].try_into().unwrap()) as usize;
+                let (rw, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
+                // SAFETY: a new mapping of the guest's memfd.
+                let at = unsafe { libc::mmap(ptr::null_mut(), size, rw, flags, memory.as_raw_fd(), 0) };
+                assert_ne!(at, libc::MAP_FAILED);
+                word(at.cast(), 0).store(1, Ordering::Release);
+                (at.cast::<u8>(), slot)
+            });
             for id in 1..=3 {
-                let (h, frame) = recv_ocdc(fd).unwrap();
-                assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 37));
+                let (h, mut frame) = recv_ocdc(fd).unwrap();
+                // The first frame may have been packed before the memory was mapped here.
+                assert!(h.kind == MSG_ENC_FEED_AT || !in_place || id == 1);
+                if let (MSG_ENC_FEED_AT, Some((at, slot))) = (h.kind, shared) {
+                    let index = u32::from_le_bytes(frame[12..].try_into().unwrap()) as usize;
+                    assert_eq!(index, 0, "the lowest slot is free again each time");
+                    assert_eq!(word(at, 1).load(Ordering::Acquire), 1);
+                    frame.truncate(12);
+                    // SAFETY: the slot's pixels, inside the mapping.
+                    let pixels = unsafe { std::slice::from_raw_parts(at.add(4096 + index * slot), 128 * 128 * 3 / 2) };
+                    frame.extend_from_slice(pixels);
+                    word(at, 1).store(0, Ordering::Release);
+                } else {
+                    assert_eq!(h.kind, MSG_ENC_FEED);
+                }
+                assert_eq!(h.session, 37);
                 let host_pts = i64::from_le_bytes(frame[..8].try_into().unwrap());
                 if id == 1 {
                     assert_eq!(host_pts, 33_333);

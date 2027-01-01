@@ -59,6 +59,11 @@ pub const DEC_MSG_FORMAT: u32 = 17;
 pub const DEC_MSG_FRAME: u32 = 18;
 /// device -> helper: session, a = target bitrate in bits/sec (dynamic mid-stream `AMediaCodec_setParameters`)
 pub const ENC_MSG_SET_BITRATE: u32 = 19;
+/// device -> helper: session, pts = the size of the frames' memfd (SCM_RIGHTS on this header), a = a slot's size
+/// ([`crate::frames`]). No answer: the helper says in the memory that it mapped it. An older helper ignores both.
+pub const ENC_MSG_FRAMES: u32 = 20;
+/// device -> helper: [`ENC_MSG_FEED`] with the frame in slot b of that memory, no payload
+pub const ENC_MSG_FEED_AT: u32 = 21;
 
 /// Payload of `ENC_MSG_OPEN` (24 bytes; older 4-byte payloads carrying only `input` still decode with default config).
 #[repr(C)]

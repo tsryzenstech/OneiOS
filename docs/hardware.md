@@ -7436,6 +7436,16 @@ warm open took 220 to 390 ms to its acknowledgement and 130 to 150 ms more to th
 and so does the closing before it. `ikernel-camera-warm=0` closes at once. Proof on the phone: `camera 0 stays open at
 30-30 fps (paused N ms)` instead of `hal: opening cam 0`.
 
+**Raw video frames reach the encoder without the sockets.** The guest's worker packs each frame for the encoder on
+several threads, and the packed frame then went through two sockets to `oneios-encoder`: six copies, each on one
+thread, 75 MB per frame at 3840x2160 NV12 (2.2 GB/s at 30 fps) and 19 MB at 1920x1080. Each encode session of 640x360
+and up now has a sealed memfd of three slots ([runtime/bridges/encoder/frames.rs](../runtime/bridges/encoder/frames.rs)),
+which the guest makes and packs into, and which the helper hands to MediaCodec. The helper's copy into MediaCodec's own
+buffer now runs on several threads too. Estimate at 5 to 8 GB/s per thread: 9 to 15 ms less per frame at 3840x2160 and 2 to
+4 ms at 1920x1080, and a quarter to a half of one core less at 4K30. A frame goes through the socket as before while no slot
+is free or the helper could not map the memory. `ikernel-encoder-frames=0` turns it off. Proof on the phone: `codec: session
+N closed: encode HEVC ... fed F (P in place)`, with P close to F.
+
 ### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
 
 - **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**

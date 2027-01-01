@@ -20,6 +20,7 @@ pub mod decode_ndk;
 pub mod decoder;
 pub mod encctl;
 pub mod encctl_decode;
+pub mod frames;
 pub mod helper;
 pub mod link;
 pub mod media_device;

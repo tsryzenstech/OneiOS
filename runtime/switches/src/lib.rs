@@ -666,6 +666,18 @@ pub const SWITCHES: &[Switch] = &[
         part: "ikernel",
         line: false,
         ..text(
+            conf("ikernel-encoder-frames", BOOL, "1", None),
+            "iKernel",
+            "Share video frames with the encoder",
+            "1: the encoder reads each raw video frame where iOS's process wrote it. \
+             0: every frame is copied through two sockets.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
             conf("ikernel-camera-warm", BOOL, "1", None),
             "iKernel",
             "Keep the camera ready for a mode change",

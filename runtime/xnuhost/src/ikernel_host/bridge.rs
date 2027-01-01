@@ -96,6 +96,8 @@ pub struct Paths {
     pub camera_ring: bool,
     /// A closed camera stays configured for a moment (`ikernel-camera-warm`)
     pub camera_warm: bool,
+    /// Raw frames reach the encoder helper in shared memory (`ikernel-encoder-frames`)
+    pub encoder_frames: bool,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
     pub bt_socket: String,
     /// Host-served brightness & ALS socket (`<scratch>/brightness.sock`, empty to disable in tests)
@@ -174,6 +176,7 @@ impl Default for Paths {
             camera_fused_zoom: false,
             camera_ring: true,
             camera_warm: true,
+            encoder_frames: true,
             bt_socket: String::new(),
             brightness_socket: String::new(),
             gnss_socket: String::new(),
@@ -532,6 +535,7 @@ impl Bridge {
                 helper,
                 codecs: if oneencoder::switches::decoder() { oneencoder::switches::decoder_codecs() } else { 0 },
                 sim,
+                shared_frames: self.paths.encoder_frames,
                 ..CodecConfig::default()
             });
         }

@@ -885,6 +885,7 @@ pub fn main(config: &Config) -> i32 {
         camera_fused_zoom: s.camera_fused_zoom_on(&model),
         camera_ring: s.camera_ring,
         camera_warm: s.camera_warm,
+        encoder_frames: s.encoder_frames,
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
         gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },

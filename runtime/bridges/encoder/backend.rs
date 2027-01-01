@@ -162,6 +162,15 @@ pub trait Session: Send {
     /// with two bytes a sample); pts in microseconds; `force_key` asks for an IDR. The backend copies what it needs:
     /// the caller may reuse the buffer at once. An errno on failure.
     fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32>;
+    /// Takes the memory its frames will be in ([`crate::frames`]: `size` bytes, slots of `slot`). False: they come
+    /// through [`Session::feed`] alone.
+    fn share_frames(&mut self, _fd: std::os::fd::OwnedFd, _size: u64, _slot: u64) -> bool {
+        false
+    }
+    /// [`Session::feed`] of the frame in that memory's slot `index`, which its maker has again once it was read.
+    fn feed_shared(&mut self, _index: u32, _pts_us: i64, _force_key: bool) -> Result<(), i32> {
+        Err(libc::ENOTSUP)
+    }
     /// Asks the backend to finish every frame fed so far (end of stream).
     fn drain(&mut self) -> Result<(), i32>;
     /// One coded access unit, Annex-B (start codes), into `buf`, or an errno.
