@@ -7396,6 +7396,16 @@ play back the saved file and switch front and back. Compare the selected
 guest format, the host's starting role, dimensions and rate, and the
 streaming acknowledgement. Check telephoto stills separately.
 
+### Camera delay (2027-01-01; host-tested, not booted)
+
+**The viewfinder's frame times.** The guest's pump (`patch_camera_provider`) took the arrival of the first frame as
+the zero of all later frame times. The first frame waits for the graph to start, so every later frame was stamped in
+the future, and the viewfinder's image queue holds a frame back until its time. iOS's own
+`FigCaptureFrameRateMonitor` lines of 2026-12-31 show it for the front camera at 3840x2160: average latency -62, then
+-112, then -128 to -133 ms. [userland/ikernel-camera/frames.inc](../userland/ikernel-camera/frames.inc) now takes the
+offset between the HAL's clock and iOS's from the frame that came through fastest. A correction is caught up with at
+twice the frame rate at most, so a recording keeps rising times. Proof on the phone: the same lines are at or above 0.
+
 ### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
 
 - **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**

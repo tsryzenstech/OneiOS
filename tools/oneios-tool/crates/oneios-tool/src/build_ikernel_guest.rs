@@ -302,6 +302,8 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             include_str!("../../../../../userland/ikernel-camera/dng.inc"),
             "\n",
             include_str!("../../../../../userland/ikernel-camera/system_raw.inc"),
+            "\n",
+            include_str!("../../../../../userland/ikernel-camera/frames.inc"),
             "\nstatic void oneios_release_sensor_frame(uint8_t **data) { free(*data); }\n",
             "\n",
             "#define ONEIOS_ROLE_WIDE 1u\n",
@@ -1388,9 +1390,7 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "    dispatch_once(&stillQueueOnce, ^{\n",
             "      stillQueue = dispatch_queue_create(\"oneios.camera.still\", DISPATCH_QUEUE_SERIAL);\n",
             "    });\n",
-            "    int64_t first = 0;\n",
-            "    CMTime base = kCMTimeInvalid;\n",
-            "    CMTime lastPts[2] = {kCMTimeInvalid, kCMTimeInvalid};\n",
+            "    struct oneios_frame_clock frameClock = {0};\n",
             "    NSDictionary *crop[2] = {nil, nil};\n",
             "    float cropZoom[2] = {0, 0};\n",
             "    uint32_t captureID = 0;\n",
@@ -1476,18 +1476,8 @@ static int oneios_start_session(CFTypeRef stream, uint64_t restart) {
             "        }\n",
             "        int64_t ts = 0;\n",
             "        memcpy(&ts, buf, sizeof(ts));\n",
-            "        if (!first && ts > 0) {\n",
-            "          first = ts;\n",
-            "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-            "        } else if (!CMTIME_IS_VALID(base)) {\n",
-            "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-            "        }\n",
-            "        int64_t deltaNs = (first && ts >= first) ? (ts - first) : 0;\n",
-            "        CMTime pts = CMTimeAdd(base, CMTimeMake(deltaNs, 1000000000));\n",
-            "        if (CMTIME_IS_VALID(lastPts[tag]) && CMTimeCompare(pts, lastPts[tag]) <= 0) {\n",
-            "          pts = CMTimeAdd(lastPts[tag], CMTimeMake(1, 1000000000));\n",
-            "        }\n",
-            "        lastPts[tag] = pts;\n",
+            "        int64_t arrived = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n",
+            "        CMTime pts = CMTimeMake(oneios_frame_pts(&frameClock, tag, ts, arrived), 1000000000);\n",
             "        NSDictionary *limits = captureLimits;\n",
             "        if (tag == 0) {\n",
             "          if (cameraEncoderStarting()) {\n",
@@ -5985,13 +5975,12 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
     }
 
     #[cfg(unix)]
-    #[test]
-    fn camera_provider_renders_calibrated_bayer() {
+    fn run_camera_c_test(source: &str) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../userland/ikernel-camera");
-        let exe = std::env::temp_dir().join(format!("oneios-raw-render-{}", std::process::id()));
+        let exe = std::env::temp_dir().join(format!("oneios-{source}-{}", std::process::id()));
         let output = std::process::Command::new("clang")
             .current_dir(dir)
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "raw_test.c", "-lm", "-o"])
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", source, "-lm", "-o"])
             .arg(&exe)
             .output()
             .unwrap();
@@ -5999,6 +5988,18 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         let status = std::process::Command::new(&exe).status().unwrap();
         let _ = fs::remove_file(exe);
         assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_renders_calibrated_bayer() {
+        run_camera_c_test("raw_test.c");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn camera_provider_times_frames_by_the_fastest_one() {
+        run_camera_c_test("frames_test.c");
     }
 
     #[cfg(target_os = "macos")]
@@ -6711,7 +6712,7 @@ int main(void) {
             "ONEIOS_OP_RESET_CONTROLS",
             "oneios_replay_controls",
             "oneios.camera.still",
-            "lastPts[tag]",
+            "oneios_frame_pts(&frameClock, tag, ts, arrived)",
             "oneios_pick_stream_format",
             "oneios_update_outputs(base, (NSDictionary *)v)",
             "oneios_select_format_locked(state, wanted, &retired)",
