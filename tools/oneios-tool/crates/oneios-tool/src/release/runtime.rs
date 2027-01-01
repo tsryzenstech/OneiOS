@@ -173,7 +173,7 @@ fn sha(path: &Path) -> Result<String, String> {
 
 fn untar(lane: &mut Lane, archive: &Path, dest: &Path) -> Result<(), String> {
     mkdir(dest)?;
-    lane.run(lane.exec("tar", &["--use-compress-program", "zstd", "-xf"]).arg(archive).arg("-C").arg(dest))
+    lane.run(lane.exec("tar", &["--use-compress-program", "zstd -d", "-xf"]).arg(archive).arg("-C").arg(dest))
 }
 
 fn packages(dir: &Path) -> Vec<PathBuf> {
@@ -681,7 +681,7 @@ fn check_package(lane: &mut Lane, args: &Args, gunyah: &Path, loaders_enabled: b
     let out = lane.ctx.out.clone();
     let archive = lane.ctx.files.join(format!("oneios-runtime-{}-arm64.tar.zst", lane.ctx.version));
     let unpacked = out.join("runtime-unpacked");
-    let members = lane.capture(lane.exec("tar", &["--use-compress-program", "zstd", "-tf"]).arg(&archive))?;
+    let members = lane.capture(lane.exec("tar", &["--use-compress-program", "zstd -d", "-tf"]).arg(&archive))?;
     if members.lines().next() != Some("runtime.json") {
         return Err("runtime.json is not the first member".into());
     }

@@ -122,7 +122,7 @@ fn unpack(root: &Path, archive: &Path) -> Result<Base> {
     fs::create_dir_all(&stage).map_err(|e| error(&stage, e))?;
     let tar = |args: &[&str]| {
         let mut command = Command::new("tar");
-        command.args(["--use-compress-program", "zstd"]).args(args).arg(&archive);
+        command.args(["--use-compress-program", "zstd -d"]).args(args).arg(&archive);
         command
     };
     let members = super::checked_output(&mut tar(&["-tf"]))?;
