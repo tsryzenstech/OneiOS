@@ -4,6 +4,10 @@
 //! begins (iDroid #3668): no frame exists yet, so no frame hint speaks for it. Only the deadline crosses processes;
 //! SpringBoard places its own thread. The slow cores are left out of the thread's own affinity, inside whatever
 //! cpuset and frequency limits the thermal code set, for 80 ms at most, and the thread gets its cores back then.
+//!
+//! Opening an app (`app-open`): the transition is laid out after the finger is up, on the same thread, and frames of
+//! the touch itself say nothing about it. So the end of a touch opens a window of 300 ms and the spawn of an app one of
+//! a second, which the compositor's frames do not end.
 //! Explicit --p-cores / --e-cores lists can also narrow a program's inherited set at exec (iDroid #3886).
 
 mod programs;
@@ -15,19 +19,78 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::features::{self, Feature};
 use crate::shm;
 
 const kLimitMs: u32 = 80;
+/// After a finger is up: the work before the first frame of a transition (no frame for 226 to 261 ms in the four
+/// launches measured on 2026-12-31).
+const kLiftMs: u32 = 300;
+/// After the spawn of an app: its opening animation and the first scene updates.
+const kOpenMs: u32 = 1000;
 pub const kSpringBoard: &[u8] = b"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
 
-/// The end of the current request in monotonic milliseconds, 0 without one. In the shared arena; null when off.
-static UNTIL: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
+/// The current request, in the shared arena; null when off.
+static REQUEST: AtomicPtr<Request> = AtomicPtr::new(core::ptr::null_mut());
 static FAST: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
 static POLICY: OnceLock<programs::Policy> = OnceLock::new();
 
-fn until() -> Option<&'static AtomicU32> {
-    // SAFETY: null, or a word of the arena, which is never freed.
-    unsafe { UNTIL.load(Ordering::Acquire).as_ref() }
+/// Times in monotonic milliseconds, 0 for none.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Request {
+    /// The end of the request: the word the watcher sleeps on.
+    until: AtomicU32,
+    /// A frame of the compositor does not end the request before this.
+    hold: AtomicU32,
+    /// An app was spawned in this request.
+    app: AtomicU32,
+}
+
+impl Request {
+    fn wake(&self) {
+        shm::futex_wake_all(&self.until);
+    }
+
+    /// A finger went down: until the compositor's next frame, without shortening a transition under way.
+    fn touch(&self, now: u32) {
+        if remaining(self.hold.load(Ordering::SeqCst), now) < kLimitMs {
+            self.until.store(now.wrapping_add(kLimitMs).max(1), Ordering::SeqCst);
+            self.wake();
+        }
+    }
+
+    /// A transition begins: `ms` from now whatever the compositor draws, or longer if an earlier one says so.
+    fn open(&self, ms: u32, now: u32) {
+        if remaining(self.hold.load(Ordering::SeqCst), now) < ms {
+            let end = now.wrapping_add(ms).max(1);
+            self.hold.store(end, Ordering::SeqCst);
+            self.until.store(end, Ordering::SeqCst);
+            self.wake();
+        }
+    }
+
+    /// A frame began. Called for each one: no clock is read while there is no request.
+    fn frame(&self, now: impl FnOnce() -> u32) {
+        if self.until.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let hold = self.hold.load(Ordering::SeqCst);
+        if hold == 0 || remaining(hold, now()) == 0 {
+            self.end();
+        }
+    }
+
+    fn end(&self) {
+        if self.until.load(Ordering::SeqCst) != 0 && self.until.swap(0, Ordering::SeqCst) != 0 {
+            self.wake();
+        }
+    }
+}
+
+fn request() -> Option<&'static Request> {
+    // SAFETY: null, or a block of the arena, which is never freed.
+    unsafe { REQUEST.load(Ordering::Acquire).as_ref() }
 }
 
 fn now_ms() -> u32 {
@@ -41,7 +104,7 @@ fn now_ms() -> u32 {
 
 fn remaining(end: u32, now: u32) -> u32 {
     let left = end.wrapping_sub(now); // the milliseconds wrap
-    if end != 0 && left <= kLimitMs {
+    if end != 0 && left <= kOpenMs {
         left
     } else {
         0
@@ -109,7 +172,7 @@ fn read_policies(root: &Path, frequency: &str, configured: Option<usize>) -> Vec
 
 /// Called in the first process, with the arena mapped.
 pub fn init(programs: Programs) {
-    let home = crate::features::on(crate::features::Feature::HomeCores);
+    let home = features::on(Feature::HomeCores);
     let configured = programs.configured();
     if !home && configured.is_none() {
         return;
@@ -117,7 +180,7 @@ pub fn init(programs: Programs) {
     let root = Path::new("/sys/devices/system/cpu");
     let policies = read_policies(root, "cpuinfo_max_freq", configured);
     if home && FAST.get_or_init(|| fast_of(&policies)).is_some() {
-        UNTIL.store(shm::make::<AtomicU32>(1), Ordering::Release);
+        REQUEST.store(shm::make::<Request>(1), Ordering::Release);
     }
     if let Some(n) = configured {
         if let Some(policy) = programs.detect(root, n, &policies) {
@@ -128,17 +191,33 @@ pub fn init(programs: Programs) {
 
 /// The first finger went down.
 pub fn begin() {
-    if let Some(until) = until() {
-        until.store(now_ms().wrapping_add(kLimitMs).max(1), Ordering::SeqCst);
-        shm::futex_wake_all(until);
+    if let Some(r) = request() {
+        r.touch(now_ms());
     }
 }
 
-/// The finger went up, or the compositor begins a frame.
-pub fn end() {
-    let Some(until) = until() else { return };
-    if until.load(Ordering::SeqCst) != 0 && until.swap(0, Ordering::SeqCst) != 0 {
-        shm::futex_wake_all(until);
+/// The finger went up: what a tap or a swipe opens is laid out now.
+pub fn lifted() {
+    let Some(r) = request() else { return };
+    if features::on(Feature::AppOpen) {
+        r.open(kLiftMs, now_ms());
+    } else {
+        r.end();
+    }
+}
+
+/// The process of an app is about to be made (any process).
+pub fn app_spawned() {
+    if let Some(r) = request().filter(|_| features::on(Feature::AppOpen)) {
+        r.app.store(1, Ordering::SeqCst);
+        r.open(kOpenMs, now_ms());
+    }
+}
+
+/// The compositor begins a frame.
+pub fn frame_begun() {
+    if let Some(r) = request() {
+        r.frame(now_ms);
     }
 }
 
@@ -310,6 +389,8 @@ pub struct CloneGuard {
     held: MutexGuard<'static, Placements>,
     pid: libc::pid_t,
     main: bool,
+    /// SpringBoard's main thread was on its faster cores.
+    home: bool,
 }
 impl Drop for CloneGuard {
     fn drop(&mut self) {
@@ -317,12 +398,18 @@ impl Drop for CloneGuard {
         if unsafe { libc::getpid() } != self.pid {
             self.held.launch = None;
             LAUNCH_PID.store(0, Ordering::Release);
-        } else if self.main
-            && self.held.launch.is_some()
-            && launch_left(LAUNCH_END.load(Ordering::Acquire), now_ms()) != 0
-        {
+            return;
+        }
+        if self.main && self.held.launch.is_some() && launch_left(LAUNCH_END.load(Ordering::Acquire), now_ms()) != 0 {
             if let (Some(launch), Some(Some(fast))) = (self.held.launch.as_mut(), FAST.get()) {
                 launch.place(fast);
+            }
+        }
+        if self.home {
+            if let (Some(home), Some(Some(fast)), Some(r)) = (self.held.home.as_mut(), FAST.get(), request()) {
+                if remaining(r.until.load(Ordering::SeqCst), now_ms()) != 0 {
+                    home.place(fast);
+                }
             }
         }
     }
@@ -346,20 +433,22 @@ fn guard_clone(fork: bool) -> Option<CloneGuard> {
     let owner = OWNER.load(Ordering::Acquire) == pid as u32;
     let launching = LAUNCH_PID.load(Ordering::Acquire) == pid as u32;
     let main = (owner || launching) && pid == tid;
-    let guard_fork = fork && (owner || until().is_some() || POLICY.get().is_some());
+    let guard_fork = fork && (owner || request().is_some() || POLICY.get().is_some());
     if !main && !guard_fork {
         return None;
     }
     let mut p = placement();
+    let mut home = false;
     if main {
         if let Some(p) = &mut p.home {
+            home = p.placed.is_some();
             p.restore();
         }
         if let Some(p) = &mut p.launch {
             p.restore();
         }
     }
-    Some(CloneGuard { held: p, pid, main })
+    Some(CloneGuard { held: p, pid, main, home })
 }
 
 impl Placements {
@@ -402,7 +491,7 @@ pub fn on_exec(path: &[u8]) {
         finish_launch(&mut placement());
     }
     let policy = POLICY.get();
-    let home = until().is_some();
+    let home = request().is_some();
     if !home && policy.is_none() {
         return;
     }
@@ -437,37 +526,63 @@ pub fn on_exec(path: &[u8]) {
 }
 
 extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
-    if let (Some(until), Some(Some(fast))) = (until(), FAST.get()) {
+    if let (Some(r), Some(Some(fast))) = (request(), FAST.get()) {
         loop {
-            watch_once(until, fast);
+            watch_once(r, fast);
         }
     }
     core::ptr::null_mut()
 }
 
-/// Sleeps until a touch, places the thread, and gives its cores back at the end of the request or its 80 ms.
-fn watch_once(until: &AtomicU32, fast: &libc::cpu_set_t) {
-    let end = until.load(Ordering::SeqCst);
+/// The milliseconds a thread has run and has waited for a core (`schedstat`).
+fn ran_and_waited(stat: &str) -> Option<(u64, u64)> {
+    let mut ns = stat.split_ascii_whitespace().map(|w| w.parse::<u64>());
+    Some((ns.next()?.ok()? / 1_000_000, ns.next()?.ok()? / 1_000_000))
+}
+
+fn times(tid: libc::pid_t) -> Option<(u64, u64)> {
+    ran_and_waited(&std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?)
+}
+
+/// Sleeps until a request, places the thread, and gives its cores back at the end of the request or of its time. A
+/// request that is made longer meanwhile keeps the thread where it is.
+fn watch_once(r: &Request, fast: &libc::cpu_set_t) {
+    let until = &r.until;
+    let mut end = until.load(Ordering::SeqCst);
     if end == 0 {
         shm::wait(until, 0, -1, None);
         return;
     }
+    let start = now_ms();
+    let mut began = None;
     if let Some(p) = placement().home.as_mut() {
-        if remaining(end, now_ms()) != 0 && until.load(Ordering::SeqCst) == end {
+        if remaining(end, now_ms()) != 0 && until.load(Ordering::SeqCst) != 0 {
             p.place(fast);
+            began = p.placed.and_then(|_| times(p.main));
         }
     }
-    while until.load(Ordering::SeqCst) == end {
+    while end != 0 {
         let left = remaining(end, now_ms());
-        if left == 0 {
+        if left != 0 {
+            shm::wait(until, end, i64::from(left) * 1_000_000, None);
+        } else if until.compare_exchange(end, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             break;
         }
-        shm::wait(until, end, i64::from(left) * 1_000_000, None);
+        end = until.load(Ordering::SeqCst);
     }
+    let took = now_ms().wrapping_sub(start);
+    let app = r.app.swap(0, Ordering::SeqCst) != 0;
     if let Some(p) = placement().home.as_mut() {
+        if let (true, Some(a), Some(b)) = (app, began, app.then(|| times(p.main)).flatten()) {
+            logf!(
+                "home-cores: app open: %u ms on the faster cores, the main thread ran %llu ms and waited %llu ms for a core",
+                took,
+                b.0.saturating_sub(a.0),
+                b.1.saturating_sub(a.1)
+            );
+        }
         p.restore();
     }
-    let _ = until.compare_exchange(end, 0, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -524,13 +639,13 @@ mod tests {
         p.launch = Some(Placement { main: 0, own, placed: None, enabled: true });
         LAUNCH_PID.store(std::process::id(), Ordering::Release);
         LAUNCH_END.store(now_ms().wrapping_add(LAUNCH_MS), Ordering::Release);
-        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true });
+        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true, home: false });
         assert!(same(&affinity(0).unwrap(), &fast));
         let mut p = placement();
         p.launch.as_mut().unwrap().restore();
         assert!(same(&affinity(0).unwrap(), &own));
         LAUNCH_END.store(now_ms().wrapping_sub(1), Ordering::Release);
-        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true });
+        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true, home: false });
         assert!(same(&affinity(0).unwrap(), &own));
         placement().launch.as_mut().unwrap().place(&fast);
         on_exec(b"/usr/bin/helper");
@@ -551,7 +666,73 @@ mod tests {
         assert_eq!(remaining(0, 5), 0);
         assert_eq!(remaining(10, u32::MAX - 9), 20);
         assert_eq!(remaining(100, 101), 0);
-        assert_eq!(remaining(1000, 100), 0);
+        assert_eq!(remaining(1000, 100), 900);
+        assert_eq!(remaining(100 + kOpenMs, 99), 0);
+    }
+
+    #[test]
+    fn the_times_of_a_thread() {
+        assert_eq!(ran_and_waited("124200000 1500000 77\n"), Some((124, 1)));
+        assert_eq!(ran_and_waited(""), None);
+        assert_eq!(ran_and_waited("5 x 1"), None);
+    }
+
+    #[test]
+    fn a_transition_outlives_the_compositors_frames() {
+        let r = Request::default();
+        let until = || r.until.load(Ordering::SeqCst);
+        r.frame(|| panic!("no clock without a request"));
+        // A touch alone ends with the next frame.
+        r.touch(5000);
+        assert_eq!(until(), 5000 + kLimitMs);
+        r.frame(|| panic!("nothing holds it"));
+        assert_eq!(until(), 0);
+        // The finger is up: frames go by, the window ends by its time.
+        r.open(kLiftMs, 6000);
+        r.frame(|| 6100);
+        assert_eq!(until(), 6000 + kLiftMs);
+        // The app is spawned inside it, and a later lift or touch does not shorten that.
+        r.open(kOpenMs, 6050);
+        r.open(kLiftMs, 6100);
+        r.touch(6200);
+        r.frame(|| 6900);
+        assert_eq!(until(), 6050 + kOpenMs);
+        r.frame(|| 6050 + kOpenMs);
+        assert_eq!(until(), 0);
+        // A touch near the end of a window lasts its own time.
+        r.open(kLiftMs, 8000);
+        r.touch(8000 + kLiftMs - 10);
+        assert_eq!(until(), 8000 + kLiftMs - 10 + kLimitMs);
+    }
+
+    #[test]
+    fn the_watcher_keeps_the_thread_through_a_longer_request() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        // SAFETY: gettid has no precondition.
+        let tid = unsafe { libc::gettid() };
+        let own = affinity(tid).unwrap();
+        // SAFETY: plain bits.
+        let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize).filter(|c| unsafe { libc::CPU_ISSET(*c, &own) }).collect();
+        if cpus.len() < 3 {
+            return;
+        }
+        let fast = set(&cpus[1..]);
+        placement().home = Some(Placement { main: tid, own, placed: None, enabled: true });
+        static R: Request = Request { until: AtomicU32::new(0), hold: AtomicU32::new(0), app: AtomicU32::new(0) };
+        R.open(60, now_ms());
+        let watcher = std::thread::spawn(move || watch_once(&R, &fast));
+        while !same(&affinity(tid).unwrap(), &fast) {
+            std::thread::yield_now();
+        }
+        let long = now_ms();
+        R.open(200, long);
+        watcher.join().unwrap();
+        assert!(now_ms().wrapping_sub(long) >= 199, "given back with the first request");
+        assert!(same(&affinity(tid).unwrap(), &own));
+        assert_eq!(R.until.load(Ordering::SeqCst), 0);
+        placement().home = None;
     }
 
     #[test]

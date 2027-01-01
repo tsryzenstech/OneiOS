@@ -169,7 +169,9 @@ the new app supplies a measured frame. Requests are rate limited to one per
 With HomeCores active, that app's main thread can use the faster cores in
 its current cpuset for up to 1.5 seconds. Clones and forked children retain
 the original mask. Explicit program affinity takes precedence. Disable
-this placement with `ikernel-features=-home-cores`. Thermal limits and
+this placement with `ikernel-features=-home-cores`. SpringBoard's main
+thread keeps the faster cores for 300 ms after a finger is up and for a
+second from an app's spawn (`-app-open` for the touch alone). Thermal limits and
 the return guard stay in effect. Host tests cover these paths. Cold start
 latency on a phone remains unmeasured.
 

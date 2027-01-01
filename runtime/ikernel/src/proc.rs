@@ -3576,6 +3576,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         result
     };
 
+    let app = classify_ui_sched_tier(effective_gpath.to_bytes()) == UiSchedTier::ForegroundApp;
+    if crate::loader::readahead::launch_app(effective_gpath.to_bytes(), app) {
+        crate::home_cores::app_spawned();
+    }
     let host = if setexec { 0 } else { fork_guest(pid) };
     if host < 0 {
         let e = errno();
