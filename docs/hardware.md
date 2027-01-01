@@ -6943,6 +6943,8 @@ How One UI's fingerprints stay out of it:
   gatekeeper's delete calls would take One UI's screen lock record with them, so the client does not have them.
 - An error, a lockout, an unknown finger or a dead HAL is never a match. Closing the session, or the death of the
   process, frees the sensor for One UI.
+- One program uses the sensor at a time (`lock` beside the record). An enrollment given up half way leaves no number
+  behind, unless the sensor kept the finger.
 
 The record and the password are in `/data/local/tmp/oneios/config/fingerprint`, readable by root only.
 
