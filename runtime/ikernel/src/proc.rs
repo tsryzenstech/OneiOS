@@ -897,7 +897,7 @@ const kFairPlayDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneio
 const kStoreDownloadEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=1";
 const kStoreDownloadOffEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=0";
 
-fn strip_cryptex_prefix(path: &[u8]) -> &[u8] {
+pub fn strip_cryptex_prefix(path: &[u8]) -> &[u8] {
     path.strip_prefix(b"/private/preboot/Cryptexes/OS")
         .or_else(|| path.strip_prefix(b"/System/Cryptexes/OS"))
         .unwrap_or(path)
