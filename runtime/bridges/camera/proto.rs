@@ -193,7 +193,13 @@ pub const PREVIEW_LENS_SHIFT: u32 = 12;
 pub const PREVIEW_LENS_MASK: u32 = 7;
 
 impl OcFrame {
-    /// Still capture request tag stored in `reserved[0]` (`0` for preview frames, non-zero for stills).
+    /// The sensor's mount, in degrees, of a preview frame. `orientation` is what is left to turn: less than the mount
+    /// when the helper has turned the picture already (`reserved[0]` degrees of it).
+    pub fn preview_mount(&self) -> u32 {
+        (self.orientation + self.reserved[0]) % 360
+    }
+
+    /// Still capture request tag stored in `reserved[0]` (on a preview frame: see [`OcFrame::preview_mount`]).
     /// Keeps `OcFrame`'s 64-byte C wire layout (`drivers/camera/oneios_camera_proto.h`) unchanged.
     pub fn still_tag(&self) -> u32 {
         self.reserved[0]

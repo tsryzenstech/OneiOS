@@ -7406,6 +7406,13 @@ the future, and the viewfinder's image queue holds a frame back until its time. 
 offset between the HAL's clock and iOS's from the frame that came through fastest. A correction is caught up with at
 twice the frame rate at most, so a recording keeps rising times. Proof on the phone: the same lines are at or above 0.
 
+**One copy out of the HAL buffer, turned on the way.** The helper's copy (`yuv_to_nv12`) started two to four threads
+for every frame, and xnuhost then turned each front picture by 180 degrees in a second pass over all of it. The copy
+now runs on a pool that stays (`cam-copy`), and turns the front camera's previews in the same pass when the reader asks
+(`START_FLAG_UPRIGHT`, sent by the native camera server only). The frame says what is left to turn (`orientation`) and
+how the sensor is mounted (`preview_mount()`), which metering goes by. Stills are turned as before. Proof on the
+phone: `streaming ... (sensor 270°, rotate 0° ...)` for the front camera.
+
 ### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
 
 - **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**

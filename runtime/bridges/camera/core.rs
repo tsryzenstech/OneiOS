@@ -2,7 +2,7 @@
 //! The camera helper's core: one back end, one running stream, its frames converted to NV12 straight into the ring.
 //! Also the test back end (a moving picture without a camera).
 use crate::cam_log;
-use crate::convert::{yuv_to_nv12, Yuv};
+use crate::convert::{yuv_to_nv12, yuv_to_nv12_turned, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
 #[cfg(test)]
@@ -438,6 +438,8 @@ struct StreamState {
     running: bool,
     role: Role,
     orientation: u32,
+    /// turn previews of a 270-degree sensor ([`crate::msg::START_FLAG_UPRIGHT`])
+    upright: bool,
     fps: u32,
     /// of the newest frame; goes on over a stop and start
     sequence: u64,
@@ -481,7 +483,9 @@ impl FrameSink for Stream {
                 return;
             }
             let slot = s.ring.begin();
-            yuv_to_nv12(picture, s.ring.picture(slot), w);
+            let turned = s.upright && s.orientation == 270;
+            yuv_to_nv12_turned(picture, s.ring.picture(slot), w, turned);
+            let degrees = if turned { 180 } else { 0 };
             s.sequence += 1;
             let frame = OcFrame {
                 magic: OC_FRAME_MAGIC,
@@ -493,9 +497,9 @@ impl FrameSink for Stream {
                 format: OC_FMT_NV12,
                 bytes: bytes as u32,
                 role: s.role as u32,
-                orientation: s.orientation,
+                orientation: s.orientation - degrees,
                 fps: s.fps,
-                reserved: [0, feedback],
+                reserved: [degrees, feedback],
                 ..Default::default()
             };
             s.ring.commit(slot, &frame);
@@ -684,6 +688,7 @@ impl Core {
             running: false,
             role: Role::None,
             orientation: 0,
+            upright: false,
             fps: 0,
             sequence: 0,
             still_sequence: 0,
@@ -716,6 +721,11 @@ impl Core {
     /// Registers a notification callback invoked when a still capture frame is committed to the ring's still lane.
     pub fn set_on_still(&self, note: Option<StillNote>) {
         *self.stream.on_still.lock().unwrap_or_else(PoisonError::into_inner) = note;
+    }
+
+    /// Whether previews of a 270-degree sensor are turned upright from now on.
+    pub fn set_upright(&self, upright: bool) {
+        self.stream.lock().upright = upright;
     }
 
     /// Lists the cameras and gives them their roles. The count, or the back end's errno.
@@ -1246,6 +1256,45 @@ mod tests {
 
     fn nap(ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn an_upright_front_preview_is_turned_once_and_says_so() {
+        struct One;
+        impl Backend for One {
+            fn name(&self) -> &'static str {
+                "test"
+            }
+            fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
+                TestBackend::default().list(max)
+            }
+            fn start(&mut self, _: &CamInfo, w: i32, h: i32, _: i32, _: i32, s: Arc<dyn FrameSink>) -> Result<(), i32> {
+                let (w, h) = (w as usize, h as usize);
+                let mut y = vec![1u8; w * h];
+                y[0] = 200;
+                let c = vec![128u8; w * h / 4];
+                s.frame(
+                    &Yuv { y: &y, cb: &c, cr: &c, y_stride: w, c_stride: w / 2, c_step: 1, width: w, height: h },
+                    7,
+                );
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        let mut core = Core::with_backend(Box::new(One), None, None).unwrap();
+        core.list().unwrap();
+        let ring = RingReader::attach(core.ring_fd().unwrap()).unwrap();
+        let (mut last, mut frame, mut picture) = (0, OcFrame::default(), vec![0u8; 640 * 480 * 3 / 2]);
+        for (role, upright, bright, orientation, mount) in
+            [("front", true, 640 * 480 - 1, 90, 270), ("front", false, 0, 270, 270), ("wide", true, 0, 90, 90)]
+        {
+            core.set_upright(upright);
+            core.start(core.find(role).unwrap(), 640, 480, 30).unwrap();
+            ring.read(&mut last, &mut frame, &mut picture).unwrap();
+            assert_eq!(picture.iter().position(|&v| v == 200), Some(bright), "{role} {upright}");
+            assert_eq!((frame.orientation, frame.preview_mount()), (orientation, mount), "{role} {upright}");
+            core.stop();
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! Picture conversion for the camera helper: Android's three-plane YUV 4:2:0 to NV12 (what the guest gets), NV12 to
 //! RGB and BGRA, and a PNG writer for camctl (stored blocks: no zlib on the phone side).
 use std::io::{self, Write};
+use std::sync::LazyLock;
+use xh_core::strips::Strips;
 
 /// A YUV 4:2:0 picture as Android gives it: three planes with their own strides. `c_step` is the distance between
 /// two samples of one chroma plane in a row (1 planar, 2 interleaved). The planes may overlap (NV12, NV21).
@@ -58,72 +60,106 @@ impl<'a> Yuv<'a> {
     }
 }
 
-fn copy_y_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usize, row_count: usize) {
+fn copy_y_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usize, row_count: usize, turned: bool) {
     let w = src.width;
     for local in 0..row_count {
-        let row = start_row + local;
+        let row = if turned { src.height - 1 - (start_row + local) } else { start_row + local };
         let from = &src.y[row * src.y_stride..][..w];
-        dst[local * dst_stride..][..w].copy_from_slice(from);
+        let to = &mut dst[local * dst_stride..][..w];
+        if turned {
+            for (d, &v) in to.iter_mut().zip(from.iter().rev()) {
+                *d = v;
+            }
+        } else {
+            to.copy_from_slice(from);
+        }
     }
 }
 
-fn copy_uv_rows(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, start_row: usize, row_count: usize, nv12: bool) {
+fn copy_uv_rows(
+    src: &Yuv<'_>,
+    dst: &mut [u8],
+    dst_stride: usize,
+    start_row: usize,
+    row_count: usize,
+    nv12: bool,
+    turned: bool,
+) {
     let (cw, ch) = (src.width.div_ceil(2), src.height.div_ceil(2));
     for local in 0..row_count {
-        let row = start_row + local;
+        let row = if turned { ch - 1 - (start_row + local) } else { start_row + local };
         let line = &mut dst[local * dst_stride..][..cw * 2];
         let at = row * src.c_stride;
         if nv12 && row + 1 < ch {
-            line.copy_from_slice(&src.cb[at..at + cw * 2]);
+            let from = &src.cb[at..at + cw * 2];
+            if turned {
+                // The CbCr pairs change places, not the two bytes of a pair.
+                for (d, &uv) in line.as_chunks_mut::<2>().0.iter_mut().zip(from.as_chunks::<2>().0.iter().rev()) {
+                    *d = uv;
+                }
+            } else {
+                line.copy_from_slice(from);
+            }
             continue;
         }
         let (cb, cr) = (&src.cb[at..], &src.cr[at..]);
-        for (x, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        for (i, pair) in line.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let x = if turned { cw - 1 - i } else { i };
             pair[0] = cb[x * src.c_step];
             pair[1] = cr[x * src.c_step];
         }
     }
 }
 
+/// The copy threads, for the process's lifetime: a preview frame must not start threads of its own.
+static COPY_STRIPS: LazyLock<Strips> = LazyLock::new(|| {
+    Strips::for_cpus("cam-copy", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).max(2))
+});
+
 /// Into `dst` as NV12 with rows `dst_stride` apart (`cam_yuv_to_nv12`). The padding of a wider stride is not written.
 /// Splits full frames (`height >= 64`) across parallel CPU row strips (never single-threaded on the camera hot path).
 pub fn yuv_to_nv12(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize) {
+    yuv_to_nv12_turned(src, dst, dst_stride, false);
+}
+
+/// [`yuv_to_nv12`], with the picture turned by 180 degrees in the same pass when `turned`. Both sides must be even
+/// for a turned picture, so that a chroma pair keeps its four luma samples.
+pub fn yuv_to_nv12_turned(src: &Yuv<'_>, dst: &mut [u8], dst_stride: usize, turned: bool) {
     let (w, h) = (src.width, src.height);
     let ch = h.div_ceil(2);
     if w == 0 || h == 0 {
         return;
     }
+    assert!(!turned || (w | h) & 1 == 0, "an odd picture cannot be turned");
     // Interleaved CbCr already (the usual gralloc layout): whole rows. The last sample of the last row of such a
     // plane may be one byte short of 2*cw, so that row is copied by samples.
     let nv12 = src.c_step == 2 && std::ptr::eq(src.cr.as_ptr(), src.cb.as_ptr().wrapping_add(1));
     let (dst_y, dst_uv) = dst.split_at_mut(dst_stride * h);
-    let workers = if h >= 64 && ch >= 32 {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4).min(ch)
-    } else {
-        1
-    };
-    if workers <= 1 {
-        copy_y_rows(src, dst_y, dst_stride, 0, h);
-        copy_uv_rows(src, dst_uv, dst_stride, 0, ch, nv12);
+    if h < 64 {
+        copy_y_rows(src, dst_y, dst_stride, 0, h, turned);
+        copy_uv_rows(src, dst_uv, dst_stride, 0, ch, nv12, turned);
         return;
     }
-    let uv_rows_per = ch.div_ceil(workers);
-    let y_chunk_bytes = uv_rows_per * 2 * dst_stride;
-    let uv_chunk_bytes = uv_rows_per * dst_stride;
-    let dst_uv_used = &mut dst_uv[..ch * dst_stride];
-    std::thread::scope(|scope| {
-        for (idx, (y_strip, uv_strip)) in
-            dst_y.chunks_mut(y_chunk_bytes).zip(dst_uv_used.chunks_mut(uv_chunk_bytes)).enumerate()
-        {
-            let start_uv = idx * uv_rows_per;
-            let uv_count = (ch - start_uv).min(uv_rows_per);
-            let start_y = start_uv * 2;
-            let y_count = (h - start_y).min(uv_rows_per * 2);
-            scope.spawn(move || {
-                copy_y_rows(src, y_strip, dst_stride, start_y, y_count);
-                copy_uv_rows(src, uv_strip, dst_stride, start_uv, uv_count, nv12);
-            });
-        }
+    let dst_uv = &mut dst_uv[..ch * dst_stride];
+    let (y_at, uv_at) = (dst_y.as_mut_ptr() as usize, dst_uv.as_mut_ptr() as usize);
+    COPY_STRIPS.run(ch, &|rows| {
+        let (start_y, end_y) = (rows.start * 2, (rows.end * 2).min(h));
+        // SAFETY: `run` hands out disjoint ranges of the chroma rows and returns when every one is done. Each range
+        // takes its own rows of `dst_uv` and the luma rows above them, both bounded by the slices above.
+        let (y, uv) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(
+                    (y_at as *mut u8).add(start_y * dst_stride),
+                    (end_y - start_y) * dst_stride,
+                ),
+                std::slice::from_raw_parts_mut(
+                    (uv_at as *mut u8).add(rows.start * dst_stride),
+                    rows.len() * dst_stride,
+                ),
+            )
+        };
+        copy_y_rows(src, y, dst_stride, start_y, end_y - start_y, turned);
+        copy_uv_rows(src, uv, dst_stride, rows.start, rows.len(), nv12, turned);
     });
 }
 
@@ -332,6 +368,37 @@ mod tests {
         let mut again = [0u8; W * H * 3 / 2];
         yuv_to_nv12(&nv21, &mut again, W);
         assert_eq!(out, again);
+    }
+
+    #[test]
+    fn a_turned_copy_is_the_copy_read_backwards() {
+        // 66 rows: the strips' path. 6 rows: the single one. Planar and interleaved chroma, with row padding.
+        for (w, h) in [(10usize, 66usize), (10, 6)] {
+            let stride = w + 6;
+            let y: Vec<u8> = (0..stride * h).map(|i| (i * 7 % 251) as u8).collect();
+            let c: Vec<u8> = (0..stride * h).map(|i| (i * 13 % 241) as u8).collect();
+            let interleaved = Yuv {
+                y: &y,
+                cb: &c[..stride * (h / 2 - 1) + w - 1],
+                cr: &c[1..stride * (h / 2 - 1) + w],
+                y_stride: stride,
+                c_stride: stride,
+                c_step: 2,
+                width: w,
+                height: h,
+            };
+            let planar = Yuv { cb: &c[..stride * h / 2], cr: &c[stride * h / 2..], c_step: 1, ..interleaved };
+            for picture in [interleaved, planar] {
+                let mut straight = vec![0u8; w * h * 3 / 2];
+                let mut turned = straight.clone();
+                yuv_to_nv12(&picture, &mut straight, w);
+                yuv_to_nv12_turned(&picture, &mut turned, w, true);
+                let (sy, suv) = straight.split_at(w * h);
+                let mut expected: Vec<u8> = sy.iter().rev().copied().collect();
+                expected.extend(suv.chunks(2).rev().flatten());
+                assert_eq!(turned, expected, "{w}x{h} step {}", picture.c_step);
+            }
+        }
     }
 
     #[test]

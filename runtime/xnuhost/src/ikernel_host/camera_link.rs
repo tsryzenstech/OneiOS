@@ -1741,6 +1741,7 @@ fn listen_camera(session: &HelperSession) -> Option<Arc<StreamNotify>> {
         wake_fd,
     });
     let notify_cb = notify.clone();
+    session.camera.set_upright(true);
     session.camera.listen(Some(Arc::new(move |ev| {
         match ev {
             Event::Frame => notify_cb.frame_ready.store(true, Ordering::Release),
@@ -2451,7 +2452,8 @@ fn stream_peer(
             header_wait = None;
         }
         if !header_sent {
-            active_rotation = sensor_to_guest_rotation(frame.orientation);
+            // Metering goes by the sensor, the picture by what the helper has left to turn.
+            active_rotation = sensor_to_guest_rotation(frame.preview_mount());
             let (out_w, out_h) = if is_s26 && role == OC_ROLE_TELE5 && !started_raw {
                 rotated_dimensions(req_w, req_h, active_rotation)
             } else {
@@ -2479,8 +2481,8 @@ fn stream_peer(
                 role,
                 frame.width,
                 frame.height,
-                frame.orientation,
-                active_rotation,
+                frame.preview_mount(),
+                sensor_to_guest_rotation(frame.orientation),
                 out_w,
                 out_h,
                 still_out_w,

@@ -239,6 +239,7 @@ pub fn main() -> i32 {
         match Kind::from_wire(message.kind) {
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
+                core.set_upright(message.seq & msg::START_FLAG_UPRIGHT != 0);
                 let rc = match core.by_role(message.a) {
                     Some(i) => core.start_with_raw_still_and_fps(
                         i,
