@@ -312,6 +312,9 @@ pictures and matched none. Dark pictures are now brightened first (26 found, 24 
 the picture's width count (0.15 before), and the answer no longer waits for the camera to stop. The daemon's
 `scan:` line now tells the light, the faces that were too small and when the first face came.
 
+The phone's fingerprint sensor can unlock the lock screen beside Face ID:
+[hardware.md, 7j](hardware.md#7j-fingerprint-sensor-2026-12-31-in-ios-since-2027-01-01-not-run-on-a-phone).
+
 Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration
 as its existing lock-state query. The structured queries previously returned

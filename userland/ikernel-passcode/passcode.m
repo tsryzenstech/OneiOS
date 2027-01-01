@@ -139,6 +139,9 @@ static BOOL locked;
 static BOOL pinSinceStart;
 static unsigned failures;
 static double retryUntil;
+// Fingers that were not ours since the last passcode or match, and the sensor's own lockout.
+enum { FingerMissesMost = 5 };
+static unsigned fingerMisses;
 static __weak id keybag;
 static Ivar queueIvar;
 static Ivar modelKeybagIvar;
@@ -256,6 +259,7 @@ static BOOL checkCode(NSString *code, BOOL unlock, NSError **error)
         if (unlock) {
             locked = NO;
             pinSinceStart = YES;
+            fingerMisses = 0;
         }
     } else if (allowed) {
         if (failures < 8) ++failures;
@@ -287,12 +291,14 @@ __attribute__((visibility("default"), used)) BOOL OneiOSPasscodeFaceAllowed(void
     return result;
 }
 
-__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFace(BOOL openNow)
+static BOOL unlockByMatch(BOOL finger, BOOL openNow)
 {
     os_unfair_lock_lock(&stateLock);
     BOOL result = springboard && atomic_load(&installed) && storeState == PasscodeStoreEnrolled
-        && pinSinceStart && locked && monotonicSeconds() >= retryUntil;
+        && pinSinceStart && locked && monotonicSeconds() >= retryUntil
+        && !(finger && fingerMisses >= FingerMissesMost);
     if (result) {
+        if (finger) fingerMisses = 0; // A face does not give the finger new tries.
         locked = NO;
         failures = 0;
         retryUntil = 0;
@@ -300,7 +306,7 @@ __attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFace(BOO
     os_unfair_lock_unlock(&stateLock);
     if (!result) return NO;
     tellKeybag();
-    event("screen unlocked by face");
+    event(finger ? "screen unlocked by finger" : "screen unlocked by face");
     if (openNow) dispatch_async(dispatch_get_main_queue(), ^{
         Class cls = objc_getClass("SBLockScreenManager");
         SEL shared = @selector(sharedInstanceForMainDisplayIfExists);
@@ -309,6 +315,43 @@ __attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFace(BOO
         if ([manager respondsToSelector:unlock]) ((void (*)(id, SEL))objc_msgSend)(manager, unlock);
     });
     return YES;
+}
+
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFace(BOOL openNow)
+{
+    return unlockByMatch(NO, openNow);
+}
+
+// The fingerprint sensor has the same rule as the face, and a limit: after FingerMissesMost misses, or once the sensor
+// locked itself, only the passcode opens the lock.
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeUnlockByFinger(BOOL openNow)
+{
+    return unlockByMatch(YES, openNow);
+}
+
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeFingerAllowed(void)
+{
+    if (!OneiOSPasscodeFaceAllowed()) return NO;
+    os_unfair_lock_lock(&stateLock);
+    BOOL result = fingerMisses < FingerMissesMost;
+    os_unfair_lock_unlock(&stateLock);
+    return result;
+}
+
+__attribute__((visibility("default"), used)) void OneiOSPasscodeFingerMissed(BOOL lockout)
+{
+    os_unfair_lock_lock(&stateLock);
+    if (lockout) fingerMisses = FingerMissesMost;
+    else if (fingerMisses < FingerMissesMost) ++fingerMisses;
+    BOOL last = fingerMisses == FingerMissesMost;
+    os_unfair_lock_unlock(&stateLock);
+    if (last) event("no more tries for the finger until the passcode is typed");
+}
+
+// Settings adds a finger only beside a passcode.
+__attribute__((visibility("default"), used)) BOOL OneiOSPasscodeIsSet(void)
+{
+    return enrolled(NULL);
 }
 
 static BOOL submit(id options, BOOL unlock, NSError **error)

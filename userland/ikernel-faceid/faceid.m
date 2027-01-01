@@ -29,6 +29,8 @@
  * left alone and logged. Lines on /dev/console: "oneios-faceid: ...". Data files (16.5's names):
  * /var/mobile/Library/Preferences/org.oneios.faceunlock.ui.plist (the switches, mobile's; no face data in it).
  */
+#import "faceid.h"
+#include "turn.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -47,7 +49,6 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include "turn.h"
 
 #define SOCKET_PATH     "/var/run/org.oneios.faceunlockd.sock"
 #define SCAN_MS         4000
@@ -70,7 +71,7 @@ static BOOL in_sb, in_prefs;
 // Settings reads MobileGestalt's cached answer through its own function pointer.
 // The faceunlockd cache job supplies PearlIDCapability before Settings opens.
 
-static void
+void
 say(const char *fmt, ...)
 {
 	static int said;
@@ -101,7 +102,7 @@ say(const char *fmt, ...)
 
 static int hooks_done, hooks_missing;
 
-static BOOL
+BOOL
 replace(Class cls, const char *name, IMP mine, IMP *orig)
 {
 	SEL sel = sel_registerName(name);
@@ -121,6 +122,23 @@ replace(Class cls, const char *name, IMP mine, IMP *orig)
 	}
 	hooks_done++;
 	return YES;
+}
+
+BOOL
+is_typed(Class cls, const char *name, char result, const char *args)
+{
+	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	char type[16] = { 0 };
+	if (m == NULL || method_getNumberOfArguments(m) != strlen(args) + 2) {
+		return NO;
+	}
+	method_getReturnType(m, type, sizeof(type));
+	BOOL same = type[0] == result;
+	for (unsigned i = 0; args[i]; i++) {
+		method_getArgumentType(m, i + 2, type, sizeof(type));
+		same &= type[0] == args[i];
+	}
+	return same;
 }
 
 static BOOL
@@ -322,7 +340,7 @@ lock_scanning(void)
 	locks_do(sel_registerName("_updateLockForMatchStarted"), -1);
 }
 
-static void
+void
 lock_matched(void)
 {
 	island_do(sel_registerName("_setAcquiring:"), 0);
@@ -331,7 +349,7 @@ lock_matched(void)
 	say("padlock: %lu + island %lu told: matched", (unsigned long)find_locks().count, (unsigned long)island_locks.allObjects.count);
 }
 
-static void
+void
 lock_failed(void)
 {
 	island_do(sel_registerName("_setAcquiring:"), 0);
@@ -342,7 +360,7 @@ lock_failed(void)
 static int scan_fd = -1;                /* the request under way, -1 if none (main thread only) */
 static unsigned scan_number;
 static CFAbsoluteTime pad_since;        /* 0: no PIN pad scanning */
-static int pads_up;                     /* PIN pad views in a window now */
+int pads_up;                     /* PIN pad views in a window now */
 
 static void start_scan(void);
 
@@ -393,6 +411,7 @@ finished(unsigned number, NSString *answer)
 	BOOL done = ep_unlock_by_face(pad);         /* (the one thing done to the lock; refused before the first PIN) */
 	if (done) {
 		lock_matched();
+		finger_update();
 	}
 	say("unlocked by face: %d (PIN pad %s)", done, pad ? "up: opened" : "not up: swipe up to open");
 }
@@ -487,6 +506,13 @@ my_lock_load(id self, SEL _cmd)
 /* -[SBUIPasscodeLockViewBase didMoveToWindow] (SpringBoardUIServices): the PIN pad's views counted (16.5: SpringBoard's
  * -isPasscodeLockVisible said NO with the pad up) */
 static IMP o_pad_move;
+static __weak UIView *pad_now;
+
+UIView *
+pad_view(void)
+{
+	return pad_now.window ? pad_now : nil;
+}
 
 static void
 my_pad_move(id self, SEL _cmd)
@@ -499,6 +525,7 @@ my_pad_move(id self, SEL _cmd)
 	UIWindow *w = [(UIView *)self window];
 	if (w) {
 		[shown addObject:self];
+		pad_now = self;
 	} else {
 		[shown removeObject:self];
 	}
@@ -514,6 +541,7 @@ my_pad_move(id self, SEL _cmd)
 	} else if (!w && pads_up == 0) {
 		pad_since = 0;
 	}
+	finger_update();
 }
 
 static BOOL sb_hooked;
@@ -1342,7 +1370,7 @@ templates(void)
 	return engine_enrolled() ? @[ [[NSUUID alloc] initWithUUIDString:IDENTITY_UUID] ] : @[];
 }
 
-static void
+void
 reload_pane(id controller)
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -2210,6 +2238,7 @@ oneios_faceid_start(void)
 			standin = [OIFacePearlStandIn alloc];
 			hook_settings();
 			_dyld_register_func_for_add_image(image_added);
+			finger_start(NO);
 			say("built in (liboneios-faceid 1): the Face ID pane with faceunlockd behind it");
 			return;
 		}
@@ -2226,9 +2255,11 @@ oneios_faceid_start(void)
 			} else {
 				start_scan();
 			}
+			finger_screen(!blanked);
 		});
 		hook_springboard();
 		_dyld_register_func_for_add_image(image_added);
+		finger_start(YES);
 		say("built in (liboneios-faceid 1): passcode functions %s", find_passcode() ? "found" : "not found yet");
 	}
 }

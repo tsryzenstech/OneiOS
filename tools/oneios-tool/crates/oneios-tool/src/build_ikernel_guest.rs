@@ -3825,10 +3825,10 @@ pub(crate) fn plan_units(
                 let dir = repo_root.join("userland/ikernel-faceid");
                 let ui = oneios_package::pack::IKERNEL_FACE_ID;
                 let daemon = oneios_package::pack::IKERNEL_FACE_UNLOCK;
-                for (key, source, path, sign, frameworks, dynamic) in [
+                for (key, sources, path, sign, frameworks, dynamic) in [
                     (
                         "faceid",
-                        "faceid.m",
+                        &["faceid.m", "fingerprint.m"][..],
                         ui,
                         "org.oneios.FaceID",
                         vec!["Foundation", "UIKit", "QuartzCore", "CoreGraphics", "CoreMedia", "CoreVideo"],
@@ -3836,7 +3836,7 @@ pub(crate) fn plan_units(
                     ),
                     (
                         "faceunlockd",
-                        "faceunlockd.m",
+                        &["faceunlockd.m"][..],
                         daemon,
                         oneios_package::pack::IKERNEL_FACE_UNLOCK_ID,
                         vec!["Foundation", "AVFoundation", "Vision", "CoreMedia", "CoreVideo", "CoreGraphics"],
@@ -3861,8 +3861,11 @@ pub(crate) fn plan_units(
                     units.push(GuestUnit {
                         cache_key: key.into(),
                         label: key.into(),
-                        sources: vec![require_file(&dir.join(source))?],
-                        extra_inputs: vec![require_file(&dir.join("turn.h"))?],
+                        sources: sources.iter().map(|s| require_file(&dir.join(s))).collect::<Result<_>>()?,
+                        extra_inputs: (if dynamic { &["faceid.h", "turn.h"][..] } else { &["turn.h"] })
+                            .iter()
+                            .map(|h| require_file(&dir.join(h)))
+                            .collect::<Result<_>>()?,
                         entitlements: if dynamic { None } else { Some(require_file(&dir.join("entitlements.plist"))?) },
                         plist_copy: None,
                         dest_rel: Path::new("guest").join(path),
