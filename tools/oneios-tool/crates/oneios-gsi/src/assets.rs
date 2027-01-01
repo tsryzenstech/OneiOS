@@ -253,6 +253,12 @@ mod tests {
         for tool in ["getprop", "sync", "mount", "getevent"] {
             put(&format!("stub/{tool}"), "#!/bin/sh\nexit 0\n");
         }
+        for tool in ["ip", "iptables"] {
+            put(
+                &format!("stub/{tool}"),
+                &format!("#!/bin/sh\necho \"{tool} $*\" >> {}/props\nexit 1\n", dir.display()),
+            );
+        }
         put("stub/setprop", &format!("#!/bin/sh\necho \"$*\" >> {}/props\n", dir.display()));
         put("stub/unshare", "#!/bin/sh\nshift\nexec \"$@\"\n");
         let xnuhost = format!(
@@ -271,6 +277,9 @@ mod tests {
         put("sys/class/power_supply/battery/status", "Discharging\n");
         put("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq", "2000000\n");
         put("sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "2000000\n");
+        put("sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq", "300000\n");
+        put("sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", "900000\n");
+        put("sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit", "-1\n");
         put("proc/self/mountinfo", "30 1 0:1 / /data rw - f2fs x rw\n");
         fs::create_dir_all(dir.join("proc/self/ns")).unwrap();
         fs::create_dir_all(dir.join("proc/1/ns")).unwrap();
@@ -286,12 +295,14 @@ mod tests {
             .replace("EMBEDDED=/system/etc/oneios/runtime", &format!("EMBEDDED={}", at("embedded")))
             .replace("TICK=5", "TICK=1")
             .replace("GRACE=20", "GRACE=2")
+            .replace("PACE_LOOKS=8", "PACE_LOOKS=2")
             .replace("HOLD_LOOKS=0", "HOLD_LOOKS=4")
             .replace("/dev/kmsg", &at("kmsg"))
             .replace("/system/bin/sh ", "bash ")
             // The stage is bound over /data in the session's namespace.
             .replace("base=/data\n", &format!("base={}\n", at("stage")))
-            .replace("/data/", &format!("{}/", at("stage")));
+            .replace("/data/", &format!("{}/", at("stage")))
+            .replace(&format!("$STAGE{}/", at("stage")), "$STAGE/data/");
         fs::write(dir.join("init.sh"), script).unwrap();
         let status = std::process::Command::new("bash")
             .arg(dir.join("init.sh"))
@@ -323,6 +334,66 @@ echo 410 > $F/sys/class/power_supply/battery/temp; exit 0' TERM\nn=0\nwhile [ $n
         assert!(props.contains("1200000"), "the 60 % ceiling must hold until iOS has ended: {props}");
         assert_eq!(starts, 2, "{log}");
         assert!(props.contains("sys.powerctl shutdown,userrequested"), "{props}");
+    }
+
+    /// What the One UI switch does for the start of a session: a slower CPU until iOS is up, and the ceiling
+    /// Samsung's camera library leaves behind lifted again.
+    #[cfg(unix)]
+    #[test]
+    fn s24u_paces_the_start_and_lifts_samsungs_ceiling() {
+        let limit = |dir: &Path| {
+            fs::write(dir.join("sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit"), "1843200\n").unwrap();
+        };
+        let body = "touch $S/ready\nC=$F/sys/devices/system/cpu\nread_all() { echo \"$1 $(cat $C/cpufreq/policy0/scaling_max_freq \
+$C/cpufreq/policy0/scaling_min_freq $C/cpufreq_limit/cpufreq_max_limit | \
+tr '\\n' ' ')\" >> $F/props; }\nread_all first\nsleep 3.5\nread_all later\nexit 0";
+        let (log, props, _) = run_s24u("pace", &limit, body);
+        assert!(props.contains("first 1240000 300000 1843200 "), "{props} {log}");
+        assert!(props.contains("later 2000000 300000 -1 "), "{props} {log}");
+        assert!(log.contains("CPU cap 62 %") && log.contains("iOS is starting"), "{log}");
+
+        let off = |dir: &Path| {
+            fs::create_dir_all(dir.join("stage/config")).unwrap();
+            fs::write(dir.join("stage/config/xnuhost.conf"), "standalone-boot-pace=0\n").unwrap();
+        };
+        let (log, props, _) = run_s24u("nopace", &off, body);
+        assert!(props.contains("first 2000000 ") && !log.contains("62 %"), "{props} {log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s24u_clears_what_a_killed_session_left() {
+        let left = |dir: &Path| {
+            for (path, text) in [
+                ("stage/data/ikernel-scratch/hotspot/hostapd.conf", "wpa_passphrase\n"),
+                ("sys/class/leds/led:switch_0/brightness", "1\n"),
+                ("proc/sys/net/ipv4/ip_forward", "1\n"),
+            ] {
+                fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+                fs::write(dir.join(path), text).unwrap();
+            }
+            // Only this phone has the rules: `iptables` finds them.
+            let stub = dir.join("stub/iptables");
+            fs::write(stub, format!("#!/bin/sh\necho \"iptables $*\" >> {}/props\n", dir.display())).unwrap();
+        };
+        let body = "echo \"files $(ls $F/stage/data/ikernel-scratch | wc -l) led $(cat $F/sys/class/leds/led:switch_0/brightness) \
+forward $(cat $F/proc/sys/net/ipv4/ip_forward)\" | tr -s ' ' >> $F/props\n\
+touch $S/ready\nexit 0";
+        let (log, props, _) = run_s24u("left", &left, body);
+        assert!(props.contains("files 0 led 0 forward 0"), "{props} {log}");
+        for rule in [
+            "iptables -w 5 -t filter -D INPUT -i swlan0 -j oneios_hs_in",
+            "iptables -w 5 -t mangle -D FORWARD -o swlan0 -j oneios_hs_mss",
+            "iptables -w 5 -t nat -D POSTROUTING -j oneios_hs_nat",
+            "iptables -w 5 -t nat -X oneios_hs_nat",
+            "ip -4 route flush table 210",
+        ] {
+            assert!(props.contains(rule), "{rule}: {props}");
+        }
+
+        // Nothing left behind: nothing is touched.
+        let (_, props, _) = run_s24u("clean", &|_| (), "touch $S/ready\nexit 0");
+        assert!(!props.contains("oneios_hs_nat") && !props.contains("ip -4"), "{props}");
     }
 
     #[cfg(unix)]
@@ -437,6 +508,8 @@ echo 410 > $F/sys/class/power_supply/battery/temp; exit 0' TERM\nn=0\nwhile [ $n
         assert!(rc.contains("    class late_start\n") && rc.contains("    seclabel u:r:su:s0\n"));
         assert!(rc.contains("    oom_score_adjust -1000\n") && rc.contains("    oneshot\n"));
         let init = render_s24u_init();
+        // init ends iOS with the service's group: it must not run on without its battery watch.
+        assert!(!init.contains("/sys/fs/cgroup") && !init.contains("$SYS/fs/cgroup"));
         assert!(init.contains("STOP_AT=550\n"), "the battery safeguard's threshold must stay 55 C");
         assert!(!init.contains("/sys/power/") && !init.contains("$SYS/power/"));
     }

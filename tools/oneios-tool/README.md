@@ -29,6 +29,8 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
 - `oneios-tool build gsi image --device s24u --base <system.img|super.img> --adb-key <KEY.pub> --out <OUT.img>
   [--stage-runtime DIR]` — builds the Galaxy S24 Ultra's standalone image from the phone's own `system`, with the
   owners, labels and capabilities of the base. Needs e2fsprogs only. The output holds Samsung's files: never share it.
+  Refuses a runtime that iOS cannot start from, warns about parts it lacks (camera, audio, headset, Personal Hotspot,
+  Face ID), and refuses a base whose SELinux policy does not know a word of the added rules.
   Host-tested, not booted: [docs/port-handoff/s24u-standalone-rom.md](../../docs/port-handoff/s24u-standalone-rom.md).
 - `oneios-tool build gsi super --base <super.img> --image <IMG> --out <OUT.img> [--partition system]` — replaces one
   logical partition in a copy of a stock `super` image and leaves the partition table as it is.
@@ -38,9 +40,14 @@ resources, zero Gunyah virtualization) over unmodified `/vendor` Treble HALs, re
   `--device s24u` renders the S24 Ultra's own scripts.
 - `oneios-tool phone gsi probe [--json]` — inspects ADB or Fastboot/Fastbootd devices (slots, dynamic `super`, FBE,
   GPU class, DRM, VINTF HALs, staged iKernel 27.3 root).
-- `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]` —
-  stages the iKernel runtime with verified `runtime.sha256`, prepares a direct first-time 24C69 `ikernel-root` +
-  `disks/disk0s1` (no hosted XNU image or prior 24B156 root required), and configures `hw-backend=auto`.
+- `oneios-tool phone gsi stage --runtime DIR [--profile 24C69] [--firmware DIR | --image DIR] [--config FILE]
+  [--sapd-kit DIR]` — stages the iKernel runtime with verified `runtime.sha256`, places the configuration (FILE, or
+  `hw-backend=auto` when none is there), and then prepares a direct first-time 24C69 `ikernel-root` + `disks/disk0s1`
+  (no hosted XNU image or prior 24B156 root required). The configuration comes first because the preparation reads it.
+  `--sapd-kit` places a complete App Store service kit, which the OneiOS app does on One UI. All folders and FILE are
+  checked before the phone is touched. On an SM-S928 a runtime that iOS cannot start from is refused.
+- `phone conf` and `conf` also take the S24 Ultra standalone service's own settings: `standalone-runtime=data|system`,
+  `standalone-end=poweroff|stay`, `standalone-boot-pace=1|0`.
 - `oneios-tool phone gsi flash --image IMG [--slot b|a|current] [--vbmeta IMG --disable-verity] [--delete-product] [--allow-slot-a] [--reboot] [--dry-run]` —
   flashes over Fastboot / userspace Fastbootd (dynamic `super` or static A/B, keeping slot `_a` protected by default).
 - `oneios-tool phone gsi install-slot-b [--reboot]` — safe on-device A/B slot `_b` clone + transform (legacy static A/B).

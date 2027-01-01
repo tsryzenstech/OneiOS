@@ -125,7 +125,7 @@ adb shell "su -c 'secilc /data/local/tmp/plat.cil -m -M true -G -N -c 33 \
 ```
 
 `rc=0` is needed. The options are the ones Android's init uses, written from knowledge of its source and not run here.
-Every type, class and permission in the added rules exists in this phone's policy (checked by reading it).
+The builder refuses a base whose policy lacks a type, class or permission of the added rules.
 33 is the phone's `/sys/fs/selinux/policyvers`, 34.0 its `/vendor/etc/selinux/plat_sepolicy_vers.txt`.
 
 ### Flash with fastbootd
@@ -180,6 +180,7 @@ The service (`oneios_treble`, script `scripts/treble/oneios-s24u-init.sh`) reads
 
 | Situation | What happens |
 |---|---|
+| First 40 seconds of every start of iOS | CPU limited to 62 %, as after the switch from One UI. `standalone-boot-pace=0` turns this off |
 | Battery 50, 52, 55 C | CPU limited to 80, 60, 60 %, as in a One UI session |
 | Case 45, 47, 50 C | CPU limited to 80, 65, 50 %, as in a One UI session |
 | Battery 55 C | iOS is stopped. It starts again once the battery is below 42 C |
@@ -187,6 +188,8 @@ The service (`oneios_treble`, script `scripts/treble/oneios-s24u-init.sh`) reads
 | Battery at 0 % while discharging | iOS is stopped and the phone powers off |
 | iOS restarts or crashes after a good start | It is started again, up to 16 times per boot |
 | Three failed starts in a row, also across restarts of the phone | The runtime inside the image is tried once. If that fails too, iOS stays off and adb stays up until `phone gsi service start` |
+| iOS was killed | What it left is cleared before anything else: a lit flash LED, the hotspot's password file, its firewall rules and forwarding |
+| Samsung's camera library left a CPU ceiling | Lifted, unless a heat limit is active |
 | iOS is shut down or asks to end | The phone powers off. With `standalone-end=stay` in `xnuhost.conf` it stays on with adb |
 | iOS is off for any reason | The battery is still watched: power off at 60 C or when it is empty |
 | Volume Down held during the start | iOS is not started. adb stays up |

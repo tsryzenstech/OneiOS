@@ -9,6 +9,7 @@ pub mod erofs;
 pub mod ext4;
 pub mod flash;
 pub mod image;
+pub mod kit;
 pub mod s24u;
 pub mod sparse;
 pub mod superimg;

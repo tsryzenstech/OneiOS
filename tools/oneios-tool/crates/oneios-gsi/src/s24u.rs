@@ -10,6 +10,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -93,29 +94,86 @@ fn comment_line(line: &str) -> bool {
         && should_comment_init_rc_line(line)
 }
 
-fn defines_type(policy: &str, name: &str) -> bool {
-    let want = format!("(type {name})");
-    policy.lines().any(|l| l.trim() == want)
+/// The declarations in a policy (CIL) that added rules can refer to.
+struct Declared<'a> {
+    /// Types and attributes.
+    names: HashSet<&'a str>,
+    /// Permissions of a class, without those of its common.
+    classes: HashMap<&'a str, HashSet<&'a str>>,
+    commons: HashMap<&'a str, HashSet<&'a str>>,
+    common_of: HashMap<&'a str, &'a str>,
 }
 
-/// Add a usable `su` domain to a `user` build's policy, which declares the type and grants it nothing.
-///
-/// These are the rules an `userdebug` build has (init and adbd may enter it, it is permissive) and the ones KernelSU
-/// adds for its own domain on this phone today: the HALs and daemons may answer calls, use descriptors and reap
-/// children that come from it. No other domain gains anything of anybody else.
-pub fn patch_policy(policy: &str) -> Result<String> {
-    const MARK: &str = "; OneiOS standalone: the domain of the service that runs iOS";
-    if policy.contains(MARK) {
-        return Ok(policy.to_owned());
+/// The words of a CIL statement, without its parentheses.
+fn words(statement: &str) -> Vec<&str> {
+    statement.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).collect()
+}
+
+impl<'a> Declared<'a> {
+    fn read(policy: &'a str) -> Self {
+        let mut d = Declared {
+            names: HashSet::new(),
+            classes: HashMap::new(),
+            commons: HashMap::new(),
+            common_of: HashMap::new(),
+        };
+        for line in
+            policy.lines().map(str::trim).filter(|l| ["(type", "(class", "(common"].iter().any(|k| l.starts_with(k)))
+        {
+            match words(line).as_slice() {
+                ["type" | "typeattribute", name] => {
+                    d.names.insert(name);
+                }
+                ["class", name, permissions @ ..] => {
+                    d.classes.insert(name, permissions.iter().copied().collect());
+                }
+                ["common", name, permissions @ ..] => {
+                    d.commons.insert(name, permissions.iter().copied().collect());
+                }
+                ["classcommon", class, common] => {
+                    d.common_of.insert(class, common);
+                }
+                _ => {}
+            }
+        }
+        d
     }
-    for name in ["su", "init", "adbd"] {
-        ensure!(defines_type(policy, name), "the policy does not define the type {name}");
+
+    fn name(&self, name: &str) -> Result<()> {
+        ensure!(self.names.contains(name), "the policy does not define the type or attribute {name}");
+        Ok(())
     }
-    let mut out = policy.trim_end().to_owned();
-    out.push('\n');
-    out.push_str(MARK);
-    out.push_str(
-        "
+
+    /// Init compiles the policy at boot and restarts the phone when it cannot, so an unknown word in an added rule is
+    /// a phone that never starts.
+    fn check(&self, rules: &str) -> Result<()> {
+        for line in rules.lines().filter(|l| l.starts_with('(')) {
+            match words(line).as_slice() {
+                ["typepermissive", name] => self.name(name)?,
+                ["typeattributeset", attribute, name] => {
+                    self.name(attribute)?;
+                    self.name(name)?;
+                }
+                ["allow", source, target, class, permissions @ ..] if !permissions.is_empty() => {
+                    self.name(source)?;
+                    self.name(target)?;
+                    let own = self.classes.get(class).with_context(|| format!("the policy has no class {class}"))?;
+                    let common = self.common_of.get(class).and_then(|c| self.commons.get(c));
+                    for p in permissions {
+                        ensure!(
+                            own.contains(p) || common.is_some_and(|c| c.contains(p)),
+                            "the policy's class {class} has no permission {p}"
+                        );
+                    }
+                }
+                _ => bail!("the added policy rule {line:?} cannot be checked"),
+            }
+        }
+        Ok(())
+    }
+}
+
+const SU_RULES: &str = "\
 (typepermissive su)
 (typeattributeset mlstrustedsubject (su))
 (allow init su (process (transition siginh rlimitinh noatsecure)))
@@ -130,8 +188,24 @@ pub fn patch_policy(policy: &str) -> Result<String> {
 (allow domain su (dir (getattr open read search)))
 (allow domain su (file (getattr open read)))
 (allow domain su (lnk_file (getattr read)))
-",
-    );
+";
+
+/// Add a usable `su` domain to a `user` build's policy, which declares the type and grants it nothing.
+///
+/// These are the rules an `userdebug` build has (init and adbd may enter it, it is permissive) and the ones KernelSU
+/// adds for its own domain on this phone today: the HALs and daemons may answer calls, use descriptors and reap
+/// children that come from it. No other domain gains anything of anybody else.
+pub fn patch_policy(policy: &str) -> Result<String> {
+    const MARK: &str = "; OneiOS standalone: the domain of the service that runs iOS";
+    if policy.contains(MARK) {
+        return Ok(policy.to_owned());
+    }
+    Declared::read(policy).check(SU_RULES)?;
+    let mut out = policy.trim_end().to_owned();
+    out.push('\n');
+    out.push_str(MARK);
+    out.push('\n');
+    out.push_str(SU_RULES);
     Ok(out)
 }
 
@@ -271,9 +345,6 @@ pub fn transform(root: &Path, opts: &S24uOptions) -> Result<(TransformReport, St
 }
 
 fn embed_runtime(root: &Path, runtime: &Path) -> Result<Vec<NodeMeta>> {
-    for bin in ["bin/xnuhost", "bin/ikernel", "bin/ikernel-gpuhost"] {
-        ensure!(runtime.join(bin).is_file(), "{} has no {bin}: not an iKernel runtime", runtime.display());
-    }
     let to = root.join(RUNTIME_DIR);
     copy_tree(runtime, &to)?;
     let mut tree = Tree { root, added: Vec::new() };
@@ -314,10 +385,17 @@ pub fn build_image(opts: &S24uOptions) -> Result<ImageBuildReport> {
     adb_keys(&opts.adb_keys)?;
     if let Some(dir) = &opts.stage_runtime {
         ensure!(dir.is_dir(), "runtime stage directory not found: {}", dir.display());
+        if let Some(lacks) = crate::kit::check(dir)? {
+            eprintln!("warning: {lacks}");
+        }
         if let Err(stop) = oneios_package::pack::check(dir) {
             bail!("refusing to embed runtime stage into the image: {stop:?}");
         }
     }
+    write_image(opts)
+}
+
+fn write_image(opts: &S24uOptions) -> Result<ImageBuildReport> {
     let parent = opts.out_image.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let stage = oneios_common::progress::stage_pipeline(
@@ -419,7 +497,30 @@ mod tests {
 
     const PROPS: &str = "ro.build.version.sdk=37\nro.build.version.incremental=S928BXXTEST\nro.debuggable=0\n\
 ro.product.system.model=SM-S928B\nro.product.system.name=e3qxxx\n";
-    const POLICY_CIL: &str = "(type init)\n(type su)\n(type adbd)\n(typeattribute mlstrustedsubject)\n";
+    const POLICY_CIL: &str = "\
+(common file (ioctl read write getattr lock append open))
+(common socket (ioctl read write getattr shutdown getopt setopt sendto))
+(class process (transition sigchld signull getattr noatsecure siginh rlimitinh dyntransition setcurrent ))
+(class fd (use ))
+(class binder (call transfer ))
+(class dir (search ))
+(classcommon dir file)
+(class file (entrypoint ))
+(classcommon file file)
+(class lnk_file ())
+(classcommon lnk_file file)
+(class fifo_file ())
+(classcommon fifo_file file)
+(class unix_stream_socket (connectto ))
+(classcommon unix_stream_socket socket)
+(class unix_dgram_socket ())
+(classcommon unix_dgram_socket socket)
+(typeattribute domain)
+(typeattribute mlstrustedsubject)
+(type init)
+(type su)
+(type adbd)
+";
     const INIT_RC: &str = "\
 import /system/etc/init/hw/init.${ro.zygote}.rc
 on late-fs
@@ -499,9 +600,8 @@ on nonencrypted
         let mut opts = options(&dir);
         fs::write(&opts.base_image, base(PROPS)).unwrap();
         let runtime = dir.join("runtime");
-        fs::create_dir_all(runtime.join("bin")).unwrap();
+        crate::kit::tests::stand_in(&runtime, "#!/system/bin/sh\n");
         for bin in ["xnuhost", "ikernel", "ikernel-gpuhost"] {
-            fs::write(runtime.join("bin").join(bin), "#!/system/bin/sh\n").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -509,7 +609,9 @@ on nonencrypted
             }
         }
         opts.stage_runtime = Some(runtime);
-        let report = build_image(&opts).unwrap();
+        // Not OneiOS's own iOS code: only the image is under test.
+        assert!(build_image(&opts).unwrap_err().to_string().contains("refusing to embed"));
+        let report = write_image(&opts).unwrap();
         assert_eq!(report.base_build.as_deref(), Some("S928BXXTEST"));
         assert!(report.sparse && report.embedded_runtime && !report.redistributable);
         assert_eq!(detect(&opts.out_image), crate::image::ImageFormat::AndroidSparse);
@@ -578,7 +680,18 @@ on nonencrypted
             let words: Vec<&str> = line.split(' ').collect();
             assert!(words[2] == "su" || line == "(allow adbd adbd (process (setcurrent)))", "{line}");
         }
-        assert!(patch_policy("(type init)\n(type adbd)\n").is_err());
+        // A word init's compiler would not know is a phone that does not start.
+        for (gone, want) in [
+            ("(type su)\n", "attribute su"),
+            ("(typeattribute mlstrustedsubject)\n", "mlstrustedsubject"),
+            ("(class binder (call transfer ))\n", "no class binder"),
+            ("(classcommon fifo_file file)\n", "fifo_file has no permission"),
+            (" dyntransition", "process has no permission dyntransition"),
+        ] {
+            assert!(POLICY_CIL.contains(gone), "{gone}");
+            let err = patch_policy(&POLICY_CIL.replace(gone, "")).unwrap_err().to_string();
+            assert!(err.contains(want), "{gone}: {err}");
+        }
     }
 
     #[test]

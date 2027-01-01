@@ -3311,7 +3311,7 @@ Check the resulting image before flashing if either tool is missing.
 For the Galaxy S24 Ultra, `oneios-tool build gsi image --device s24u --base IMG --adb-key KEY.pub --out OUT.img` builds a
 standalone `system` from the phone's own `system.img` or stock `super.img`. It needs only e2fsprogs, works on Linux and
 macOS without root, and reads owners, labels and capabilities from the base. `--adb-key` is required. `--stage-runtime`
-puts a runtime inside. `oneios-tool build gsi super --base SUPER.img --image OUT.img --out NEW-SUPER.img` places the
+puts a runtime inside and lists the parts it lacks, or refuses it when iOS could not start. `oneios-tool build gsi super --base SUPER.img --image OUT.img --out NEW-SUPER.img` places the
 result in a copy of the stock `super` for download mode. `oneios-tool build gsi vbmeta --base VBMETA.img
 --out NEW-VBMETA.img` writes the `vbmeta` with verification off that a changed `system` needs there. The image and the
 `super` hold Samsung's files and must not be shared. No
