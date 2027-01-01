@@ -394,7 +394,10 @@ pub fn parse_adb_probe(output: &str) -> AdbProbeInfo {
             // Strictly require `package:` output from `pm list packages` so errors like
             // `cmd: Can't find service: package` NEVER false-positive as OneOS installed!
             "oneos_pkg" => {
-                info.has_oneos_app = matches!(v, "package:com.akshaynexus.oneios" | "package:com.fahadali.oneos");
+                info.has_oneos_app = matches!(
+                    v,
+                    "package:com.tsryzenstech.oneios" | "package:com.akshaynexus.oneios" | "package:com.fahadali.oneos"
+                );
             }
             "has_root_sh" => {
                 info.has_oneios_root_sh = v == "1";
@@ -691,7 +694,7 @@ fn probe_adb_device(serial: &str) -> AdbProbeInfo {
         "echo uid=$(id -u); ",
         "echo su=$(which su 2>/dev/null || true); ",
         "echo has_root_sh=$(if [ -f /data/local/tmp/oneios/bin/oneios_root.sh ]; then echo 1; else echo 0; fi); ",
-        "echo oneos_pkg=$(pm list packages 2>/dev/null | grep -Fx -e 'package:com.akshaynexus.oneios' -e 'package:com.fahadali.oneos' | head -n 1 || true); ",
+        "echo oneos_pkg=$(pm list packages 2>/dev/null | grep -Fx -e 'package:com.tsryzenstech.oneios' -e 'package:com.akshaynexus.oneios' -e 'package:com.fahadali.oneos' | head -n 1 || true); ",
         "for dir in session logs; do ",
         "  for f in /data/local/tmp/oneios/$dir/*.log; do ",
         "    if [ -f \"$f\" ]; then ",
@@ -785,7 +788,7 @@ DEAD0001               unauthorized usb:1-4 transport_id:3
 
     #[test]
     fn recognizes_only_full_manager_packages() {
-        for id in ["com.akshaynexus.oneios", "com.fahadali.oneos"] {
+        for id in ["com.tsryzenstech.oneios", "com.akshaynexus.oneios", "com.fahadali.oneos"] {
             assert!(parse_adb_probe(&format!("oneos_pkg=package:{id}\r\n")).has_oneos_app);
             for other in [format!("{id}.probe"), format!("{id}.guest"), format!("other.{id}"), format!("{id}2")] {
                 assert!(!parse_adb_probe(&format!("oneos_pkg=package:{other}")).has_oneos_app, "{other}");

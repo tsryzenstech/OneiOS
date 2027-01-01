@@ -2211,6 +2211,108 @@ The workflow builds the runtime from the selected commit and the APK from the he
 `oneios` branch. Check the job summary for source revisions. Check the release for the requested
 runtime, phone CLI or APK and their checksum files. Use a new version to replace a published asset.
 
+### Releasing from this fork
+
+`tsryzenstech/OneiOS` publishes its own runtime, SAPD kit and Android app. One constant names the repository on each
+side: `oneios_common::repo::REPO` (`tools/oneios-tool/crates/oneios-common/src/repo.rs`) for the host and phone tool, and
+`OneiosReleases.REPO` (the app's `core/model`, `Oneios.kt`) for the app. The phone takes the runtime, app updates, release
+notes, `devices.json` and the kit from there. `oneios-tool sapd kit-fetch` uses upstream's kit release only when the fork
+has published no matching kit.
+
+#### The app's home
+
+The app's history is the branch `oneos-app` of this same repository. `.gitmodules` names it, and a commit of `app/`
+must be pushed there before the commit that records it:
+
+```sh
+git -C app push https://github.com/tsryzenstech/OneiOS HEAD:refs/heads/oneos-app
+git push origin main
+```
+
+An existing checkout takes the new address with `git submodule sync app`.
+
+#### Packing what this machine cannot build
+
+`--base ARCHIVE` takes upstream's published runtime package and replaces what the fork builds. The archive's `.sha256`
+has to lie next to it.
+
+| From the base, unchanged | Built from this checkout |
+|---|---|
+| `kernel.kc` prelink kernels, Hosted XNU's Metal and capture plug-ins, the Galaxy A56 plug-ins, Gunyah's host files | xnuhost, `ikernel`, `ikernel-gpuhost`, the Turnip driver, bridges and helpers, `oneios-tool` for Android |
+| Reims: `libreims_vgpu.so`, `reims-vgpu-compile`, `reims-graphics.bundle`, `guest-mac` | iKernel's guest parts: passcode, Face ID, headset, hotspot (`misd`), camera, Ultra Island and the rest |
+| | the boot add-ons' compatibility libraries, `oneios-anisetted`, `oneios-fairplayd`, the SAPD kit |
+
+The tool compares the sources of the left column with the base's own commit, so that commit has to be in the checkout.
+It refuses when one of them has changed, because the fork's change would be missing from the package. Build that part
+then, or pass `--allow-stale-base` and say so in the notes. `NOTICE` names the base's version and commit, and its
+licence files and build records are packed with the files they describe. All package checks run as usual.
+
+```sh
+mkdir -p out/release-fork/base
+gh release download v0.1.129 -R akshaynexus/OneiOS -D out/release-fork/base -p 'oneios-runtime-0.1.129-arm64.tar.zst*'
+```
+
+#### The app's APK
+
+Gradle needs JDK 21 and a GitHub token with `read:packages` for the SESL libraries. Without them, let the fork's Actions
+build the app. `fork-apk.yml` builds the commit `app/` records, runs the unit tests and uploads an APK with a
+throwaway signature. `--apk FILE` then adds the rootless setup, signs it with the fork's key and runs the same checks
+as an APK built here: application ID, version (it must be the version of the `app/` checkout), signer and contents.
+
+```sh
+gh workflow run fork-apk.yml -R tsryzenstech/OneiOS --ref main
+gh run list -R tsryzenstech/OneiOS --workflow fork-apk.yml -L 1     # the run's ID
+gh run watch RUN_ID -R tsryzenstech/OneiOS --exit-status
+gh run download RUN_ID -R tsryzenstech/OneiOS -n fork-apk -D out/release-fork/ci-apk
+```
+
+Leave out `--apk` where Gradle can build the app. `GH_PACKAGES_USER` and `GH_PACKAGES_TOKEN` supply the token.
+
+#### The release
+
+```sh
+cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+tools/oneios-tool/target/release/oneios-tool release 0.1.130 --skip-tests --build-only \
+  --base out/release-fork/base/oneios-runtime-0.1.129-arm64.tar.zst --apk out/release-fork/ci-apk/ci-OneiOS-*.apk
+```
+
+On macOS, Mesa's build needs Homebrew's bison and flex instead of Xcode's, and a Python with `mako`, `pyyaml` and
+`packaging`. Put both first in `PATH` before the release command:
+
+```sh
+scripts/setup/get-references.sh XnuPrelink                                       # once: the pairing fixtures
+python3 -m venv out/pyenv && out/pyenv/bin/pip install mako pyyaml packaging    # once
+export PATH="$PWD/out/pyenv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:$PATH"
+export ANDROID_NDK_ROOT="$HOME/Library/Android/sdk/ndk/28.2.13676358"
+```
+
+The files are in `out/release-local/0.1.130/files/`. The same command without `--build-only` builds, creates the drafts,
+checks their checksums and publishes `v0.1.130` and `sapd-kit-0.1.130`, tags included. Publishing needs a clean checkout
+whose HEAD is on `origin/main`, whose `origin` is this fork and whose `app/` commit is on `oneos-app`. `gh` has to be
+signed in as the fork's owner. `--runtime-only`, `--apk-only` and `--no-kit` leave lanes out.
+
+#### The fork's signing key
+
+Upstream's key is not ours, so the fork signs with its own and uses the application ID `com.tsryzenstech.oneios`.
+
+- Certificate SHA-256 `6d259b2d4fc5e76b61cecf7e293669cd9567f52851b36c56606200d51c164b6e`.
+- `secrets/oneios-fork.p12` holds the key and `secrets/oneios-fork.properties` its path, alias and random password.
+  `secrets/` is git-ignored. `ONEIOS_SIGNING_PROPERTIES` names another properties file.
+- The tool passes the password to `apksigner` and `keytool` in the environment and never prints it. The key is not a
+  secret of the repository and CI never signs with it.
+- **Keep a copy of both files.** An APK signed with another key cannot update the installed app.
+- With no such file the tool uses `secrets/oneios-debug.keystore` as upstream does ("The debug key" below).
+
+#### First install on the phone
+
+1. Return to One UI. Install `OneiOS-<version>-debug.apk`. It appears beside upstream's app.
+2. Grant the new app root in the KernelSU manager. It has its own grant.
+3. Open the iOS page. The stage in `/data/local/tmp/oneios` belongs to neither app, so the runtime, image and iOS data
+   are found as they are. The app's own settings start fresh: check the engine (iKernel) before switching.
+4. Install the runtime update it offers, then switch.
+5. Do not set up, update or switch in both apps at once. Uninstall upstream's app once this one works. Use Android's
+   uninstall, never **Remove data** in the app, which deletes the shared stage.
+
 ### Releasing from a build machine
 
 `oneios-tool release` builds the same files on this machine and publishes them, without waiting for the
@@ -2295,7 +2397,9 @@ Options:
 The CLI refuses:
 - uncommitted changes to tracked files, in OneiOS or in `app/`;
 - publishing a HEAD that is not on `origin/main`; `--build-only` can test a clean, committed PR branch;
-- an `app/` commit that is not on the fork's `origin/oneios`;
+- publishing an `app/` commit that is not on the branch `.gitmodules` names (`oneos-app`);
+- publishing when `origin` is not this fork or `gh` is signed in as somebody else;
+- a `--base` whose unchanged parts have changed in this checkout (`--allow-stale-base` overrides it);
 - a tag or release that already exists;
 - publishing a legacy `624bab3` Metal plug-in (via `--metal-legacy` or a `--metal-dir` whose `NativeAdrenoMetal.runtime`
   is `624bab3`) unless `ONEIOS_ALLOW_LEGACY_METAL=1` is explicitly set (prevents silent downgrades from
@@ -2340,7 +2444,9 @@ in the selected logs. The Android model tests exercise these cases without submi
 
 ### The debug key
 
-The OneiOS manager uses the previous Android release signing key, `secrets/oneios-debug.keystore`. It was made on the Linux
+This is upstream's key. This fork has [its own](#the-forks-signing-key).
+
+Upstream's OneiOS manager uses the previous Android release signing key, `secrets/oneios-debug.keystore`. It was made on the Linux
 build machine on 2026-11-22 and copied to the Mac's checkout (the build host now) on 2026-11-23, certificate checked
 with `keytool -list -v`. CI: until fork `2ef79b6` (2026-11-23) the fork's runs did not sign with it (0.5.51 and 0.5.52
 had keys of their own), the fork's `docs/oneios.md` "CI".

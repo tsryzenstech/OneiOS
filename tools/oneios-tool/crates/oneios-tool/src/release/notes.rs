@@ -1,5 +1,6 @@
 //! Markdown shared by local releases, GitHub Actions and the read-only preview.
 use super::{checked_output, git, parse_version, Result, REPO};
+use oneios_common::repo::compare_base;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -35,7 +36,7 @@ pub(super) struct Release<'a> {
 }
 
 impl Release<'_> {
-    // Publishing only links tags that exist on origin. A preview can be completely offline.
+    // Publishing only links tags that exist on origin, or upstream's own from before the fork. A preview can be completely offline.
     pub fn previous(&self, remote: Option<&str>) -> Result<Option<String>> {
         let tags = checked_output(&mut git(
             self.root,
@@ -48,7 +49,7 @@ impl Release<'_> {
             .lines()
             .find(|&tag| {
                 parse_version(tag).is_ok_and(|v| v != self.version)
-                    && published.as_ref().is_none_or(|set| set.contains(tag))
+                    && published.as_ref().is_none_or(|set| set.contains(tag) || compare_base(tag) != tag)
             })
             .map(str::to_owned))
     }
@@ -101,7 +102,9 @@ impl Release<'_> {
                     footer.push(format!("[Android app]({url}) · versionName **{name}**, versionCode **{code}**"));
                 }
                 let mut links = vec![match previous {
-                    Some(prev) => format!("[Full changelog]({repo}/compare/{prev}...v{version})"),
+                    Some(prev) => {
+                        format!("[Full changelog]({repo}/compare/{}...v{version})", compare_base(prev))
+                    }
                     None => format!("[Release source]({repo}/commit/{})", self.sha),
                 }];
                 if include_kit {
@@ -216,7 +219,8 @@ mod tests {
         assert_eq!(main.matches("versionCode").count(), 1);
         assert!(main.contains("versionName **0.5.259**, versionCode **388**"));
         assert!(main.contains("/download/v0.1.121/OneiOS-0.5.259-debug.apk"));
-        assert!(main.contains("/compare/v0.1.120...v0.1.121"));
+        assert!(main.contains("/compare/akshaynexus:v0.1.120...v0.1.121"));
+        assert_eq!(compare_base("v0.1.130"), "v0.1.130");
         assert!(main.contains("/tag/sapd-kit-0.1.121"));
         assert!(kit.starts_with("## Apple ID and iCloud"));
         assert!(!kit.contains("Android") && !kit.contains("versionCode"));

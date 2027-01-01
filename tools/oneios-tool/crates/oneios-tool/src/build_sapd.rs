@@ -360,16 +360,10 @@ impl<'a> SapdBuild<'a> {
             .env("RUSTFLAGS", format!("-C link-arg=-miphoneos-version-min={min}"));
         checked(&mut cargo, "build iOS sapd")?;
         let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
-        if let Some(ldid) = find_ldid(&ios) {
-            checked(
-                Command::new(ldid)
-                    .arg(format!("-S{}", self.root.join("tools/sapd/sapd-ent.plist").display()))
-                    .arg(&built),
-                "sign iOS sapd",
-            )?;
+        if sign_guest(self.root, &ios, &built, Some(&self.root.join("tools/sapd/sapd-ent.plist")), "sign iOS sapd")? {
             println!("sapd-build: sapd-ios signed with tools/sapd/sapd-ent.plist");
         } else {
-            eprintln!("sapd-build: warning: ldid missing — sapd-ios left unsigned");
+            eprintln!("sapd-build: warning: no ldid or codesign_allocate — sapd-ios left unsigned");
         }
         let output = self.out.join("sapd-ios");
         copy_artifact(&built, &output)?;
@@ -417,9 +411,9 @@ impl<'a> SapdBuild<'a> {
         job::step("sapd optional injection");
         let ios = IosEnv::load(self.root)?;
         require_tool("curl")?;
-        let ldid = find_ldid(&ios).ok_or(
-            "sapd-build: ldid missing: the default inject dylibs must be signed; install it in PATH or the iOS cctools directory, or select components without inject",
-        )?;
+        if find_ldid(&ios).is_none() && find_codesign_allocate(self.root, &ios).is_none() {
+            return Err("sapd-build: no ldid or codesign_allocate: the default inject dylibs must be signed; install one in PATH or the iOS cctools directory, or select components without inject".into());
+        }
         let work = self.out.join("inject-src");
         if work.exists() {
             fs::remove_dir_all(&work)?;
@@ -482,7 +476,7 @@ impl<'a> SapdBuild<'a> {
             })
         })?;
         for library in [&mescal, &store] {
-            checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
+            sign_guest(self.root, &ios, library, None, "sign sapd injection dylib")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
         let compat_dir = match &self.compat {
@@ -1396,6 +1390,24 @@ fn find_ldid(ios: &IosEnv) -> Option<PathBuf> {
         let bundled = ios.cctools.join("ldid");
         oneios_ios::is_executable(&bundled).then_some(bundled)
     })
+}
+
+/// Sign a guest file with ldid or, on a host without it, with OneiOS's own signer and codesign_allocate, under the file's
+/// name as ldid does. False when the host has neither.
+fn sign_guest(root: &Path, ios: &IosEnv, binary: &Path, entitlements: Option<&Path>, what: &str) -> Result<bool> {
+    if let Some(ldid) = find_ldid(ios) {
+        let flag = entitlements.map_or_else(|| "-S".into(), |file| format!("-S{}", file.display()));
+        checked(Command::new(ldid).arg(flag).arg(binary), what)?;
+        return Ok(true);
+    }
+    let Some(allocator) = find_codesign_allocate(root, ios) else { return Ok(false) };
+    let text = || format!("{what}: {} is not a valid UTF-8 path", binary.display());
+    let path = binary.to_str().ok_or_else(text)?;
+    let name = binary.file_name().and_then(|name| name.to_str()).ok_or_else(text)?;
+    let entitlements = entitlements.map(fs::read).transpose()?;
+    let signed = oneios_ios::sign::sign(path, name, entitlements.as_deref(), &allocator)?;
+    println!("sapd-build: {}", signed.line());
+    Ok(true)
 }
 
 fn download(url: &str, output: &Path) -> Result<()> {

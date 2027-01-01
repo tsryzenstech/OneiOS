@@ -1,5 +1,8 @@
 # What the OneiOS Android manager expects (session ABI 1)
 
+In this fork the app is the branch `oneos-app` of `tsryzenstech/OneiOS`, submodule `app/` (`docs/releases.md`,
+"Releasing from this fork"). What follows is upstream's record.
+
 Owner: oneos. The fork is `akshaynexus/OneOS`, branch `oneios` (`/home/akshay/Documents/GitHub/OneOS`), and the
 submodule `app/` of this repository (`.gitmodules`: `branch = oneios`; CI builds the head of that branch, not the
 recorded commit: `docs/building.md` section 7, `docs/releases.md` "CI and releases"; recorded: `0d8fdf5` (2026-11-23: fork branch `takeover-session` on `ff2e4a6`, not merged into `oneios`: the opt-in Android takeover, section 4a; Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 715, 0 failures) on `ff2e4a6` (2026-11-23: fork branch `sm8850-support` on `5568231`, for `oneios`: the tribalfs packages from their three GitHub Packages registries with the environment's token first, JitPack never asked for them (YMGPwcca/OneOS `ab28274`, `590b4a6`); an early return writes the shmem THP mode back too, which the switch now writes only under its stop lock (part of their `403d8b4`); the Galaxy S26 Ultra warned with what is known, not refused (their refusal not taken: `docs/s26.md`); Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 706, 0 failures) on `5568231` (2026-11-23: fork branch `s928w-support` on `726b66a`, for `oneios`: every S24 Ultra model number, the Canadian SM-S928W with its US bootloader and vendor model too, gets the SM-S928B's iOS 27 card, gate and switch, host-tested in `OneiosTest`, `ProfilesTest` and `OneiosScriptTest`; Gradle tests on the build laptop (:core:model:test :core:safety:test :core:root:testDebugUnitTest): 703, 0 failures) on `726b66a` (2026-11-23: fork `oneios` with `0cd45ad`, the boot screen's bar, and `2ef79b6`, CI signs with the shared key, merged into the upstream merge; the merged tree's Gradle tests on the build laptop: 701, 0 failures) on `6abbf5b`, 2026-11-22: upstream OneOS 0.5.32 to 0.5.35 merged (no change to session ABI 1 or the stage layout); before it `43fc1b3`:
@@ -13,14 +16,15 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
 
 ## 1. Runtime package (release-kernel packs it, booter's xnuhost is in it)
 
-- Starting in v0.1.121, the full manager is `com.akshaynexus.oneios` and its launcher is
-  `com.akshaynexus.oneios/com.fahadali.oneos.ui.MainActivity`. The probe has the suffix `.probe`.
+- This fork's manager is `com.tsryzenstech.oneios` (upstream's is `com.akshaynexus.oneios`, a separate app with another
+  signer). The full manager is `com.tsryzenstech.oneios` and its launcher is
+  `com.tsryzenstech.oneios/com.fahadali.oneos.ui.MainActivity`. The probe has the suffix `.probe`.
   Android guest packages are independent. Install the first full APK alongside the previous
   `com.fahadali.oneos`. The new manager can import supported preferences from a matching signer in
   the same Android user. Both managers use the same root-owned iOS stage. Stop iOS and close the
   other manager before migrating or changing files.
 
-- Release asset of `akshaynexus/OneiOS`: `oneios-runtime-<version>-arm64.tar.zst`, and next to it
+- Release asset of `tsryzenstech/OneiOS`: `oneios-runtime-<version>-arm64.tar.zst`, and next to it
   `oneios-runtime-<version>-arm64.tar.zst.sha256` holding one `sha256sum` line (`<64 hex>  <file name>`).
   `<version>` is `[0-9A-Za-z][0-9A-Za-z._-]*`. The app takes the latest release, or a pinned tag.
   The app can also import the same `.tar.zst` from a file ("I have the file"), for builds before a release.

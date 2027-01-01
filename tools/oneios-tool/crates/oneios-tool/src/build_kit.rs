@@ -28,7 +28,7 @@ use crate::build_progress;
 
 type Result<T> = std::result::Result<T, String>;
 
-/// The notice every kit carries; `{version}` is the kit's version.
+/// The notice every kit carries; `{version}` is the kit's version and `{repo}` the publishing repository.
 const NOTICE: &str = "OneiOS SAPD kit {version}
 
 The files the OneiOS app needs to build the storefront-signing (SAPD) service add-on on the phone, without a PC.
@@ -62,7 +62,7 @@ oneios-init, oneios-oslog
                          OneiOS's userland/helpers (MIT).
 NOTICE                   this file.
 
-Sources: https://github.com/akshaynexus/OneiOS (tools/sapd, userland/anisette, userland/helpers) and the pinned
+Sources: https://github.com/{repo} (tools/sapd, userland/anisette, userland/helpers) and the pinned
 references in docs/references.md.
 ";
 
@@ -162,7 +162,7 @@ fn run_builder(root: &Path, jobs: usize, what: &str, args: &[String]) -> Result<
 
 /// The notice of a kit version.
 fn notice(version: &str) -> String {
-    NOTICE.replace("{version}", version)
+    NOTICE.replace("{version}", version).replace("{repo}", oneios_common::repo::REPO)
 }
 
 /// Whether a staged path is one of Apple's (never in a kit).

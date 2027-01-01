@@ -705,6 +705,10 @@ fn metal_record_is_nativemetal(record: &Path) -> bool {
 }
 
 fn metal_notice(root: &Path, guest: &Path, metal: &Path) -> Result<()> {
+    if let Some(base) = path_setting("PACKAGE_BASE_DIR") {
+        // The plug-ins are the base package's, so are their notices (both GPUs' in one file).
+        return copy_file(&base.join("lib/guest/NOTICE"), &guest.join("NOTICE"));
+    }
     let licenses = path_setting("METAL_LICENSES_DIR").unwrap_or_else(|| root.join("external"));
     let record = metal.join("NativeAdrenoMetal.build.json");
     let is_nativemetal = metal_record_is_nativemetal(&record);
@@ -869,6 +873,14 @@ fn metal_a56(root: &Path, guest: &Path) -> Result<()> {
     }
     copy_tree(&metal, &guest.join("OneiOSRadeonMetal.bundle"))?;
     copy_tree(&gl, &guest.join("OneiOSRadeonGL.bundle"))?;
+    if path_setting("PACKAGE_BASE_DIR").is_some() {
+        // Taken from a published package: its records name the sources; metal_notice copied the notices.
+        for (from, name) in [(&dir, "OneiOSRadeonMetal.build.json"), (&dir.join("gl"), "OneiOSRadeonGL.build.json")] {
+            copy_file(&from.join(name), &guest.join(name))?;
+        }
+        println!("package: the A56's GPU plug-ins for {target} from {}", dir.display());
+        return Ok(());
+    }
     oneios_ios::metal::bundle_record(
         root,
         &guest.join("OneiOSRadeonMetal.bundle"),
@@ -945,7 +957,18 @@ fn notices(
     have_kernel: bool,
     with_ikernel: bool,
 ) -> Result<()> {
-    let mut notice = format!("OneiOS runtime {version} (https://github.com/akshaynexus/OneiOS)\n\nThis package holds OneiOS's own code and builds only. It holds no Apple firmware: the iOS image set is\nbuilt by its owner from Apple's restore files and is never part of a release.\n");
+    let mut notice = format!("OneiOS runtime {version} (https://github.com/{})\n\nThis package holds OneiOS's own code and builds only. It holds no Apple firmware: the iOS image set is\nbuilt by its owner from Apple's restore files and is never part of a release.\n", oneios_common::repo::REPO);
+    if let Some(base) = path_setting("PACKAGE_BASE_DIR") {
+        let json = read_json(&base.join("runtime.json"))?;
+        let commit = json.get("git").and_then(|git| json_string(git, "commit")).unwrap_or_default();
+        notice.push_str(&format!(
+            "\nThe kernels, the Metal, OpenGL ES and capture plug-ins, the Reims renderer with its guest bundle, the macOS guest\n\
+             files and the Gunyah host files are unchanged files of the OneiOS runtime {} built from\n\
+             https://github.com/{}/tree/{commit}\n",
+            json_string(&json, "version").unwrap_or_default(),
+            oneios_common::repo::REPO,
+        ));
+    }
     if have_metal {
         notice.push_str("\nlib/guest/ holds OneiOS's iOS plug-ins (the Metal plug-in, the capture plug-in), built from source: their\nlicences and sources are in lib/guest/NOTICE.\n");
     }

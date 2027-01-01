@@ -63,7 +63,7 @@ done
 if [ -n "$FORK" ]; then
   check "status" 0 "@@RESULT stage present" phone status
   out=$(phone status 2>&1)
-  for want in "phone: FAKE0001" "root: yes" "app: com.akshaynexus.oneios 0.4.86 \(versionCode 115\)" "session: none" "@@RESULT runtime 0.1.6 1 bin/xnuhost 1 0" "@@OK status"; do
+  for want in "phone: FAKE0001" "root: yes" "app: com.tsryzenstech.oneios 0.4.86 \(versionCode 115\)" "session: none" "@@RESULT runtime 0.1.6 1 bin/xnuhost 1 0" "@@OK status"; do
     printf '%s\n' "$out" | grep -Eq "^$want" && ok "status: $want" || bad "status: $want" "$(printf '%s' "$out" | tr '\n' '|')"
   done
 else echo "skipped status (no fork root script)"; fi
@@ -89,14 +89,14 @@ rm -rf "$P/.fake/props" "$P/sys/devices/soc0"
 mv "$P/.fake/package.txt" "$P/.fake/package.off"
 check "status without the app" 0 "is not installed" sh -c "'$TOOL' phone status 2>&1; true"
 check "switch without the app: refused, no session" 1 "not installed" phone switch
-sed 's/com.akshaynexus.oneios/com.fahadali.oneos/; s/versionCode=115/versionCode=109/' "$P/.fake/package.off" > "$P/.fake/legacy-package.txt"
+sed 's/com.tsryzenstech.oneios/com.fahadali.oneos/; s/versionCode=115/versionCode=109/' "$P/.fake/package.off" > "$P/.fake/legacy-package.txt"
 check "status: legacy manager only" 0 "^app: com\.fahadali\.oneos 0\.4\.86 \(versionCode 109\)" hs
 echo "legacy preflight" > "$P/.fake/preflight-refuses"
 check "switch: legacy manager reaches preflight" 1 "did not start: @@REFUSED legacy preflight" phone switch
 grep -Fq 'oneios_root.sh switch 109 1' "$W/adb.log" && ok "switch: legacy versionCode" || bad "switch: legacy versionCode"
 rm "$P/.fake/preflight-refuses"
 mv "$P/.fake/package.off" "$P/.fake/package.txt"
-check "status: OneiOS takes precedence over legacy" 0 "^app: com\.akshaynexus\.oneios 0\.4\.86 \(versionCode 115\)" hs
+check "status: OneiOS takes precedence over legacy" 0 "^app: com\.tsryzenstech\.oneios 0\.4\.86 \(versionCode 115\)" hs
 rm "$P/.fake/legacy-package.txt"
 
 # ---- stage and sums against scripts/phone/stage.sh on an equal phone

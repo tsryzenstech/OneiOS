@@ -153,8 +153,8 @@ Check the **model number and chipset**, not just the phone name. A device profil
 
 ### Using a release (on device)
 
-1. Download the **OneiOS APK** and **OneiOS runtime package** from [Latest Release](https://github.com/akshaynexus/OneiOS/releases/latest).
-2. Install the OneiOS APK (`com.akshaynexus.oneios`) on your rooted phone. Grant it root access and open **iOS**.
+1. Download the **OneiOS APK** and **OneiOS runtime package** from [Latest Release](https://github.com/tsryzenstech/OneiOS/releases/latest).
+2. Install the OneiOS APK (`com.tsryzenstech.oneios`) on your rooted phone. It installs beside upstream's app: see [first install](docs/releases.md#first-install-on-the-phone). Grant it root access and open **iOS**.
 3. Let OneiOS fetch the pinned Apple IPSW pieces directly from Apple's CDN and prelink the released `ONEIOS_CRYPTO=original` kernel locally on device — **no Apple binaries are distributed in this repository or its releases**.
 4. Tap **Switch to iOS**. Hold **Volume Up + Volume Down** at any time to return to One UI.
 
@@ -231,7 +231,7 @@ Resolved historical bringup issues and per-release test notes are tracked in [do
 | [`tools/`](tools) | `oneios-tool` Rust CLI (`phone`, `log`, `ioslog`, `kernel`, `image`, `switches`, `json`), standalone Rune desktop app [`oneios-gui`](tools/oneios-gui/README.md), and hardware probes |
 | [`profiles/`](profiles) | Pinned IPSW manifests and per-device host profiles (`host-*.toml`) |
 | [`scripts/`](scripts) | Apple CDN fetchers, image assembly, release pipeline, and `tracker/sync-readme.sh` |
-| [`oneos/`](oneos) & [`app/`](app) | ABI contract and submodule for the OneOS companion app (`akshaynexus/OneOS`, branch `oneios`) |
+| [`oneos/`](oneos) & [`app/`](app) | ABI contract and submodule for the OneOS companion app (branch `oneos-app`, based on `akshaynexus/OneOS`) |
 | [`docs/`](docs) | Architecture, build guide, hardware bringup, GPU stack, switches, device ports, and fork backport runbook |
 
 ---

@@ -71,7 +71,7 @@ SH
   cat > "$P/.fake/bin/dumpsys" <<'SH'
 #!/bin/sh
 case "$1:$2" in
-  package:com.akshaynexus.oneios) cat "$FAKE_PHONE/.fake/package.txt" 2>/dev/null ;;
+  package:com.tsryzenstech.oneios) cat "$FAKE_PHONE/.fake/package.txt" 2>/dev/null ;;
   package:com.fahadali.oneos) cat "$FAKE_PHONE/.fake/legacy-package.txt" 2>/dev/null ;;
 esac
 exit 0
@@ -107,7 +107,7 @@ SU
   chmod +x "$P/.fake/bin/"* "$P/data/adb/ksu/bin/busybox"
   cat > "$P/.fake/package.txt" <<'PKG'
 Packages:
-  Package [com.akshaynexus.oneios] (1a2b3c4):
+  Package [com.tsryzenstech.oneios] (1a2b3c4):
     versionCode=115 minSdk=31 targetSdk=37
     versionName=0.4.86
     signatures=PackageSignatures{9d4c8e1 version:3, signatures:[5ac1f00d], past signatures:[]}
