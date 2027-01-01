@@ -9,9 +9,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Every iOS part that OneiOS's phones use. The last three are opt-in for the plain builder.
+/// Every iOS part that OneiOS's phones use. The last four are opt-in for the plain builder.
 const GUEST_PARTS: &str = "audio,camera,dns,gpsd,misd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,\
-                           oneios-app,installer,passcode,face-id,headset";
+                           oneios-app,installer,passcode,face-id,headset,wallet";
 
 /// What is taken from the base, with the sources it is built from.
 const CARRIED: &[(&str, &[&str])] = &[

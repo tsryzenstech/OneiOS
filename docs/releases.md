@@ -2239,7 +2239,7 @@ has to lie next to it.
 | From the base, unchanged | Built from this checkout |
 |---|---|
 | `kernel.kc` prelink kernels, Hosted XNU's Metal and capture plug-ins, the Galaxy A56 plug-ins, Gunyah's host files | xnuhost, `ikernel`, `ikernel-gpuhost`, the Turnip driver, bridges and helpers, `oneios-tool` for Android |
-| Reims: `libreims_vgpu.so`, `reims-vgpu-compile`, `reims-graphics.bundle`, `guest-mac` | iKernel's guest parts: passcode, Face ID, headset, hotspot (`misd`), camera, Ultra Island and the rest |
+| Reims: `libreims_vgpu.so`, `reims-vgpu-compile`, `reims-graphics.bundle`, `guest-mac` | iKernel's guest parts: passcode, Face ID, headset, Wallet, hotspot (`misd`), camera, Ultra Island and the rest |
 | | the boot add-ons' compatibility libraries, `oneios-anisetted`, `oneios-fairplayd`, the SAPD kit |
 
 The tool compares the sources of the left column with the base's own commit, so that commit has to be in the checkout.
