@@ -1581,7 +1581,9 @@ selection. The setting changes the guest update marker, so no image rebuild
 or icon state reset is needed. Use a matching host and phone tool.
 The same helper puts the [volume slider](../userland/ultra-island/README.md#volume-slider)
 at the right edge, beside the phone's keys. `ikernel-volume-right=0` keeps it
-at the left, separately from the grid setting.
+at the left, separately from the grid setting. It also fits SpringBoard, apps and the
+keyboard to the [square screen](../userland/ultra-island/README.md#screen-corners).
+`ikernel-corner-radius=iphone` keeps the iPhone's round corners.
 
 With the V54 guest stopped, `oneios-tool phone ikernel island` reads the
 installed Ultra Island library SHA-256 and the saved mode, top offset, scale

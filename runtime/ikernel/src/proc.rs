@@ -1291,9 +1291,9 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
         location: sapd_on && compat_on && HAVE_LOCATION.load(Ordering::Relaxed),
         fairplay: sapd_on && HAVE_FAIRPLAY.load(Ordering::Relaxed),
         // ultra-island / camera-zoom existence stays a per-path short-circuited stat: it is only evaluated when the
-        // program is SpringBoard or Camera (so every other spawn stats nothing), unchanged from before.
+        // program is SpringBoard, InputUI or Camera (so every other spawn stats nothing), unchanged from before.
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
-        ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
+        ultra_island: wants_ultra_island_dylib(path, true).is_some() && ultra_island_dylib_exists(),
     };
     let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
     // On-demand Mach-O dependency scan for any Apple system app/daemon not already fully covered
@@ -1415,8 +1415,10 @@ fn ultra_island_dylib_exists() -> bool {
     guest_regular_file_exists(kUltraIslandDylibPath)
 }
 
+/// SpringBoard, and the keyboard's own process for its square corners (userland/ultra-island/README.md).
 fn wants_ultra_island_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
-    (exists && is_program_base(path, b"SpringBoard")).then_some(kUltraIslandDylibPath.to_bytes())
+    let keyboard = strip_cryptex_prefix(path) == b"/Applications/InputUI.app/InputUI";
+    (exists && (keyboard || is_program_base(path, b"SpringBoard"))).then_some(kUltraIslandDylibPath.to_bytes())
 }
 fn camera_zoom_dylib_exists() -> bool {
     guest_regular_file_exists(kCameraZoomDylibPath)
@@ -6415,6 +6417,10 @@ pub(crate) mod tests {
         );
         assert_eq!(wants_ultra_island_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", false), None);
         assert_eq!(wants_ultra_island_dylib(b"/usr/libexec/backboardd", true), None);
+        let keyboard = b"/Applications/InputUI.app/InputUI";
+        assert_eq!(wants_ultra_island_dylib(keyboard, true), Some(kUltraIslandDylibPath.to_bytes()));
+        assert_eq!(wants_ultra_island_dylib(keyboard, false), None);
+        assert_eq!(wants_ultra_island_dylib(b"/private/var/containers/Bundle/Application/A/X.app/InputUI", true), None);
 
         // Fresh injection when launchd stripped DYLD_INSERT_LIBRARIES.
         let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".to_owned()];

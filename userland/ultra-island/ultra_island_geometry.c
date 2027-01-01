@@ -46,6 +46,25 @@ double ultra_scene_corner(double stock, double panel)
     return panel >= 1 && stock > panel ? panel : stock;
 }
 
+bool ultra_square_panel(double panel)
+{
+    return panel >= 1 && panel <= 5;
+}
+
+double ultra_card_corner(double scale, double card)
+{
+    if (!(card > 0) || !(scale < 1))
+        return 0;
+    double lifted = (1 - scale) / 0.08;
+    return lifted < 1 ? card * lifted : card;
+}
+
+double ultra_add_widget_corner(double stock, double height)
+{
+    double capsule = height > 0 ? height / 2 : 0;
+    return stock - 24 > 0 && stock - 24 < capsule ? stock - 24 : capsule;
+}
+
 double ultra_home_grid_expansion(double width, double height, unsigned long columns,
     unsigned long rows, double icon_width, double spacing, double left, double right)
 {
