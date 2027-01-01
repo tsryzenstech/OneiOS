@@ -3927,10 +3927,13 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
-    let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
-    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
+    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & FORK_VALID != 0 {
         return Sys::fail(d::EINVAL_);
     }
+    // The fork group of a bulk listing is always the ATTR_CMNEXT_* one. FileProvider's fpfs_fgetdirentries asks for
+    // ATTR_CMNEXT_EXT_FLAGS without FSOPT_ATTR_CMN_EXTENDED; refused, iCloud Drive could not list its own folders.
+    // What is not known here stays out of the returned set, which the callers read.
+    let options = if list.fork != 0 { a[4] | revision::EXTENDED } else { a[4] };
     let mut walked = [0; path::kMax];
     let mut sealed_parent = None;
     let host = if path::sealed_directory(guest) {
@@ -3978,7 +3981,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
                 cbuf(&cg),
                 &list,
                 &mut rec[..8184],
-                1 | (a[4] & (8 | revision::EXTENDED)),
+                1 | (options & (8 | revision::EXTENDED)),
                 -1,
                 sealed_parent,
             );

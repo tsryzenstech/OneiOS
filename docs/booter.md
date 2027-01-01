@@ -3655,7 +3655,7 @@ on the existing VideoToolbox bridge. No other process inherits it across exec.
 (`clone_unlinked` in `runtime/ikernel/src/bsd_fs.rs`): data, attributes, mode, flags and owner. The path route
 still serves every file that has a name. Biome writes each segment into such a file, so until 2027-01-01 every
 segment, frame store and bookmark ended in `fclonefileat() failed: No such file or directory` (232 lines in a four
-minute boot) and Siri, suggestions and Screen Time history kept nothing.
+minute boot, from biomed, SpringBoard, duetexpertd and linkd).
 
 `STExtractionService` unpacks downloaded MobileAssets with APFS compression: `com.apple.decmpfs` and a resource
 fork up to the size of the file. ext4 and f2fs cannot hold that, `fsetxattr` answers `ENOTSUP` or `E2BIG`, and the
@@ -3666,6 +3666,17 @@ the verified 24C69 cache only, so the files are stored uncompressed and take mor
 
 Both are host-tested and not booted. On the phone: `ikernel: asset extraction: files are written uncompressed`, no
 `store decmpfs xattr`, and no `fclonefileat() failed` in `ioslog`.
+
+### The extended attribute group in a bulk listing
+
+`getattrlistbulk` takes the fork group as `ATTR_CMNEXT_*` whether or not the caller sets `FSOPT_ATTR_CMN_EXTENDED`.
+FileProvider's `fpfs_fgetdirentries` (24C69) asks for `ATTR_CMNEXT_EXT_FLAGS` with `FSOPT_PACK_INVAL_ATTRS` alone.
+Until 2027-01-01 that was `EINVAL`, so every `fetch-children-metadata` job of iCloud Drive failed, its root and trash
+included. The flags themselves are not known here: they stay out of the returned set, which FileProvider checks, and
+its parser's fixed offsets match our record. Such a listing also carries the generation count and document id, as a
+single query with the option does. `ATTR_FORK_*` is still refused.
+
+Host-tested, not booted. On the phone: no `directory N enumeration failed after 0 entries` from fileproviderd.
 
 ### Native camera stream changes
 
