@@ -243,7 +243,8 @@ Limits:
   around Play Integrity or Knox is out of scope.
 - The OneOS part is in the `app/` submodule and needs a change there.
 
-Not built, because step 3 is in `app/` and a button that only returns to One UI would promise too much. The exact change:
+Not built. On 2027-01-01 the owner decided against leaving iOS to pay: Wallet stays a passes app, and Apple Pay stays not
+working. The change it would take, for the record:
 
 - **Guest, `userland/wallet`**: one more row, "Pay with Android (Google Wallet)", with a confirmation, which writes the
   text `after=wallet` to `/private/var/run/oneios/return.request`. Check first that the Wallet app's sandbox may write
@@ -294,7 +295,7 @@ Ranked by value for the cost. The owner is present for each. No card is added an
 | 4 | In One UI with NFC turned off, a root helper opens the NFC HAL, reads its configuration, closes it. Then turn NFC on. Repeat after killing the helper | Small tool, one session | Medium: NFC may need a restart of One UI. No firmware, no factory reset, no vendor settings | Open succeeds, and Android's NFC works afterwards |
 | 5 | Guest test program that lists NearField's protocols and type encodings at run time; no service published | Small tool, same boot as 1 | Low | All protocols of section 2.2 are found, which makes level B possible |
 | 6 | In One UI, check whether Google Wallet opens with a usable card on this phone. Do not pay | Minutes | None | Decides whether "Pay with Android" is worth building |
-| 7 | "Pay with Android" (section 4.2, with the exact change) | Medium, two repositories | Low to medium: it touches the return script | One UI returns as before, then Google Wallet opens after the unlock |
+| 7 | "Pay with Android" (section 4.2). Dropped by the owner on 2027-01-01 | Medium, two repositories | Low to medium: it touches the return script | One UI returns as before, then Google Wallet opens after the unlock |
 | 8 | Tag reading through `oneios-nfcd` and the HAL. Needs 4 and 5 | Large | Medium | An iOS app reads an NDEF tag; the return stays clean |
 | 9 | Our own NDEF tag by host card emulation. Needs 8 | Medium | Medium | Another phone reads our link |
 | 10 | Loyalty pass with our own test reader key, then a real reader. Needs 9 | Large | Medium | The test reader decrypts our test pass |
