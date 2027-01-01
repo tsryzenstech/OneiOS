@@ -210,17 +210,20 @@ pub fn main() -> i32 {
             libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: ended.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         ];
-        let timeout = core.keep_left().map_or(-1, |left| left.as_millis() as libc::c_int + 1);
+        let timeout = core.wait_left().map_or(-1, |left| left.as_millis() as libc::c_int + 1);
         // SAFETY: two valid pollfd entries.
         let ready = unsafe { libc::poll(wait.as_mut_ptr(), 2, timeout) };
         let poll_errno = xh_core::sys::errno();
         let error = ended.take();
-        if ready == 0 && core.keep_left().is_some_and(|left| left.is_zero()) {
-            core.stop(); // no start came
-        }
         if error != 0 && core.running() {
             core.stop();
             send_state(channel, &core, error);
+        }
+        if ready == 0 {
+            // No state goes out when the camera is open again: xnuhost would take it for the answer to a command.
+            if let Err(e) = core.waited() {
+                send_state(channel, &core, e);
+            }
         }
         if ready < 0 && poll_errno != libc::EINTR {
             break;

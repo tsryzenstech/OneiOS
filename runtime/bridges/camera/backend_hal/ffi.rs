@@ -357,6 +357,11 @@ struct Stream {
     paused: bool,
     /// the HAL refused a request or reported a device error: this session cannot be resumed
     failed: bool,
+    /// the request thread runs (it may be inside a call to the HAL)
+    requesting: bool,
+    /// the first request after the last resume, and whether a picture of it or a later one came
+    resumed_at: u32,
+    resumed_frame: bool,
     hal_buffers: bool,
     still_hal_buffers: bool,
     width: usize,
@@ -479,6 +484,9 @@ static STREAM: Mutex<Stream> = Mutex::new(Stream {
     submitting: false,
     paused: false,
     failed: false,
+    requesting: false,
+    resumed_at: 0,
+    resumed_frame: false,
     hal_buffers: false,
     still_hal_buffers: false,
     width: 0,
@@ -779,6 +787,10 @@ fn buffer_done(mut st: MutexGuard<'static, Stream>, r: Returned) {
     }
     let b = &st.buffers[index];
     if r.picture && st.running && b.state.held {
+        // Pictures asked for before a pause still come after it: they do not show that the HAL goes on.
+        let after_resume = !is_still && r.frame.wrapping_sub(st.resumed_at) as i32 >= 0;
+        st.resumed_frame |= after_resume;
+        let b = &st.buffers[index];
         let stamp = st.stamps[(r.frame % 64) as usize];
         let time = if stamp.0 == r.frame && stamp.1 != 0 { stamp.1 } else { crate::util::monotonic_ns() };
         let buffer = b.buffer as usize;
@@ -1006,9 +1018,19 @@ fn still_buffer_free(st: &Stream) -> bool {
     ours.clone().any(|b| !b.state.held)
 }
 
-/// The request thread: a request per free buffer (or, with the HAL's own buffer management, up to its count in
-/// flight), until the stop (`submit`).
+/// The request thread, and its end said to [`HalBackend::pause`].
 fn submit() {
+    request_loop();
+    stream().requesting = false;
+    WAKE.notify_all();
+}
+
+/// How long a pause waits for a request that the HAL is taking. It takes one within a frame's time.
+const REQUEST_WAIT: Duration = Duration::from_millis(200);
+
+/// The requests: a request per free buffer (or, with the HAL's own buffer management, up to its count in
+/// flight), until the stop (`submit`).
+fn request_loop() {
     let mut st = stream();
     while st.submitting {
         let buffer =
@@ -2716,7 +2738,7 @@ impl Backend for HalBackend {
             Ok(()) => {
                 {
                     let mut st = stream();
-                    (st.running, st.submitting) = (true, true);
+                    (st.running, st.submitting, st.requesting) = (true, true, true);
                 }
                 match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
                     Ok(t) => {
@@ -2726,7 +2748,7 @@ impl Backend for HalBackend {
                     }
                     Err(_) => {
                         let mut st = stream();
-                        (st.running, st.submitting) = (false, false);
+                        (st.running, st.submitting, st.requesting) = (false, false, false);
                         "the request thread"
                     }
                 }
@@ -2787,9 +2809,16 @@ impl Backend for HalBackend {
             (st.running, st.submitting, st.paused) = (false, false, true);
             st.sink = None;
             WAKE.notify_all();
+            // The thread may be inside processCaptureRequest, which a HAL that hangs never returns from.
+            let (_st, wait) =
+                WAKE.wait_timeout_while(st, REQUEST_WAIT, |st| st.requesting).unwrap_or_else(PoisonError::into_inner);
+            if wait.timed_out() {
+                cam_log!("hal: a request is still with the HAL after {} ms: no pause", REQUEST_WAIT.as_millis());
+                return false;
+            }
         }
         if let Some(t) = self.submitter.take() {
-            let _ = t.join();
+            let _ = t.join(); // at its end already
         }
         true
     }
@@ -2813,6 +2842,7 @@ impl Backend for HalBackend {
                 .unwrap_or_else(|| st.base_settings.clone());
             st.settings = settings;
             st.stills.metering_from = st.next_frame;
+            (st.resumed_at, st.resumed_frame) = (st.next_frame, false);
             st.sink = Some(sink);
             (st.running, st.submitting, st.paused) = (true, true, false);
             WAKE.notify_all();
@@ -2820,13 +2850,21 @@ impl Backend for HalBackend {
         if self.submitter.is_some() {
             return true;
         }
+        stream().requesting = true;
         match std::thread::Builder::new().name("camera-hal".into()).spawn(submit) {
             Ok(t) => {
                 self.submitter = Some(t);
                 true
             }
-            Err(_) => false, // stop() ends it
+            Err(_) => {
+                stream().requesting = false;
+                false // stop() ends it
+            }
         }
+    }
+
+    fn resumed_frame(&self) -> bool {
+        stream().resumed_frame
     }
 
     fn set_still(&mut self, size: Option<(i32, i32)>) {
