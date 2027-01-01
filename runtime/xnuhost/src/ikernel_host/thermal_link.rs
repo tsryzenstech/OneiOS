@@ -37,7 +37,7 @@ use super::color_transform;
 use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
-
+use super::power_policy::{self, PowerPolicy};
 use super::realtime::{
     boot_init_uclamp_max, is_proactive_soc_bg_eligible_thread, is_thermal_bg_backoff_eligible_thread,
     thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX, UCLAMP_MAX_UNBOUNDED,
@@ -798,6 +798,8 @@ struct BgBackoffState {
     /// Every ceiling this session has set. Linux copies `uclamp.max` to a thread's children, so a thread nobody
     /// recorded that carries one of these got it from a capped parent, not from its own policy.
     used_ceilings: Vec<u32>,
+    /// `uclamp.max` of the threads that are no background ones (`power_policy.rs`); unbounded: none.
+    active_foreground: u32,
 }
 
 impl Default for BgBackoffState {
@@ -812,6 +814,7 @@ impl Default for BgBackoffState {
             boot_cap_lifted: false,
             boot_lift_recheck_ns: 0,
             used_ceilings: Vec::new(),
+            active_foreground: UCLAMP_MAX_UNBOUNDED,
         }
     }
 }
@@ -933,6 +936,7 @@ impl BgThermalBackoff {
         }
         st.active_ceiling = if latched { BATTERY_SAFEGUARD_UCLAMP_MAX } else { UCLAMP_MAX_UNBOUNDED };
         st.active_bg_only = false;
+        st.active_foreground = UCLAMP_MAX_UNBOUNDED;
         st.last_scan_ns = 0;
         if was_active {
             logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)", restored);
@@ -950,12 +954,20 @@ impl BgThermalBackoff {
     #[cfg(test)]
     fn update(&self, level: u32, now_ns: u64) {
         let ceiling = thermal_bg_uclamp_max(level);
-        let refresh_ns = BG_BACKOFF_REFRESH_NS;
-        self.apply(BgRequest { level, ceiling, now_ns, refresh_ns, in_boot: false, proactive_bg_only: false });
+        let (foreground, refresh_ns) = (UCLAMP_MAX_UNBOUNDED, BG_BACKOFF_REFRESH_NS);
+        self.apply(BgRequest {
+            level,
+            ceiling,
+            foreground,
+            now_ns,
+            refresh_ns,
+            in_boot: false,
+            proactive_bg_only: false,
+        });
     }
 
     fn apply(&self, request: BgRequest) {
-        let BgRequest { level, ceiling, now_ns, refresh_ns, in_boot, proactive_bg_only } = request;
+        let BgRequest { level, ceiling, foreground, now_ns, refresh_ns, in_boot, proactive_bg_only } = request;
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return;
@@ -982,7 +994,7 @@ impl BgThermalBackoff {
             }
         }
         let ceiling = if latched { ceiling.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { ceiling };
-        if ceiling >= UCLAMP_MAX_UNBOUNDED {
+        if ceiling >= UCLAMP_MAX_UNBOUNDED && foreground >= UCLAMP_MAX_UNBOUNDED {
             if st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty() {
                 if in_boot {
                     let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
@@ -995,6 +1007,7 @@ impl BgThermalBackoff {
                         }
                     }
                     st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
+                    st.active_foreground = UCLAMP_MAX_UNBOUNDED;
                     st.active_bg_only = false;
                     st.last_scan_ns = 0;
                     if was_active {
@@ -1009,7 +1022,9 @@ impl BgThermalBackoff {
             }
             return;
         }
-        let mode_changed = st.active_ceiling != ceiling || st.active_bg_only != proactive_bg_only;
+        let mode_changed = st.active_ceiling != ceiling
+            || st.active_foreground != foreground
+            || st.active_bg_only != proactive_bg_only;
         if !mode_changed && st.last_scan_ns != 0 && now_ns.saturating_sub(st.last_scan_ns) < refresh_ns {
             return;
         }
@@ -1018,8 +1033,10 @@ impl BgThermalBackoff {
         let threads = self.ops.threads();
         let mut next_applied = HashMap::with_capacity(prev_applied.len().max(16));
         let boot_cap = st.boot_init_cap;
-        if !st.used_ceilings.contains(&ceiling) {
-            st.used_ceilings.push(ceiling);
+        for used in [ceiling, foreground] {
+            if used < UCLAMP_MAX_UNBOUNDED && !st.used_ceilings.contains(&used) {
+                st.used_ceilings.push(used);
+            }
         }
 
         for t in threads {
@@ -1045,7 +1062,15 @@ impl BgThermalBackoff {
                     in_boot,
                 )
             };
-            let mut target = if eligible { ceiling.min(before) } else { before };
+            let limit = if eligible {
+                ceiling.min(foreground)
+            } else if t.policy == super::realtime::SCHED_OTHER {
+                // Never under its floor: Linux refuses that.
+                foreground.max(t.util_min)
+            } else {
+                UCLAMP_MAX_UNBOUNDED
+            };
+            let mut target = limit.min(before);
             if latched {
                 target = target.min(BATTERY_SAFEGUARD_UCLAMP_MAX);
             }
@@ -1082,15 +1107,17 @@ impl BgThermalBackoff {
 
         st.applied = next_applied;
         st.active_ceiling = ceiling;
+        st.active_foreground = foreground;
         st.active_bg_only = proactive_bg_only;
         st.last_scan_ns = now_ns.max(1);
         if mode_changed || (prev_count == 0 && !st.applied.is_empty()) {
             let tag = if level == NOMINAL { "soc-pace" } else { level_name(level) };
             logi!(
-                "ikernel: thermal: bg backoff {} (uclamp.max {} on {} background thread(s); foreground/UI/GPU uncapped)",
+                "ikernel: thermal: bg backoff {} (uclamp.max {} on {} thread(s); foreground/UI/GPU {})",
                 tag,
                 ceiling,
-                st.applied.len()
+                st.applied.len(),
+                if foreground < UCLAMP_MAX_UNBOUNDED { format!("at most {foreground}") } else { "uncapped".to_owned() }
             );
         }
     }
@@ -1107,6 +1134,7 @@ impl BgThermalBackoff {
 struct BgRequest {
     level: u32,
     ceiling: u32,
+    foreground: u32,
     now_ns: u64,
     refresh_ns: u64,
     in_boot: bool,
@@ -1163,6 +1191,7 @@ impl BgPending {
         self.request = Some(BgRequest {
             level: state.level,
             ceiling,
+            foreground: UCLAMP_MAX_UNBOUNDED,
             now_ns,
             refresh_ns,
             in_boot: false,
@@ -1170,7 +1199,14 @@ impl BgPending {
         });
     }
 
-    fn sample_live(&mut self, state: &ThermalState, s25_ultra: bool, proactive: bool, now_ns: u64) {
+    fn sample_live(
+        &mut self,
+        state: &ThermalState,
+        s25_ultra: bool,
+        proactive: bool,
+        limits: power_policy::Limits,
+        now_ns: u64,
+    ) {
         let base = if s25_ultra {
             self.soc.update(state, now_ns)
         } else {
@@ -1178,20 +1214,28 @@ impl BgPending {
         };
         let (pro_ceiling, in_boot) =
             if proactive { self.proactive.update(state.raw.soc, now_ns) } else { (UCLAMP_MAX_UNBOUNDED, false) };
-        let ceiling = base.min(pro_ceiling);
-        let proactive_bg_only = !in_boot && base >= UCLAMP_MAX_UNBOUNDED && pro_ceiling < UCLAMP_MAX_UNBOUNDED;
-        let refresh_ns = if ceiling < UCLAMP_MAX_UNBOUNDED {
-            if in_boot {
-                BOOT_BG_REFRESH_NS
-            } else if proactive_bg_only {
-                PROACTIVE_SOC_REFRESH_NS
-            } else {
-                S25_SOC_REFRESH_NS
-            }
+        let paced = pro_ceiling.min(limits.background);
+        let ceiling = base.min(paced);
+        let proactive_bg_only = !in_boot && base >= UCLAMP_MAX_UNBOUNDED && paced < UCLAMP_MAX_UNBOUNDED;
+        let refresh_ns = if in_boot && ceiling < UCLAMP_MAX_UNBOUNDED {
+            BOOT_BG_REFRESH_NS
+        } else if base < UCLAMP_MAX_UNBOUNDED {
+            S25_SOC_REFRESH_NS
+        } else if pro_ceiling < UCLAMP_MAX_UNBOUNDED {
+            PROACTIVE_SOC_REFRESH_NS
         } else {
+            // Only the power policy's limits: new threads take them from their parents.
             BG_BACKOFF_REFRESH_NS
         };
-        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns, in_boot, proactive_bg_only });
+        self.request = Some(BgRequest {
+            level: state.level,
+            ceiling,
+            foreground: limits.foreground,
+            now_ns,
+            refresh_ns,
+            in_boot,
+            proactive_bg_only,
+        });
     }
 }
 
@@ -1213,7 +1257,12 @@ impl BgTask {
     }
 }
 
-fn bg_worker(bg: BgThermalBackoff, s25_ultra: bool, proactive: bool) -> (onebridges::thermal::Listener, BgTask) {
+fn bg_worker(
+    bg: BgThermalBackoff,
+    s25_ultra: bool,
+    proactive: bool,
+    policy: Option<Arc<PowerPolicy>>,
+) -> (onebridges::thermal::Listener, BgTask) {
     let bg = Arc::new(bg);
     let scanner = bg.clone();
     let pending = Arc::new(Mutex::new(BgPending::default()));
@@ -1242,6 +1291,7 @@ fn bg_worker(bg: BgThermalBackoff, s25_ultra: bool, proactive: bool) -> (onebrid
             state,
             s25_ultra,
             proactive,
+            policy.as_ref().map_or(power_policy::Limits::NONE, |p| p.limits()),
             xh_core::time::monotonic_ns(),
         );
         // A full channel already guarantees a wake for this decision.
@@ -1286,6 +1336,8 @@ pub struct ThermalConfig {
     pub control: Option<ControlReporter>,
     /// Optional KGSL floor boost handle fed atomically from each thermal reading (zero extra PMIC reads).
     pub kgsl: Option<Arc<KgslBoost>>,
+    /// Low Power Mode and the early heat stages; told of every sample before the ceilings are worked out.
+    pub policy: Option<Arc<PowerPolicy>>,
 }
 
 impl std::fmt::Debug for ThermalConfig {
@@ -1323,6 +1375,7 @@ impl Default for ThermalConfig {
             bg_backoff: true,
             control: None,
             kgsl: None,
+            policy: None,
         }
     }
 }
@@ -1466,7 +1519,7 @@ impl ThermalAlsLink {
             let mut fast_bg_cb = None;
             if let Some(bg) = cfg.bg_backoff.then(|| BgThermalBackoff::new_live(battery_latched.clone())).flatten() {
                 let fast = cfg.fast_soc();
-                let (sample, task) = bg_worker(bg, cfg.s25_ultra, fast);
+                let (sample, task) = bg_worker(bg, cfg.s25_ultra, fast, cfg.policy.clone());
                 bg_backoff = Some(task);
                 sample(&init);
                 if fast {
@@ -1486,12 +1539,21 @@ impl ThermalAlsLink {
                 publish_control(control, &init, init_lvl);
             }
 
-            if fast_bg_cb.is_some() || safeguard.is_some() || cfg.kgsl.is_some() || cfg.control.is_some() {
+            if fast_bg_cb.is_some()
+                || safeguard.is_some()
+                || cfg.kgsl.is_some()
+                || cfg.control.is_some()
+                || cfg.policy.is_some()
+            {
                 let sg_sample = safeguard.clone();
                 let kgsl_sample = cfg.kgsl.clone();
                 let control_sample = cfg.control.clone();
-
+                let policy_sample = cfg.policy.clone();
                 t.on_sample(Some(Arc::new(move |st: &ThermalState| {
+                    if let Some(policy) = &policy_sample {
+                        let case = (st.raw.skin != UNKNOWN).then_some(st.raw.skin);
+                        policy.on_case(case, xh_core::time::monotonic_ns());
+                    }
                     if let Some(bg) = &fast_bg_cb {
                         bg(st);
                     }
@@ -2103,7 +2165,7 @@ mod tests {
             started,
             resume: Mutex::new(wait),
         }));
-        let (sample, BgTask::Worker(worker)) = bg_worker(bg, false, false) else { panic!("worker spawn failed") };
+        let (sample, BgTask::Worker(worker)) = bg_worker(bg, false, false, None) else { panic!("worker spawn failed") };
         let hot = ThermalState { level: HEAVY, ..Default::default() };
         sample(&hot);
         scan.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2317,7 +2379,7 @@ mod tests {
         let mut pending = BgPending::default();
         let mut observe = |soc: i32, sec: u64| {
             let state = decide(&Limits::default(), &Raw { skin: 280, battery: 240, soc, ..Raw::default() }, None);
-            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.sample_live(&state, false, true, power_policy::Limits::NONE, sec * 1_000_000_000);
             pending.request.take().unwrap().run(&backoff);
         };
 
@@ -2387,7 +2449,7 @@ mod tests {
         let mut pending = BgPending::default();
         let mut observe = |soc: i32, sec: u64| {
             let state = decide(&Limits::default(), &Raw { skin: 290, battery: 250, soc, ..Raw::default() }, None);
-            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.sample_live(&state, false, true, power_policy::Limits::NONE, sec * 1_000_000_000);
             pending.request.take().unwrap().run(&bg);
         };
         observe(600, 1);
@@ -2413,6 +2475,35 @@ mod tests {
         assert_eq!(hold.update(512, 11 * s), 512, "cooler for six seconds: as warm as it is now");
         assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 12 * s), 512);
         assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 18 * s), UCLAMP_MAX_UNBOUNDED);
+    }
+
+    #[test]
+    fn a_policy_limit_reaches_every_normal_thread_and_goes_away_whole() {
+        let mut audio = guest_thread(524, -8, 0, 1024, "audiomxd");
+        audio.policy = 1;
+        let ops = FakeBgOps::new(
+            vec![
+                guest_thread(521, -8, 0, 1024, "SpringBoard"),
+                guest_thread(522, 10, 0, 1024, "cloudd"),
+                guest_thread(523, -8, 900, 1024, "backboardd"),
+                audio,
+            ],
+            false,
+        );
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        let mut pending = BgPending::default();
+        let low = power_policy::Limits { background: 256, foreground: 768, ..power_policy::Limits::NONE };
+        let mut observe = |limits, sec: u64| {
+            pending.sample_live(&ThermalState::default(), false, false, limits, sec * 1_000_000_000);
+            pending.request.take().unwrap().run(&bg);
+        };
+        observe(low, 1);
+        assert_eq!([521, 522, 523, 524].map(|t| ops.util_max_of(t)), [768, 256, 900, 1024]);
+        started_by(&ops, 521, 525, -4);
+        observe(low, 40);
+        assert_eq!(ops.util_max_of(525), 768);
+        observe(power_policy::Limits::NONE, 41);
+        assert_eq!([521, 522, 523, 524, 525].map(|t| ops.util_max_of(t)), [1024; 5]);
     }
 
     #[test]
@@ -2445,7 +2536,7 @@ mod tests {
         let mut pending = BgPending::default();
         let mut observe = |soc: i32, sec: u64| {
             let state = decide(&Limits::default(), &Raw { skin: 290, battery: 250, soc, ..Raw::default() }, None);
-            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.sample_live(&state, false, true, power_policy::Limits::NONE, sec * 1_000_000_000);
             pending.request.take().unwrap().run(&backoff);
         };
 
@@ -2518,7 +2609,7 @@ mod tests {
         let mut pending = BgPending::default();
         let mut observe = |soc: i32, sec: u64| {
             let state = decide(&Limits::default(), &Raw { skin: 360, battery: 300, soc, ..Raw::default() }, None);
-            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.sample_live(&state, false, true, power_policy::Limits::NONE, sec * 1_000_000_000);
             pending.request.take().unwrap().run(&backoff);
         };
 

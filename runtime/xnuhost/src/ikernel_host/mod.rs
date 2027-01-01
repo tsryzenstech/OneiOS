@@ -35,6 +35,7 @@ pub mod options;
 mod package_apps;
 pub mod panel;
 pub mod pen_link;
+pub mod power_policy;
 pub mod realtime;
 pub mod run;
 mod s24_reclaim;

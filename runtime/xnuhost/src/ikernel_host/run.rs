@@ -393,7 +393,7 @@ fn queue_display_env(env: &mut Vec<String>, settings: &Settings) {
 
 /// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
 /// xnuhost's own words of `ikernel-features`, kept out of what ikernel reads (it has no such feature).
-const XNUHOST_FEATURES: &[&str] = &["guest-oom-first"];
+const XNUHOST_FEATURES: &[&str] = &["guest-oom-first", "low-power", "early-thermal"];
 
 fn features_env(env: &mut Vec<String>, settings: &Settings) {
     let ours = |w: &&str| XNUHOST_FEATURES.contains(&w.trim().trim_start_matches('-'));
@@ -918,6 +918,8 @@ pub fn main(config: &Config) -> i32 {
         panel_hz: panel.hz,
         gpu_level: config.gpu_level,
         gpu_anim_hold_ms: config.gpu_anim_hold_ms,
+        low_power: s.feature_on("low-power"),
+        early_thermal: s.feature_asked("early-thermal"),
     };
     let touch_wire_mode = match (guest_os, s.input) {
         (GuestOs::Ios, _) => super::touch::TouchWireMode::Touch { rotate_deg: config.touch_rotate },
@@ -2053,6 +2055,14 @@ mod tests {
         s.set("ikernel-features", "-guest-oom-first").unwrap();
         features_env(&mut env, &s);
         assert!(env.is_empty());
+        // So are Low Power Mode (on by default) and the early heat stages (off by default).
+        assert!(s.feature_on("low-power") && !s.feature_asked("early-thermal"));
+        s.set("ikernel-features", "early-thermal,-low-power").unwrap();
+        assert!(!s.feature_on("low-power") && s.feature_asked("early-thermal"));
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
+        s.set("ikernel-features", "early-thermal,-early-thermal").unwrap();
+        assert!(!s.feature_asked("early-thermal"));
     }
 
     #[test]

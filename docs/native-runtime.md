@@ -1548,6 +1548,60 @@ Checked and not a cause: `analyticsd` is disabled, and CoreAnalytics' clients lo
 drops such a message (it queues a retry only after an interrupted connection), and
 launchd sees one lookup per process. Swap traffic is 9 to 244 KiB/s in, 0 out.
 
+## Low Power Mode
+
+iOS's own switch (Settings, Control Center, the prompts at 20 and 10 percent) is the only
+control. Written 2027-01-01, host-tested, not booted.
+
+1. iOS announces the mode with the notify key `com.apple.system.lowpowermode` (state 1 or 0),
+   the one `NSProcessInfo.lowPowerModeEnabled` follows. Nothing polls it.
+2. [`oneios-misd`](userland.md#internet-sharing-service), which runs anyway, registers for the key. It reads the state
+   at its start and at each change, and writes it to the sysctl `kern.oneios_low_power`. iKernel takes
+   that write only from `/usr/libexec/oneios-misd`.
+3. The panel link tells xnuhost: the record `IDLP` with 1 or 0 in its second word. It goes only to a client
+   that has sent `IDRC`, because an older xnuhost closes the link at an unknown tag.
+4. xnuhost's `power_policy.rs` works out the limits and hands them to what already enforces such things:
+
+| Limit | Low Power Mode | Through |
+|---|---|---|
+| Frames | 60 a second | `IDRC` (rate in the second word, 0 for none) to iKernel, which holds `backboardd` at SwapBegin until the next frame is due, before it draws. The frame hint gets the same rate |
+| GPU floor, UI threads' `uclamp.min` | none | `kgsl_boost.rs`, as at its `Critical` step |
+| Background threads' `uclamp.max` | 256 | `thermal_link.rs` |
+| Other normal threads' `uclamp.max` | 768 | `thermal_link.rs`; realtime threads are left alone |
+
+Core Animation reads the panel's rate once, at its start, and then runs on a timer of its own (no start in the logs
+registers for the display's vsync), so the cap has to act where a frame begins. A frame over the cap is
+not drawn at all. Touches reach the picture up to one 120 Hz beat later. Apps may still run their own display links
+at 120 Hz; whether iOS slows those in this mode is for the phone to show.
+
+The panel itself stays in its 120 Hz mode and shows each frame for two beats. 90 and 80 Hz do not
+divide 120, so frames would alternate between one and two beats. The GPU's top clock is not
+limited, only its floor is gone: the kernel's limit would outlive a crash and leave One UI slow.
+
+The strictest of these limits, the heat steps and the 55 C battery safeguard always wins. No limit is
+written to a file of the kernel. The ceilings and floors end with the threads that carry them.
+Off switch: `ikernel-features=-low-power`.
+
+`ikernel-features=early-thermal` uses the same path for three stages by case temperature. They
+change after 5 s above and 20 s at 1.5 C below each threshold:
+
+| Case | GPU floor | Background ceiling | Other threads | Frames a second |
+|---|---|---|---|---|
+| 39 C | `Warm` | 448 | no limit | 120 |
+| 42 C | `Hot` | 320 | 896 | 120 |
+| 45 C | `Hot` | 192 | 768 | 60 |
+
+It is off by default until an A/B run shows that it holds the frame rate longer than the later steps do.
+
+On a phone, switch the mode on in Control Center and look for `oneios-misd: Low Power Mode on` in the guest's
+`/private/var/tmp/oneios-misd.log`, `ikernel: Low Power Mode on` and
+`ikernel: display: refresh cap 60 Hz` in iKernel's log, and
+`ikernel: power policy: Low Power Mode on` in xnuhost's. The same lines with `off` and `0 Hz`
+must follow when it is switched off. While scrolling, `the scanout:` must fall from about 120 frames a second to 60
+with steady 16.7 ms intervals. Not known: whether `powerd` accepts the mode on this device. Its
+program was not available to read. In the logs of 2026-12-31 it registers its Low Power Mode service, and
+SpringBoard loads the Control Center module.
+
 ## IPv4-mapped Network.framework connections
 
 Network.framework can set `SO_NECP_CLIENTUUID` before `connectx` on both

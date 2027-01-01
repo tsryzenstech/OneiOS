@@ -10,14 +10,18 @@
  * So this service keeps the state and the client counts, publishes them the way misd does (the dynamic store key
  * "com.apple.MobileInternetSharing" and a notification to every NETRB client), and answers misd's requests. It starts
  * off on every boot, and only programs with the entitlement misd asks for are answered.
+ *
+ * It also passes iOS's Low Power Mode on to iKernel, because it is the one daemon of ours that always runs.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <notify.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <xpc/xpc.h>
 
 /* Private, in the libxpc of every iOS. */
@@ -292,6 +296,36 @@ static void serve(xpc_connection_t connection, bool may_ask) {
     xpc_connection_resume(connection);
 }
 
+/* iOS's Low Power Mode, for the phone. powerd keeps it as the state of a public notification (what
+ * NSProcessInfo.lowPowerModeEnabled reads) and posts that on a change. iKernel passes the number to the Android side,
+ * which then lowers the refresh rate and the clocks (docs/native-runtime.md, "Low Power Mode"). Nothing is polled, and
+ * an iKernel without the sysctl only ignores it. */
+#ifndef LOW_POWER_KEY
+#define LOW_POWER_KEY "com.apple.system.lowpowermode"
+#endif
+#define LOW_POWER_SYSCTL "kern.oneios_low_power"
+static int low_power_told = -1;
+
+static void tell_low_power(int token) {
+    uint64_t state = 0;
+    if (notify_get_state(token, &state) != NOTIFY_STATUS_OK) return;
+    int on = state != 0;
+    if (on == low_power_told) return;
+    if (sysctlbyname(LOW_POWER_SYSCTL, NULL, NULL, &on, sizeof on) != 0) return;
+    low_power_told = on;
+    fprintf(stderr, "oneios-misd: Low Power Mode %s\n", on ? "on" : "off");
+}
+
+static void watch_low_power(void) {
+    int token;
+    if (notify_register_dispatch(LOW_POWER_KEY, &token, queue, ^(int t) { tell_low_power(t); }) != NOTIFY_STATUS_OK) {
+        fprintf(stderr, "oneios-misd: no Low Power Mode notification\n");
+        return;
+    }
+    /* The state as it is: the mode can be on from before this start. */
+    dispatch_async(queue, ^{ tell_low_power(token); });
+}
+
 #ifndef MISD_TEST
 int main(void) {
     queue = dispatch_queue_create("org.oneios.misd", DISPATCH_QUEUE_SERIAL);
@@ -305,6 +339,7 @@ int main(void) {
         }
     });
     dispatch_async(queue, ^{ publish(); });
+    watch_low_power();
     xpc_connection_resume(listener);
     fprintf(stderr, "oneios-misd: listening on " SERVICE ", Personal Hotspot off\n");
     dispatch_main();

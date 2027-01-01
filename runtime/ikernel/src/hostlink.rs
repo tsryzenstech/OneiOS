@@ -189,6 +189,8 @@ const kNoPicturesMagic: u32 = 0x504e4449; // 'IDNP'
 const kColorMatrixMagic: u32 = 0x58434449; // 'IDCX': then 9 floats, row-major, linear light
 const kColorOptInMagic: u32 = 0x4f434449; // 'IDCO'
 const kSensorRateMagic: u32 = 0x52534449; // 'IDSR'
+const kLowPowerMagic: u32 = 0x504c4449; // 'IDLP': iOS's Low Power Mode, 1 on; only to a client that sent 'IDRC'
+const kRefreshCapMagic: u32 = 0x43524449; // 'IDRC': the most often iOS may draw (Hz, 0: no cap)
 const kSensorMagic: u32 = 0x4e534449; // 'IDSN'
 const kDeviceMotionMagic: u32 = 0x4d444449; // 'IDDM'
 const kCompassMotionMagic: u32 = 0x4d434449; // 'IDCM'
@@ -209,11 +211,17 @@ struct PanelState {
 /// services itself, backboardd has the panel link. Each is 0 until it is set, then the interval with kRateSet.
 struct SensorRates {
     changed: AtomicU32,
+    low_power: AtomicU32,   // iOS's Low Power Mode, as oneios-misd tells it
+    refresh_cap: AtomicU32, // 'IDRC': Hz, 0 none
     us: [AtomicU64; kSensors as usize + 1],
 }
 const kRateSet: u64 = 1 << 32;
-static g_own_rates: SensorRates =
-    SensorRates { changed: AtomicU32::new(0), us: [const { AtomicU64::new(0) }; kSensors as usize + 1] };
+static g_own_rates: SensorRates = SensorRates {
+    changed: AtomicU32::new(0),
+    low_power: AtomicU32::new(0),
+    refresh_cap: AtomicU32::new(0),
+    us: [const { AtomicU64::new(0) }; kSensors as usize + 1],
+};
 static g_shared_rates: AtomicPtr<SensorRates> = AtomicPtr::new(ptr::null_mut());
 
 fn sensor_rates() -> &'static SensorRates {
@@ -229,6 +237,40 @@ pub fn init() {
 /// Wake the panel link even if a different guest process changed AOT or panel power.
 pub fn power_changed() {
     shm::wake_all(&sensor_rates().changed);
+}
+
+/// iOS's Low Power Mode changed (the kern.oneios_low_power sysctl): the phone's host is told over the panel link.
+pub fn set_low_power(on: bool) {
+    let rates = sensor_rates();
+    if rates.low_power.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
+        logf!("ikernel: Low Power Mode %s", if on { c"on".as_ptr() } else { c"off".as_ptr() });
+        shm::wake_all(&rates.changed);
+    }
+}
+
+pub fn low_power() -> bool {
+    sensor_rates().low_power.load(Ordering::Acquire) != 0
+}
+
+/// A cap below this is not one the host's policy asks for, and would look like a hang.
+const kLowestRefreshCap: i32 = 30;
+
+fn capped_hz(hz: i32, cap: u32) -> i32 {
+    match i32::try_from(cap) {
+        Ok(cap) if (kLowestRefreshCap..hz).contains(&cap) => cap,
+        _ => hz,
+    }
+}
+
+/// How often iOS draws now: the panel's rate, or less while the host caps it (Low Power Mode, heat).
+pub fn active_refresh_hz() -> i32 {
+    capped_hz(g_refresh_hz.load(Ordering::Relaxed), sensor_rates().refresh_cap.load(Ordering::Relaxed))
+}
+
+fn set_refresh_cap(hz: u32) {
+    if sensor_rates().refresh_cap.swap(hz, Ordering::AcqRel) != hz {
+        logf!("ikernel: display: refresh cap %u Hz (0: none), iOS draws at %d Hz", hz, active_refresh_hz());
+    }
 }
 
 /// Tells the panel's clients of a rate or power mode another process set.
@@ -261,6 +303,7 @@ struct PanelClient {
     gone: bool,        // its connection ended (under g_lock)
     host_shown: bool,  // it takes the pictures the GPU's host shows itself too (under g_lock)
     wants_color: bool, // opted into 'IDCX' via 'IDCO' (under g_lock)
+    wants_low_power: bool, // it sent 'IDRC' (under g_lock)
 }
 
 unsafe fn start_detached(main: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int {
@@ -437,6 +480,13 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
                 libc::pthread_cond_broadcast(g_cond.get());
                 libc::pthread_mutex_unlock(g_lock.get());
                 continue;
+            } else if magic == kRefreshCapMagic {
+                set_refresh_cap(w[0]);
+                libc::pthread_mutex_lock(g_lock.get());
+                (*client).wants_low_power = true;
+                libc::pthread_cond_broadcast(g_cond.get());
+                libc::pthread_mutex_unlock(g_lock.get());
+                continue;
             } else if pkt[0] == b'I' && pkt[1..4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
                 // A newer panel may send additional 20-byte records.
                 continue;
@@ -606,7 +656,7 @@ fn find_sensor_changed(sent: &[u32; kSensors as usize + 1]) -> Option<(usize, u3
 /// it. Each client's input goes to the one sink.
 extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
     unsafe {
-        let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true, wants_color: false };
+        let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true, wants_color: false, wants_low_power: false };
         let fd = client.fd;
         let one: c_int = 1;
         libc::setsockopt(
@@ -629,6 +679,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
         let mut sent_power: c_int = -1;
         let mut sent_sensor_us = [0u32; kSensors as usize + 1]; // a new client samples nothing
         let mut sent_color = 0u32;
+        let mut sent_low_power = false;
         loop {
             let mut hdr = [0u32; 4];
             let mut color_bytes = [0u8; 36];
@@ -638,6 +689,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 && sent_power == c_int::from(brightness::display_power_mode())
                 && find_sensor_changed(&sent_sensor_us).is_none()
                 && !(client.wants_color && sent_color != (*g_panel.get()).color_seq)
+                && !(client.wants_low_power && sent_low_power != low_power())
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
             }
@@ -650,6 +702,13 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 && sensor.is_none()
                 && client.wants_color
                 && sent_color != (*g_panel.get()).color_seq;
+            let cur_low_power = low_power();
+            let low_power_changed = !gone
+                && !power_changed
+                && sensor.is_none()
+                && !color_changed
+                && client.wants_low_power
+                && sent_low_power != cur_low_power;
             if power_changed {
                 sent_power = c_int::from(cur_power);
                 hdr = power_header(cur_power, g_refresh_hz.load(Ordering::Relaxed) as u32);
@@ -665,12 +724,15 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 for (dst, &coeff) in color_bytes.as_chunks_mut::<4>().0.iter_mut().zip(&(*g_panel.get()).color_matrix) {
                     *dst = coeff.to_le_bytes();
                 }
+            } else if low_power_changed {
+                sent_low_power = cur_low_power;
+                hdr = [kLowPowerMagic, u32::from(cur_low_power), 0, 0];
             }
             libc::pthread_mutex_unlock(g_lock.get());
             if gone {
                 break;
             }
-            if power_changed || sensor.is_some() || color_changed {
+            if power_changed || sensor.is_some() || color_changed || low_power_changed {
                 if !write_all(fd, hdr.as_ptr().cast(), size_of_val(&hdr)) {
                     break;
                 }
@@ -2133,7 +2195,7 @@ mod tests {
             }
         }
         drop(panel);
-        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
         let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
         // SAFETY: the test owns the reader and panel state for the whole call.
         unsafe {
@@ -2184,7 +2246,7 @@ mod tests {
             }
         }
         drop(panel);
-        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
         let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
         // SAFETY: the test owns the reader and panel state for the whole call.
         unsafe {
@@ -2199,6 +2261,58 @@ mod tests {
         assert_eq!((got[0].y, got[0].x, got[0].time_ns), (-2.5, 0.0, 1234));
         assert_eq!((got[1].y, got[1].x, got[1].time_ns), (1.25, -3.5, 1234));
         assert_eq!((got[2].a, got[2].b), ((0x07 << 16) | 0x04, 1));
+    }
+
+    #[test]
+    fn a_refresh_cap_only_lowers_the_rate() {
+        assert_eq!(capped_hz(120, 0), 120);
+        assert_eq!(capped_hz(120, 60), 60);
+        assert_eq!(capped_hz(120, 120), 120);
+        assert_eq!(capped_hz(60, 90), 60);
+        assert_eq!(capped_hz(120, 1), 120, "too low to be a cap");
+        assert_eq!(capped_hz(120, u32::MAX), 120);
+    }
+
+    #[test]
+    fn low_power_mode_reaches_only_a_host_that_caps_the_rate() {
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let old = g_shared_rates.load(Ordering::Relaxed);
+        init();
+        let (mut phone, guest) = UnixStream::pair().unwrap();
+        phone.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+        // SAFETY: same entry points as listen_main. The client owns the socket.
+        unsafe {
+            assert_eq!(start_detached(sensor_rate_main, ptr::null_mut()), 0);
+            assert_eq!(start_detached(serve_client, guest.into_raw_fd() as isize as *mut c_void), 0);
+        }
+        let read = move |phone: &mut UnixStream| {
+            let mut bytes = [0u8; 16];
+            phone.read_exact(&mut bytes).unwrap();
+            let words = bytes.as_chunks::<4>().0;
+            core::array::from_fn::<u32, 4, _>(|i| u32::from_le_bytes(words[i]))
+        };
+        assert_eq!(read(&mut phone)[0], kPowerMagic);
+        // On before the host asked: it gets nothing until its IDRC, then the state at once.
+        set_low_power(true);
+        let cap = |hz: u32| {
+            let mut r = b"IDRC".to_vec();
+            r.extend_from_slice(&hz.to_le_bytes());
+            r.extend_from_slice(&[0; 12]);
+            r
+        };
+        phone.write_all(&cap(60)).unwrap();
+        assert_eq!(read(&mut phone), [kLowPowerMagic, 1, 0, 0]);
+        assert_eq!(sensor_rates().refresh_cap.load(Ordering::Acquire), 60);
+        set_low_power(true);
+        set_low_power(false);
+        assert_eq!(read(&mut phone), [kLowPowerMagic, 0, 0, 0]);
+        drop(phone);
+        g_shared_rates.store(old, Ordering::Relaxed);
     }
 
     #[test]
@@ -2246,7 +2360,7 @@ mod tests {
         phone.write_all(&record).unwrap();
         phone.write_all(&record).unwrap(); // the stream is still in step
         drop(phone);
-        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
         touch_main(ptr::from_mut(&mut client).cast());
         g_sink.store(old_sink, Ordering::SeqCst);
         // SAFETY: the test's own descriptor.
@@ -2374,7 +2488,7 @@ mod tests {
         record[16..20].copy_from_slice(&108.883f32.to_le_bytes());
         phone.write_all(&record).unwrap();
         drop(phone);
-        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
         touch_main(ptr::from_mut(&mut client).cast());
         g_sink.store(old_sink, Ordering::SeqCst);
         // SAFETY: the test's own descriptor.

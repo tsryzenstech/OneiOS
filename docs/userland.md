@@ -2202,7 +2202,8 @@ have, so its launchd job stays pruned. Without any owner of `com.apple.MobileInt
 [`oneios-misd`](../userland/ikernel-misd/oneios-misd.c) takes the service over. It keeps the state and the client
 counts, publishes them in the dynamic store under `com.apple.MobileInternetSharing`, and notifies NETRB clients. It
 answers only programs with the entitlement `com.apple.MobileInternetSharing.allow`, as `misd` does. The hotspot is
-off after every boot. Port forwarding and virtual machine networks are refused.
+off after every boot. Port forwarding and virtual machine networks are refused. The same daemon passes iOS's
+[Low Power Mode](native-runtime.md#low-power-mode) to the host.
 
 `fwprep` adds the job `org.oneios.misd` to the launchd cache when `/usr/libexec/oneios-misd` is in the guest and
 removes it with the binary. If the cache already has an owner of the service, that one is kept. The test talks to it

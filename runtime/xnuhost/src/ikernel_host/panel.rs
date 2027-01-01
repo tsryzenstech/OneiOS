@@ -163,6 +163,10 @@ struct Link {
 struct Writer {
     link: Option<Arc<Link>>,
     scanout_active: bool,
+    /// The refresh cap in force (Hz, 0 none), said again to every new link.
+    refresh_cap: u32,
+    /// Say 'IDRC' at all. Without it (`ikernel-features=-low-power`) ikernel never says 'IDLP' and never caps.
+    caps: bool,
 }
 
 impl Writer {
@@ -205,12 +209,16 @@ pub struct Panel {
     shifted_panel: AtomicBool,
     /// Active non-neutral 3x3 row-major linear-RGB display matrix from `IDCX` (`None` when neutral).
     color_matrix: Mutex<Option<[f32; 9]>>,
+    /// Told of iOS's Low Power Mode (`IDLP`).
+    on_low_power: Mutex<Option<LowPowerCallback>>,
     /// Optional observer notified whenever the sanitized colour matrix changes (`None` = neutral/identity).
     on_color: Mutex<Option<ColorCallback>>,
 }
 
 /// Observer invoked whenever `IDCX` changes the active display colour matrix (`None` = neutral/identity).
 pub type ColorCallback = Box<dyn Fn(Option<[f32; 9]>) + Send + Sync>;
+/// Observer of iOS's Low Power Mode.
+pub type LowPowerCallback = Arc<dyn Fn(bool) + Send + Sync>;
 
 impl Panel {
     pub fn new(
@@ -230,6 +238,7 @@ impl Panel {
             scanout_owns_kms: Mutex::new(Arc::new(AtomicBool::new(false))),
             shifted_panel: AtomicBool::new(false),
             color_matrix: Mutex::new(None),
+            on_low_power: Mutex::new(None),
             on_color: Mutex::new(None),
         })
     }
@@ -311,6 +320,23 @@ impl Panel {
         }
     }
 
+    /// Who is told of iOS's Low Power Mode; None: nobody, and ikernel is not asked for it or for a refresh cap.
+    pub fn set_on_low_power(&self, cb: Option<LowPowerCallback>) {
+        self.out.lock().unwrap_or_else(|e| e.into_inner()).caps = cb.is_some();
+        *self.on_low_power.lock().unwrap_or_else(|e| e.into_inner()) = cb;
+    }
+
+    /// The most often iOS may draw (Hz, 0: no cap). ikernel lowers its display ticks with it; a new link is told again.
+    pub fn set_refresh_cap(&self, hz: u32) {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if out.refresh_cap != hz {
+            out.refresh_cap = hz;
+            if out.caps {
+                out.send(&wire::refresh_cap(hz));
+            }
+        }
+    }
+
     /// Whether a link is up.
     pub fn connected(&self) -> bool {
         self.out.lock().unwrap_or_else(|e| e.into_inner()).link.is_some()
@@ -365,9 +391,14 @@ impl Panel {
         let _control = self.control.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
         // Keep the initial records ordered and under a single write timeout.
-        let hello = [wire::color_opt_in(true), wire::no_pictures(true)];
-        let count = if out.scanout_active { 2 } else { 1 };
-        if let Err(e) = (&stream).write_all(hello[..count].as_flattened()) {
+        let mut hello = vec![wire::color_opt_in(true)];
+        if out.scanout_active {
+            hello.push(wire::no_pictures(true));
+        }
+        if out.caps {
+            hello.push(wire::refresh_cap(out.refresh_cap));
+        }
+        if let Err(e) = (&stream).write_all(hello.as_flattened()) {
             loge!("ikernel: panel link: subscription failed: {}", e);
             return;
         }
@@ -445,6 +476,13 @@ impl Panel {
                 PanelMsg::SensorRate { sensor, interval_us } => {
                     let Some(_current) = self.current_control(&link) else { break };
                     (self.on_rate)(sensor, interval_us);
+                }
+                PanelMsg::LowPower { on } => {
+                    let Some(_current) = self.current_control(&link) else { break };
+                    let cb = self.on_low_power.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(cb) = cb {
+                        cb(on);
+                    }
                 }
                 PanelMsg::ColorMatrix { seq } => {
                     let mut payload = [0u8; 36];
@@ -733,6 +771,32 @@ mod tests {
         panel.close();
         wait_ended(&panel, 2);
         assert_eq!(panel.color_matrix(), None);
+    }
+
+    #[test]
+    fn low_power_mode_comes_only_after_the_refresh_cap_record() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let panel = Panel::new(1, Box::new(|_, _| {}), Box::new(|_, _| {}));
+        panel.set_on_low_power(Some(Arc::new(move |on| tx.send(on).unwrap())));
+        panel.set_refresh_cap(60); // before a link: part of its first records
+        panel.connect(listener.local_addr().unwrap());
+        let mut server = accept_panel(&listener);
+        let mut read = |want: wire::ClientMsg| {
+            let mut r = [0u8; 20];
+            server.read_exact(&mut r).unwrap();
+            assert_eq!(wire::ClientMsg::decode(&r), Ok(Some((want, 20))));
+        };
+        read(wire::ClientMsg::RefreshCap(60)); // after the colour record, which accept_panel read
+        panel.set_refresh_cap(60); // no change, nothing said
+        panel.set_refresh_cap(0);
+        read(wire::ClientMsg::RefreshCap(0));
+        for on in [true, false] {
+            server.write_all(&PanelMsg::LowPower { on }.encode()).unwrap();
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(on));
+        }
+        panel.close();
+        wait_ended(&panel, 1);
     }
 
     #[test]
