@@ -31,7 +31,7 @@ impl Key {
         }
         let store = root.join(DEBUG_KEYSTORE);
         if !store.is_file() {
-            return Err(format!("no {PROPERTIES} or {DEBUG_KEYSTORE} (see docs/releases.md, The signing key)"));
+            return Err(format!("no {PROPERTIES} or {DEBUG_KEYSTORE} (see docs/releases.md, The fork's signing key)"));
         }
         let password = "android".to_owned();
         Ok(Self { store, alias: "androiddebugkey".into(), key_password: password.clone(), store_password: password })
