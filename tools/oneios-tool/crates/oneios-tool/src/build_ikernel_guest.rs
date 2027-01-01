@@ -3098,6 +3098,109 @@ static int mic_source_index(const void* id, uint32_t size) {
 }
 "#;
 
+/// The speaker's HAL DSP graph when it has no speaker feedback. C of its own, as above.
+const DSP_PASS_C: &str = r#"
+// OneiOS: iOS gives the Speaker the iPhone's speaker-protection graph, whose second input is the amplifier's current and
+// voltage. This phone's amplifier protects itself and shows iOS neither, so that input has no data, the graph throws on
+// every I/O cycle (47 times a second, with a log line each) and CoreAudio plays the sound as it came. Passing the sound
+// through here gives the same result without the throw. Any other call goes to the graph.
+typedef struct {
+  AudioBufferList* list;
+  const AudioTimeStamp* time;
+  UInt32 frames;
+} DspBus;
+typedef bool (*DspProcess)(const void* graph, const DspBus* in, size_t inCount, DspBus* out, size_t outCount,
+                           const void** error);
+static DspProcess gDspProcess;
+
+static bool dsp_has_data(const DspBus* bus) {
+  if (!bus->list || !bus->frames || !bus->list->mNumberBuffers) return false;
+  for (UInt32 i = 0; i < bus->list->mNumberBuffers; ++i)
+    if (!bus->list->mBuffers[i].mData || !bus->list->mBuffers[i].mDataByteSize) return false;
+  return true;
+}
+static bool dsp_process(const void* graph, const DspBus* in, size_t inCount, DspBus* out, size_t outCount,
+                        const void** error) {
+  bool unfed = false;
+  for (size_t i = 1; in && i < inCount; ++i) unfed |= !dsp_has_data(&in[i]);
+  if (!unfed || !out || outCount != 1 || !dsp_has_data(in) || !dsp_has_data(out) || in->frames != out->frames ||
+      in->list->mNumberBuffers != out->list->mNumberBuffers)
+    return gDspProcess(graph, in, inCount, out, outCount, error);
+  for (UInt32 i = 0; i < in->list->mNumberBuffers; ++i) {
+    const AudioBuffer *from = &in->list->mBuffers[i], *to = &out->list->mBuffers[i];
+    if (from->mNumberChannels != to->mNumberChannels || from->mDataByteSize != to->mDataByteSize)
+      return gDspProcess(graph, in, inCount, out, outCount, error);
+  }
+  for (UInt32 i = 0; i < in->list->mNumberBuffers; ++i)
+    memmove(out->list->mBuffers[i].mData, in->list->mBuffers[i].mData, in->list->mBuffers[i].mDataByteSize);
+  return true;
+}
+
+// The pointer that one of the shared cache's stubs jumps through (adrp x17; add x17, x17; ldr x16, [x17]; br x16), else 0.
+static uint64_t dsp_stub_slot(const uint32_t code[4], uint64_t pc) {
+  if ((code[0] & 0x9f00001f) != 0x90000011 || (code[1] & 0xffc003ff) != 0x91000231 || code[2] != 0xf9400230 ||
+      code[3] != 0xd61f0200)
+    return 0;
+  const uint64_t pages = (uint64_t)((code[0] >> 5 & 0x7ffff) << 2 | (code[0] >> 29 & 3));
+  const uint64_t delta = ((pages ^ 0x100000) - 0x100000) << 12;
+  return (pc & ~(uint64_t)0xfff) + delta + (code[1] >> 10 & 0xfff);
+}
+"#;
+
+/// Puts `dsp_process` between CoreAudio and the graph, in `audiomxd` only (the driver's process).
+const DSP_INSTALL_C: &str = r#"
+static void dsp_install(void) {
+  if (!access("/private/var/oneios/audio-dsp-guard.off", F_OK)) return;
+  void* lib = dlopen("/System/Library/PrivateFrameworks/AudioDSPGraph.framework/AudioDSPGraph", RTLD_NOW);
+  void* graph = lib ? dlsym(lib, "CADSPGraphProcessPCMData") : NULL;
+  void* any = dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
+  Dl_info info;
+  int found = 0;
+  unsigned long size = 0;
+  const uint8_t* stubs = NULL;
+  if (graph && any && dladdr(ptrauth_strip(any, ptrauth_key_function_pointer), &info) && info.dli_fbase)
+    stubs = getsectiondata((const struct mach_header_64*)info.dli_fbase, "__TEXT", "__delay_stubs", &size);
+  const uintptr_t target = (uintptr_t)ptrauth_strip(graph, ptrauth_key_function_pointer);
+  const uintptr_t ours = (uintptr_t)ptrauth_strip((void*)dsp_process, ptrauth_key_function_pointer);
+  for (unsigned long at = 0; stubs && at + 16 <= size; at += 4) {
+    uint64_t* slot = (uint64_t*)dsp_stub_slot((const uint32_t*)(stubs + at), (uint64_t)(uintptr_t)(stubs + at));
+    if (!slot || *slot != target) continue;
+    const vm_address_t page = (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1);
+    if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) break;
+    gDspProcess = (DspProcess)graph;
+    __atomic_store_n(slot, (uint64_t)ours, __ATOMIC_RELEASE);
+    vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
+    found = 1;
+    break;
+  }
+  os_log(gLog, "device 'Speaker': protection graph without feedback: %{public}s",
+         found ? "the sound passes it" : "left as it is");
+}
+"#;
+
+/// Keeps the speaker-protection graph, which cannot run here, from failing on every I/O cycle.
+fn patch_audio_dsp(source: &str) -> Result<String> {
+    let source = replace_once(
+        source,
+        "#include <dlfcn.h>\n",
+        "#include <dlfcn.h>\n#include <mach-o/getsect.h>\n#include <mach/mach.h>\n#include <ptrauth.h>\n",
+        "speaker DSP headers",
+    )?;
+    let start = "static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {\n";
+    let source = replace_once(
+        &source,
+        start,
+        &format!("#if !IDROID_AUDIO_MAC\n{DSP_PASS_C}{DSP_INSTALL_C}#endif\n\n{start}"),
+        "speaker DSP",
+    )?;
+    replace_once(
+        &source,
+        "  (void)speaker_format();\n",
+        "  (void)speaker_format();\n  dsp_install();\n",
+        "speaker DSP start",
+    )
+}
+
 /// Gives `DigitalMic` the input volume control and the data sources that iOS's recording route needs, and says
 /// in both logs whether the microphone is there.
 fn patch_audio_mic(source: &str) -> Result<String> {
@@ -3435,7 +3538,7 @@ fn prepare_dns_bridge(cache: &Path, src: &Path) -> Result<PathBuf> {
 
 fn prepare_audio_driver(cache: &Path, src: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let patched = patch_audio_mic(&patch_audio_driver(&raw)?)?;
+    let patched = patch_audio_dsp(&patch_audio_mic(&patch_audio_driver(&raw)?)?)?;
     let dir = cache.join("guest/audio");
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dst = dir.join("idroid_audio.c");
@@ -5026,8 +5129,15 @@ mod tests {
     fn audio_source() -> String {
         // (both fixtures have this line of the driver; the source has it once)
         let line = "static bool mic_available(void) { return gMic >= 0 && gDemand >= 0; }\n";
-        format!("{AUDIO_FIXTURE}{}", MIC_FIXTURE.replacen(line, "", 1))
+        format!("{DSP_FIXTURE}{AUDIO_FIXTURE}{}", MIC_FIXTURE.replacen(line, "", 1))
     }
+
+    // The lines of the pinned driver that `patch_audio_dsp` edits.
+    const DSP_FIXTURE: &str = r#"
+#include <dlfcn.h>
+static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
+  (void)speaker_format();
+"#;
 
     // The lines of the pinned driver that `patch_audio_mic` edits.
     const MIC_FIXTURE: &str = r#"
@@ -5844,7 +5954,7 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(audio.sources, [cache.join("guest/audio/idroid_audio.c")]);
         assert_eq!(
             fs::read_to_string(&audio.sources[0]).unwrap(),
-            patch_audio_mic(&patch_audio_driver(&audio_source()).unwrap()).unwrap()
+            patch_audio_dsp(&patch_audio_mic(&patch_audio_driver(&audio_source()).unwrap()).unwrap()).unwrap()
         );
         assert_eq!(fs::read_to_string(dir.join("guest/audio/idroid_audio.c")).unwrap(), audio_source());
         assert_eq!(audio.expected_arch, "arm64e");
@@ -6333,6 +6443,91 @@ int main(void) {
         let built =
             Command::new("cc").current_dir(&dir).args(["-std=c11", "mic.c", "-o", "mic", "-lm"]).status().unwrap();
         let ran = built.success() && Command::new(dir.join("mic")).status().unwrap().success();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(ran);
+    }
+
+    #[test]
+    fn a_speaker_graph_without_feedback_passes_the_sound_and_others_run() {
+        assert!(patch_audio_dsp("").is_err() && patch_audio_dsp(&DSP_FIXTURE.repeat(2)).is_err());
+        let patched = patch_audio_dsp(DSP_FIXTURE).unwrap();
+        assert!(patched.find("static void dsp_install(void)") < patched.find("  dsp_install();\n"));
+        let dir = std::env::temp_dir().join(format!("oneios-dsp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let source = [
+            r#"
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint32_t UInt32;
+typedef struct { UInt32 mNumberChannels, mDataByteSize; void* mData; } AudioBuffer;
+typedef struct { UInt32 mNumberBuffers; AudioBuffer mBuffers[1]; } AudioBufferList;
+typedef struct { double mSampleTime; } AudioTimeStamp;
+"#,
+            DSP_PASS_C,
+            r#"
+static int graph_calls;
+static bool graph(const void* g, const DspBus* in, size_t n, DspBus* out, size_t m, const void** error) {
+  (void)g; (void)in; (void)n; (void)out; (void)m; (void)error;
+  ++graph_calls;
+  return false;
+}
+// Runs one cycle; true when the graph was asked.
+static bool asked(const DspBus* in, size_t n, DspBus* out, size_t m) {
+  const int before = graph_calls;
+  const bool done = dsp_process(0, in, n, out, m, 0);
+  assert(done == (graph_calls == before));
+  return !done;
+}
+int main(void) {
+  gDspProcess = graph;
+  float sound[8] = {1, 2, 3, 4, 5, 6, 7, 8}, played[8] = {0}, sense[48] = {0};
+  AudioBufferList a = {1, {{2, sizeof sound, sound}}}, b = {1, {{12, 0, 0}}}, o = {1, {{2, sizeof played, played}}};
+  DspBus in[2] = {{&a, 0, 4}, {&b, 0, 4}}, out = {&o, 0, 4};
+  assert(!asked(in, 2, &out, 1) && !memcmp(sound, played, sizeof sound) && out.frames == 4);
+  in[1].list = 0;
+  assert(!asked(in, 2, &out, 1));
+  in[1].list = &b;
+  b.mBuffers[0] = (AudioBuffer){12, sizeof sense, sense};
+  assert(asked(in, 2, &out, 1));  // feedback: the graph's work
+  in[1].frames = 0;
+  assert(!asked(in, 2, &out, 1));
+  assert(asked(in, 1, &out, 1) && asked(0, 0, &out, 1) && asked(in, 2, 0, 0));
+  // Nothing that could be copied wrongly is copied.
+  out.frames = 3;
+  assert(asked(in, 2, &out, 1));
+  out.frames = 4;
+  o.mBuffers[0].mDataByteSize -= 4;
+  assert(asked(in, 2, &out, 1));
+  o.mBuffers[0].mDataByteSize += 4;
+  o.mBuffers[0].mNumberChannels = 1;
+  assert(asked(in, 2, &out, 1));
+  o.mBuffers[0].mNumberChannels = 2;
+  a.mBuffers[0].mData = 0;
+  assert(asked(in, 2, &out, 1));
+  // adrp x17, +1 and -1 page; add x17, x17, #0x230
+  uint32_t stub[4] = {0xb0000011, 0x9108c231, 0xf9400230, 0xd61f0200};
+  assert(dsp_stub_slot(stub, 0x200004010) == 0x200005230);
+  stub[0] = 0xf0fffff1;
+  assert(dsp_stub_slot(stub, 0x200004010) == 0x200003230);
+  for (int i = 0; i < 4; ++i) {
+    stub[i] ^= 1;
+    assert(!dsp_stub_slot(stub, 0x200004010));
+    stub[i] ^= 1;
+  }
+}
+"#,
+        ]
+        .concat();
+        fs::write(dir.join("dsp.c"), source).unwrap();
+        let built = Command::new("cc")
+            .current_dir(&dir)
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "dsp.c", "-o", "dsp"])
+            .status()
+            .unwrap();
+        let ran = built.success() && Command::new(dir.join("dsp")).status().unwrap().success();
         let _ = fs::remove_dir_all(&dir);
         assert!(ran);
     }

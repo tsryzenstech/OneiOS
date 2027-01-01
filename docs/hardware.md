@@ -4485,6 +4485,27 @@ oneios-tool build_ikernel_guest` (the control, the conversions, unity gain at 0 
 **Phone proof (not booted):** both `opened` lines, `ikernel: mic: iOS started recording` in Voice Memos and with Siri,
 and a Voice Memos recording that plays back.
 
+### iKernel: `failed to run DSP` on every I/O cycle (2027-01-01; host-tested, not booted)
+
+audiomxd logged `HALS_IOStreamDSP.cpp:756 failed to run DSP with error` 8493 times in under four minutes
+(`24C69`, 2026-12-31): about 57 a second, whenever the speaker ran and never otherwise.
+
+- **Cause.** For the iPhone's model VirtualAudio gives the Speaker device the HAL graph `speaker_hal.dspg`. Its first
+  input is the sound, the second one 12 channels of the amplifier's current and voltage. Our Speaker has no input stream
+  (the phone's amplifier protects itself and shows iOS nothing), so the second input has no data and the graph's library
+  throws an exception on each call. That the second input is what fails is an inference from the disassembly and a graph
+  of the same shape on a Mac: one call costs 3 us with both inputs and 50 to 65 us when one has no data. The log hides the
+  error code.
+- **Effect.** None on the sound: CoreAudio then plays it as it came, and the host's report has a signal in those
+  sessions. The exception and the log line run on the audio I/O thread.
+- **Fix.** `iDroidAudio.driver` (in audiomxd) puts a function between CoreAudio and `CADSPGraphProcessPCMData`. When a
+  further input has no data, and the sound's input and output have the same layout, it copies one to the other, which
+  is the result there was. Every other call goes to the graph. The pointer is found by decoding CoreAudio's stubs and
+  comparing the target; if none matches, nothing is changed (`patch_audio_dsp` in `build_ikernel_guest.rs`).
+- **Look for** `device 'Speaker': protection graph without feedback: the sound passes it` once at the start, and no
+  `HALS_IOStreamDSP.cpp:756` while something plays. `left as it is` means that the stub was not found.
+- **Off switch:** an empty file `/private/var/oneios/audio-dsp-guard.off` in the guest, before iOS starts.
+
 ### Takeover speaker: AAudio NO_SERVICE, periods rejected (issue #551; host-tested only, not phone-booted)
 
 **What the logs show** (#517 report 91 Nubia, #486 report 73, #503 report 82, #524 report 93; Android 13, 14, 16 and
