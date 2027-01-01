@@ -13,7 +13,8 @@
 //! streamed yet. [`Hub::start`] streams them on one thread that blocks in poll() on the sockets and an eventfd.
 //! A pending coalesced frame can also set a one-shot timeout. [`display_with_motion`] lets an always-on display
 //! retain only requested motion channels alongside the environmental sensors. [`display`] stops every stream
-//! while iOS's display is off. Closing the hub or process also ends all requests.
+//! while iOS's display is off, a covered proximity sensor's once it is uncovered (the end of a call). Closing the hub
+//! or process also ends all requests.
 //!
 //! Rate: the accelerometer and the gyroscope at `hz` (default 50), the magnetometer at min(hz, 25), the light on
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
@@ -416,8 +417,13 @@ impl Sensor {
         self.socket.as_ref().expect("discovery or active stream")
     }
 
-    fn stream_change(&self, streams: Option<MotionDemand>) -> Option<bool> {
-        let wanted = streams.is_some_and(|motion| motion.wants(self.kind));
+    /// Whether to start or stop this stream. With the display off all stop, but for a proximity sensor that is covered
+    /// (`near`): in a call that is what turned the display off, and only its "far" turns it on again.
+    fn stream_change(&self, streams: Option<MotionDemand>, near: bool) -> Option<bool> {
+        let wanted = match streams {
+            Some(motion) => motion.wants(self.kind),
+            None => self.active && self.kind == Kind::Proximity && near,
+        };
         (!self.dead && wanted != self.active).then_some(wanted)
     }
 
@@ -975,8 +981,9 @@ impl Hub {
         mut reopen: impl FnMut() -> io::Result<Socket>,
     ) {
         let service = self.found.service;
+        let near = self.counts.last_prox_near.load(Relaxed);
         for s in sensors {
-            let Some(start) = s.stream_change(streams) else { continue };
+            let Some(start) = s.stream_change(streams, near) else { continue };
             if start {
                 if s.socket.is_none() {
                     // Port allocation can fail transiently on wake. Leave the sensor eligible
@@ -1109,7 +1116,9 @@ impl Hub {
                         }
                     } else if streams.is_none() {
                         paused_since = Some(Instant::now());
-                        br_info!("sensors: paused: iOS's display is off, every stream stopped on the hub");
+                        let covered = sensors.iter().any(|s| s.active);
+                        let but = if covered { " but the covered proximity sensor's" } else { "" };
+                        br_info!("sensors: paused: iOS's display is off, every stream{but} stopped on the hub");
                     }
                     // Some ready descriptors may just have been closed. Rebuild the poll set.
                     continue;
@@ -1157,6 +1166,10 @@ impl Hub {
                         raw_motion.as_ref(),
                     );
                 }
+            }
+            // Uncovered with the display off: the listener has been told, and nothing is left to wait for.
+            if streams.is_none() && !live.is_empty() {
+                self.set_streams(&mut sensors, streams, Socket::open);
             }
             // Shutdown can race a ready socket or a one-shot delivery deadline.
             if self.stop.load(Relaxed) {

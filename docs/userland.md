@@ -1811,6 +1811,20 @@ leaves Watch and macOS policy unchanged. The fresh and migrated
 job tests passed. An enabled local [SAPD kit](sapd.md#native-ikernel) adds a session-only
 `org.oneios.sapd` job on native iPhone takeover. The installed launchd cache stays unchanged.
 
+**Version 37 (`p1-2-v37`, 2027-01-01).** Two changes, host-tested and not booted.
+
+- Overrides left by old preparations are dropped once. A `true` entry in `disabled.plist` was only cleared
+  together with a missing job definition, so a phone whose cache still had the job kept it disabled for good:
+  `com.apple.healthd` (19 failed lookups a boot from locationd, sleepd, duetexpertd and Settings; Health, the
+  pedometer and Medical ID) and `com.apple.inboxupdaterd` (about 30 from mobileassetd). The migration runs with
+  every runtime update, covers the jobs this policy wants, and marks the file with the enabled override
+  `com.oneios.enabled-jobs.v1`. What is disabled with `launchctl` after that stays disabled.
+- `com.apple.ind` (iCloud storage: quota, offers and notices in Settings) is restored on demand.
+  `com.apple.backupd` stays off: started on demand, its scheduler could begin a backup into the owner's iCloud
+  storage that nobody asked for.
+
+On the phone `ioslog` shows no `failed lookup: name = com.apple.healthd.server`.
+
 **Version 36 (`p1-2-v36`, 2026-12-31).** Restores `com.apple.contextstored` on demand. It owns
 `com.apple.coreduetd.context`, which `dasd` reads for every condition of its activities. With the job disabled,
 `dasd` failed the same read about 430,000 times in a 105 minute S24 Ultra session (about 80 a second, `Code=4099`)
