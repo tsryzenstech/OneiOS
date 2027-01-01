@@ -7,7 +7,7 @@ import java.util.Base64
 /** The only privileged part of package migration. No writes, directory walks or caller-supplied file names. */
 internal object OneosLegacyReader {
     const val LEGACY = "com.fahadali.oneos"
-    const val TARGET = "com.akshaynexus.oneios"
+    const val TARGET = "com.tsryzenstech.oneios"
 
     // The app's own data directory and both UIDs come from Android for the calling user.
     fun trustedDirectory(targetDir: String, legacyDir: String): Boolean {

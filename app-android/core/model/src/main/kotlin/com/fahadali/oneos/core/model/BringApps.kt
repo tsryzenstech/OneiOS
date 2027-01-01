@@ -51,6 +51,9 @@ object BringApps {
 
     /** OneOS's own packages and the known root managers: never offered, never brought. */
     val NEVER = setOf(
+        "com.tsryzenstech.oneios",
+        "com.tsryzenstech.oneios.probe",
+        // Upstream's OneiOS manager can stay installed beside this fork's.
         "com.akshaynexus.oneios",
         "com.akshaynexus.oneios.probe",
         "com.fahadali.oneos",

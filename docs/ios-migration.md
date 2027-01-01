@@ -1,6 +1,8 @@
 # Moving from OneOS to OneiOS
 
-Android installs **OneiOS** (`com.akshaynexus.oneios`) alongside **OneOS** (`com.fahadali.oneos`).
+Android installs **OneiOS** (`com.tsryzenstech.oneios`) alongside **OneOS** (`com.fahadali.oneos`).
+The import below needs both apps signed with the same key. This fork signs with its own, so it offers no import:
+see [This fork](oneios.md#this-fork).
 Finish any setup or running session, close OneOS and open OneiOS in the same Android user or work
 profile. Complete onboarding in OneiOS. If it finds a trusted OneOS installation, the launcher
 offers an import. No phone check starts an import on its own.

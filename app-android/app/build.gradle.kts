@@ -543,7 +543,7 @@ android {
     compileSdk { version = release(37) }
 
     defaultConfig {
-        applicationId = "com.akshaynexus.oneios"
+        applicationId = "com.tsryzenstech.oneios"
         minSdk = 31
         targetSdk = 36
         // Friend build 2: the first build that stages and switches (docs/app/DESIGN.md, build 2).
@@ -898,7 +898,7 @@ abstract class ProbeApkCheckTask : DefaultTask() {
         for (a in FULL_SCREENS) if (m.contains(".ui.$a\"")) problems += "the merged manifest declares $a"
         val permissions = Regex("""<uses-permission\b[^>]*android:name="([^"]+)"""").findAll(m).map { it.groupValues[1] }.toList()
         // 0.4.36 sends reports over HTTPS; AndroidX also protects its private receivers.
-        if (permissions.any { it !in setOf("android.permission.INTERNET", "com.akshaynexus.oneios.probe.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION") }) {
+        if (permissions.any { it !in setOf("android.permission.INTERNET", "com.tsryzenstech.oneios.probe.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION") }) {
             problems += "the merged manifest asks for an unexpected permission"
         }
         if (problems.isNotEmpty()) throw GradleException("OneiOS Probe carries what only OneiOS may:\n  " + problems.distinct().joinToString("\n  "))

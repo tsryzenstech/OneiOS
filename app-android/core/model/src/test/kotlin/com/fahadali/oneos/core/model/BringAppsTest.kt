@@ -8,7 +8,7 @@ import org.junit.Test
 class BringAppsTest {
     @Test
     fun managerPackagesAreNeverGuestApps() {
-        for (id in listOf("com.akshaynexus.oneios", "com.fahadali.oneos")) {
+        for (id in listOf("com.tsryzenstech.oneios", "com.akshaynexus.oneios", "com.fahadali.oneos")) {
             for (pkg in listOf(id, "$id.probe")) {
                 assertFalse(pkg, BringApps.eligible(pkg, system = false, launchable = true))
             }
