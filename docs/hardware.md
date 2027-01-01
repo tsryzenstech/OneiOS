@@ -6951,7 +6951,7 @@ then compare `frame:`, `touch:` and `thermal:` lines. The S23 boot or GPU issue 
   motion + barometer (`CMAltimeter`), `backboardd` proximity near/far dimming, `CoreBrightness` SPU ALS lines, auto-
   brightness following a hand over the front sensor, and autorotation.
 
-## 7j. Fingerprint sensor (2026-12-31; host side only, not run on a phone)
+## 7j. Fingerprint sensor (2026-12-31, in iOS since 2027-01-01; not run on a phone)
 
 The S24 Ultra's ultrasonic sensor (`QFS4008`, Qualcomm, under the display) is reached through the vendor's AIDL HAL
 `android.hardware.biometrics.fingerprint.IFingerprint/default`, version 3. The HAL (`vendor.fingerprint-default`) alone
@@ -6979,6 +6979,8 @@ How One UI's fingerprints stay out of it:
   gatekeeper's delete calls would take One UI's screen lock record with them, so the client does not have them.
 - An error, a lockout, an unknown finger or a dead HAL is never a match. Closing the session, or the death of the
   process, frees the sensor for One UI.
+- One program uses the sensor at a time (`lock` beside the record). An enrollment given up half way leaves no number
+  behind, unless the sensor kept the finger.
 
 The record and the password are in `/data/local/tmp/oneios/config/fingerprint`, readable by root only.
 
@@ -6990,8 +6992,31 @@ What only the phone can answer [U]: whether Samsung's HAL makes a session for a 
 whether it checks the caller, whether it finds the finger without the screen's touches (`fingerctl` sends none), and
 whether the touch controller needs `fod_enable` once system_server is gone.
 
-**Not built: Touch ID in iOS.** Nothing in iOS uses the sensor yet: no link from xnuhost to the guest, no Settings pane
-and no circle on the lock screen. That is the next step once `enroll` and `match` work on the phone.
+### In iOS (2027-01-01; built and host-tested, not booted)
+
+`ikernel-fingerprint=auto|0|1` (`auto`: on for `SM-S928*`, in Android takeover only) gives native iOS the sensor.
+It needs the `passcode,face-id` guest parts.
+
+- **Settings, "Face ID & Passcode"**: a Fingerprints group with a row per finger (rename, delete) and "Add a Fingerprint",
+  which shows the circle and the progress. The names are kept by Settings; the sensor knows numbers only.
+- **Lock screen**: with a finger enrolled, a circle at the sensor's place on the main page, and a faint outline over the
+  PIN pad, whose keys still get every touch. It swells while the sensor reads, turns green or red, and the phone taps.
+  It is hidden in landscape.
+- **The passcode stays above it.** `OneiOSPasscodeUnlockByFinger` is the path Face ID uses, with the same refusal before the
+  first passcode since SpringBoard started. Five misses, or the sensor's own lockout, switch the finger off until the
+  passcode is typed. A touch of an unknown finger on a key under the circle counts as a miss too.
+- **Power.** The sensor is open only while the circle is wanted: screen on, locked, that page or the pad up. Nothing polls.
+- **Not used in apps**: LocalAuthentication prompts do not know it.
+
+The parts: `liboneios-faceid` (`userland/ikernel-faceid/fingerprint.m`) opens `/dev/oneios-finger`, which `ikernel` gives
+only to SpringBoard and Settings; xnuhost (`ikernel_host/finger_link.rs`, the protocol is in its header) answers on
+`finger.sock` beside the guest root and runs the session with the HAL. iOS gets `MATCH`, `MISS` and finger numbers, never
+a picture or a template. `ikernel-fingerprint-place=X,Y,RADIUS` (panel pixels) corrects the place the HAL reports. A HAL
+that does not find the finger by itself is told of the touches on that place (`finger_spot.rs`). On the return to One UI
+the session is closed first, within 1.5 s.
+
+Proof lines: `ikernel: finger: listening on`, `ikernel: finger: enrolled, 1 finger(s) for iOS`, `ikernel: finger: match after`
+in `xnuhost.log`; `oneios-faceid: ... finger: match: unlocked 1` and `oneios-passcode: screen unlocked by finger` in iOS's log.
 
 ## 8. Sources
 

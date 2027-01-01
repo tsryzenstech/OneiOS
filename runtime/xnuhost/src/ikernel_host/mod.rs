@@ -20,6 +20,8 @@ pub mod codec_link;
 pub mod color_transform;
 pub mod control_link;
 pub mod devices;
+pub mod finger_link;
+pub mod finger_spot;
 pub mod gnss_link;
 mod gpu_warmup;
 pub mod haptic;

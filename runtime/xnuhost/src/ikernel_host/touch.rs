@@ -389,6 +389,11 @@ impl Touch {
         self
     }
 
+    /// Where the fingers are now, as shares of the panel, unturned.
+    fn down(&self) -> impl Iterator<Item = (f32, f32)> + '_ {
+        self.slots.iter().filter(|s| s.id >= 0).map(|s| (self.ax.unit(s.x), self.ay.unit(s.y)))
+    }
+
     pub fn protocol(&self) -> MtProtocol {
         self.protocol
     }
@@ -1357,6 +1362,9 @@ fn read_main(
                             }
                             sent
                         });
+                        if super::finger_spot::armed() {
+                            super::finger_spot::moved(t.down());
+                        }
                         if !double {
                             continue;
                         }

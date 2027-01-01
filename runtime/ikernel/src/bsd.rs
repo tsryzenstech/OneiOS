@@ -280,13 +280,44 @@ fn open_camera(flags: c_int, stream: u8) -> Sys {
         if cbuf(&*crate::g_exe_path.get()) != c"/usr/libexec/cameracaptured" || flags & O_ACCMODE != O_RDWR {
             return Sys::fail(d::EACCES_);
         }
+    }
+    open_host_link(c"camera.sock", flags, stream)
+}
+
+/// The phone's fingerprint sensor (xnuhost's `finger_link.rs`; no socket, so ENOENT, with `ikernel-fingerprint=0`).
+/// Only SpringBoard, which matches, and Settings, which adds and deletes, may open it. xnuhost is told which of the two
+/// it is here, not by the program.
+fn open_finger(flags: c_int) -> Sys {
+    // SAFETY: the process's own path, written once at its start.
+    let who = match proc::strip_cryptex_prefix(unsafe { cbuf(&*crate::g_exe_path.get()) }.to_bytes()) {
+        crate::home_cores::kSpringBoard => b'S',
+        b"/Applications/Preferences.app/Preferences" => b'P',
+        _ => return Sys::fail(d::EACCES_),
+    };
+    if !crate::identity::phone() || flags & O_ACCMODE != O_RDWR {
+        return Sys::fail(d::EACCES_);
+    }
+    let link = open_host_link(c"finger.sock", flags | O_CLOEXEC, who);
+    if link.err == 0 {
+        // A stop can cross the end of the request: the write then says EPIPE, as on the haptic link.
+        // SAFETY: only sets this process's own disposition.
+        unsafe { signal(SIGPIPE, SIG_IGN) };
+    }
+    link
+}
+
+/// Connects to a socket xnuhost serves beside the guest root (out of reach of the guest's own paths), checks that its
+/// owner is ours and sends `hello`, which says what was opened.
+fn open_host_link(name: &CStr, flags: c_int, hello: u8) -> Sys {
+    unsafe {
         let mut address: sockaddr_un = zeroed();
         address.sun_family = AF_UNIX as sa_family_t;
         if snprintf(
             address.sun_path.as_mut_ptr(),
             address.sun_path.len(),
-            c"%s/../camera.sock".as_ptr(),
+            c"%s/../%s".as_ptr(),
             path::root().as_ptr(),
+            name.as_ptr(),
         ) >= address.sun_path.len() as c_int
         {
             return Sys::fail(d::ENAMETOOLONG_);
@@ -308,7 +339,7 @@ fn open_camera(flags: c_int, stream: u8) -> Sys {
             close(fd);
             return Sys::fail(d::EACCES_);
         }
-        let sent = send(fd, ptr::from_ref(&stream).cast(), size_of::<u8>(), MSG_NOSIGNAL);
+        let sent = send(fd, ptr::from_ref(&hello).cast(), size_of::<u8>(), MSG_NOSIGNAL);
         if sent != size_of::<u8>() as isize {
             let err = if sent < 0 { errno() } else { EIO };
             close(fd);
@@ -548,6 +579,7 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/oneios-finger" => return open_finger(lflags),
             b"/dev/oneios_fp" => {
                 return match crate::fairplay_keys::open_device(lflags) {
                     Ok(fd) => Sys::ok(fd as u64),
@@ -4311,6 +4343,56 @@ mod tests {
         eprintln!("checked microphone devices");
     }
     use super::*;
+
+    #[test]
+    fn only_springboard_and_settings_reach_the_fingerprint_sensor() {
+        const CHILD: &str = "IKERNEL_TEST_FINGER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success() && stderr.contains("checked the fingerprint device"), "{stderr}");
+            return;
+        }
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("ikernel-finger-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir(&root).unwrap();
+        path::set_root(&std::ffi::CString::new(root.as_os_str().as_encoded_bytes()).unwrap());
+        // SAFETY: the isolated child owns the identity and the returned descriptors.
+        unsafe {
+            let open_as = |exe: &[u8], flags| {
+                crate::global::copy_cstr(&mut *crate::g_exe_path.get(), exe);
+                open_finger(flags)
+            };
+            let springboard = b"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+            let settings = b"/Applications/Preferences.app/Preferences";
+            // Off: there is no socket.
+            assert_eq!(open_as(springboard, O_RDWR), Sys::fail(d::ENOENT_));
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("finger.sock")).unwrap();
+            for exe in [&b"/usr/libexec/audiomxd"[..], b"/private/var/SpringBoard", b""] {
+                assert_eq!(open_as(exe, O_RDWR), Sys::fail(d::EACCES_));
+            }
+            assert_eq!(open_as(springboard, O_RDONLY), Sys::fail(d::EACCES_));
+            let cryptex = b"/System/Cryptexes/OS/Applications/Preferences.app/Preferences";
+            for (exe, who) in [(&springboard[..], b'S'), (settings, b'P'), (cryptex, b'P')] {
+                let result = open_as(exe, O_RDWR);
+                assert_eq!(result.err, 0);
+                let fd = result.v0 as c_int;
+                assert_eq!(fcntl(fd, F_GETFD), FD_CLOEXEC);
+                let mut hello = [0u8];
+                listener.accept().unwrap().0.read_exact(&mut hello).unwrap();
+                assert_eq!(hello[0], who);
+                assert_eq!(close(fd), 0);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("checked the fingerprint device");
+    }
 
     #[test]
     fn file_preallocation_counts_blocks_and_preserves_length() {

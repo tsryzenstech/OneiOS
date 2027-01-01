@@ -39,19 +39,21 @@
  *
  * Protocol (one text line each way, then more lines for ENROLL):
  *   SCAN <ms>   -> MATCH <score> | NOMATCH <best score> | NOFACE | NOTENROLLED | ERROR <why>
- *   ENROLL      -> PROGRESS <n> <N> <yaw> <pitch> (each print taken) ... then ENROLLED <N> | ERROR <why>
- *   ENROLL APPEND  the same, the prints added to the ones there (Apple's second Face ID scan)
- *   ENROLL ... FACES  also FACE <found> <yaw> <pitch> <roll> <width> for every frame (Apple's screen)
+ *   ENROLL      -> PROGRESS <prints> <most> <enough> <yaw> <pitch> (each print taken) ... until the client sends a struct
+ *                  picture_head with FINISH_MAGIC, then ENROLLED <N> | ERROR <why>. One ENROLL is both of Apple's scans
+ *   ENROLL ... FACES  also FACE <found> <yaw> <pitch> <roll> <width> <direction> for every frame (Apple's screen);
+ *                  direction: turn.h's 0..15, or -1
  *   ENROLL ... FRAMES the pictures come from the client: iOS gives the front camera to one process at a time, and Apple's
  *                  enrolment screen holds it for its preview. For each one the daemon sends FRAME and the client answers
  *                  with struct picture_head and its rows (BGRA, upright); a size of 0 = no picture
  *   RESET       -> OK
  *   STATUS      -> STATUS <enrolled prints> <threshold>
- * A client that closes its end cancels a SCAN or ENROLL (the camera goes down at once).
+ * A client that closes its end cancels a SCAN or ENROLL (the camera goes down at once, and nothing is kept).
  *
  * Store: /private/var/mobile/Library/Preferences/org.oneios.faceunlock.plist { prints: [data 128 x float32], threshold: number,
  * revision: number }, mode 0600, owner root (16.5's name: /private/var is kept across boots, var_flash=ufs).
- * threshold: 0.90, a PLACEHOLDER until an impostor check (another person, a photo) sets it.
+ * threshold: 0.90. Different people gave 0.83 at worst on a Mac (do_enroll has the numbers; a small sample, no relatives). A
+ * photo of the enrolled face still matches.
  * Log lines: /dev/console ("faceunlockd: ...").
  */
 #import <objc/message.h>
@@ -78,7 +80,7 @@
 #include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <unistd.h>
-// Camera transport is provided by AVFoundation.       /* /dev/hakios-camera (userland/userland/src/board/camera.h = include/board/camera.h) */
+#include "turn.h"
 
 #ifndef SOCKET_PATH     /* (a host test builds with its own paths) */
 #define SOCKET_PATH     "/var/run/org.oneios.faceunlockd.sock"
@@ -89,8 +91,6 @@
 #define GESTALT_CACHE   "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
 #endif
 #define PEARL_CACHE_KEY "8olRm6C1xqr7AJGpLRnpSw" /* MGCopyAnswer("PearlIDCapability") */
-#define OUT_W           512
-#define OUT_H           384
 #define PRINT_FLOATS    128
 #define DEFAULT_THRESH  0.90
 #define WANT_REVISION   3737841667UL    /* 16.5's faceprint (VNCreateFaceprintRequest private revision 0xDECAF003) */
@@ -153,9 +153,9 @@ err_text(NSError *e, char *buf, size_t size)
 
 // AVFoundation delivers oriented BGRA frames from the native iKernel front camera.
 static CVPixelBufferRef visionFrame;
-static CVPixelBufferRef upright_buffer(const uint8_t *unused)
+/* a grey picture, for the tests before the camera starts */
+static CVPixelBufferRef grey_picture(void)
 {
-    if (visionFrame) return CVPixelBufferRetain(visionFrame);
     CVPixelBufferRef blank = NULL;
     if (CVPixelBufferCreate(NULL, 384, 512, kCVPixelFormatType_32BGRA, NULL, &blank) != kCVReturnSuccess) return NULL;
     CVPixelBufferLockBaseAddress(blank, 0);
@@ -425,7 +425,7 @@ faceprint(CVPixelBufferRef pb, VNFaceObservation *face, NSError *__autoreleasing
 /*
  * Whether Vision can make a faceprint at all, from a grey picture and an invented face, before the camera starts.
  * 24C69 has the faceprint's nets for the Neural Engine only: without the CPU weights (oneios-tool phone ikernel update
- * --face-model) every print fails, and an enrolment would run for 45 s only to say "not enough head angles".
+ * --face-model) every print fails, and an enrolment would run only to say "not enough head angles".
  * A failure is not remembered: the model may be installed under a running daemon.
  */
 static BOOL
@@ -436,7 +436,7 @@ faceprint_works(void)
 		return YES;
 	}
 	@autoreleasepool {
-		CVPixelBufferRef pb = upright_buffer(NULL);
+		CVPixelBufferRef pb = grey_picture();
 		VNFaceObservation *fake = [VNFaceObservation observationWithBoundingBox:CGRectMake(0.25, 0.3, 0.5, 0.4)];
 		NSError *e = nil;
 		/* (no print and no error: a blank picture may give none, so only an error counts) */
@@ -539,11 +539,12 @@ prints_usable(void)
 }
 
 // The single request worker owns the session and waits for new frames off the UI thread.
-struct camera { void *capture; uint64_t sequence; int frames; int client; };
+struct camera { void *capture; uint64_t sequence; int frames; int client; BOOL finish, gone; };
 
 /* ENROLL ... FRAMES: one picture asked of the client (faceid.m sends the same head). */
 struct picture_head { uint32_t magic, width, height, stride; };
 #define PICTURE_MAGIC   0x5246494fu     /* "OIFR" */
+#define FINISH_MAGIC    0x4e46494fu     /* "OIFN", in place of a picture: the enrolment is done, keep its prints */
 #define PICTURE_WAIT    8000            /* ms: the first one also waits for the sensor */
 
 static BOOL
@@ -572,6 +573,11 @@ client_frame(struct camera *c)
 {
 	struct picture_head h;
 	if (send(c->client, "FRAME\n", 6, 0) != 6 || !read_all(c->client, (uint8_t *)&h, sizeof(h))) {
+		c->gone = YES;
+		return NO;
+	}
+	if (h.magic == FINISH_MAGIC) {
+		c->finish = YES;
 		return NO;
 	}
 	if (h.magic != PICTURE_MAGIC || h.width < 64 || h.width > 1280 || h.height < 64 || h.height > 1280 ||
@@ -595,6 +601,7 @@ client_frame(struct camera *c)
 	CVPixelBufferUnlockBaseAddress(pb, 0);
 	if (!ok) {
 		CVPixelBufferRelease(pb);
+		c->gone = YES;
 		return NO;
 	}
 	if (visionFrame) {
@@ -660,7 +667,7 @@ static BOOL camera_open(struct camera *c)
     camera_close(c);
     return NO;
 }
-static BOOL camera_frame(struct camera *c, uint8_t *unused)
+static BOOL camera_frame(struct camera *c)
 {
     if (c->client >= 0) return client_frame(c);
     OIFaceCapture *capture = (__bridge OIFaceCapture *)c->capture;
@@ -678,8 +685,6 @@ static BOOL camera_frame(struct camera *c, uint8_t *unused)
     [capture.condition unlock];
     return received;
 }
-static void remember_exposure(struct camera *c) {}
-static void face_seen(BOOL seen) {}
 
 /* ---- the client ---------------------------------------------------------------------------------------------------------- */
 
@@ -693,6 +698,15 @@ client_gone(int s)
 	char ch;
 	ssize_t r = recv(s, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
 	return r == 0 || (p.revents & (POLLHUP | POLLERR));
+}
+
+/* FINISH from a client that sends no pictures */
+static BOOL
+client_finished(int s)
+{
+	struct pollfd p = { .fd = s, .events = POLLIN };
+	struct picture_head h;
+	return poll(&p, 1, 0) > 0 && read_all(s, (uint8_t *)&h, sizeof(h)) && h.magic == FINISH_MAGIC;
 }
 
 static BOOL
@@ -711,6 +725,75 @@ reply(int s, const char *fmt, ...)
 	return send(s, line, (size_t)n, 0) == n;
 }
 
+/*
+ * A dark picture made readable before Vision looks at it: the brightest hundredth of it brought up to LIGHT_GOAL. Measured
+ * on a Mac with this detector and this faceprint (27 upright pictures, 480 x 640): at a fiftieth of the light the face was
+ * found in 12 pictures and matched itself in none; lifted it was found in 26 and matched in 24, and the nearest other
+ * person stayed at 0.78 (threshold 0.90). *top is the brightest hundredth, 0..255. The caller releases the answer: the
+ * picture itself, or a copy (the camera's own buffer is not ours to write to).
+ */
+#define LIGHT_GOAL      200
+#define LIGHT_MOST      32.0    /* times; above this there is only noise */
+
+static CVPixelBufferRef
+readable_picture(CVPixelBufferRef pb, int *top)
+{
+	*top = 255;
+	if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA ||
+	    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return pb ? CVPixelBufferRetain(pb) : NULL;
+	}
+	size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), stride = CVPixelBufferGetBytesPerRow(pb);
+	const uint8_t *from = CVPixelBufferGetBaseAddress(pb);
+	uint32_t count[256] = { 0 }, all = 0, over = 0;
+	for (size_t y = 4; from && y < h; y += 8) {
+		for (size_t x = 4; x < w; x += 8) {
+			count[from[y * stride + x * 4 + 1]]++;
+			all++;
+		}
+	}
+	int v = 255;
+	while (v > 0 && (over += count[v]) <= all / 100) {
+		v--;
+	}
+	*top = v;
+	double gain = v > 0 ? (double)LIGHT_GOAL / v : 1;
+	CVPixelBufferRef out = NULL;
+	if (gain > 1.5) {
+		NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+		CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &out);
+	}
+	if (out && CVPixelBufferLockBaseAddress(out, 0) == kCVReturnSuccess) {
+		uint8_t table[256];
+		for (int i = 0; i < 256; i++) {
+			table[i] = (uint8_t)fmin(255, i * fmin(gain, LIGHT_MOST) + 0.5);
+		}
+		const uint8_t *lut = table;     /* (a block cannot capture an array) */
+		uint8_t *to = CVPixelBufferGetBaseAddress(out);
+		size_t to_stride = CVPixelBufferGetBytesPerRow(out);
+		dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
+			for (size_t y = h * part / 4; y < h * (part + 1) / 4; y++) {
+				const uint8_t *a = from + y * stride;
+				uint8_t *b = to + y * to_stride;
+				for (size_t x = 0; x < w; x++, a += 4, b += 4) {
+					b[0] = lut[a[0]];
+					b[1] = lut[a[1]];
+					b[2] = lut[a[2]];
+					b[3] = 255;
+				}
+			}
+		});
+		CVPixelBufferUnlockBaseAddress(out, 0);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	return out ?: CVPixelBufferRetain(pb);
+}
+
+/* The least width of a face, as a share of the picture, that a scan compares: 48 points of 480. Measured as above: a face
+ * of 0.10 still matches itself at 0.96 on average and nobody else above 0.78, as one of 0.40 does. */
+#define SCAN_WIDTH      0.10
+#define ENROLL_WIDTH    0.15
+
 static void
 do_scan(int s, int ms)
 {
@@ -728,26 +811,40 @@ do_scan(int s, int ms)
 	}
 	ms = ms < 500 ? 500 : ms > 10000 ? 10000 : ms;
 	struct camera c;
+	uint64_t asked = mach_absolute_time();
 	if (!camera_open(&c)) {
 		reply(s, "ERROR camera");
 		return;
 	}
-	static uint8_t grey[OUT_W * OUT_H];
 	uint64_t t0 = mach_absolute_time();
-	double best = -1;
-	int faces = 0, prints_made = 0;
+	double best = -1, first_frame = -1, first_face = -1, widest = 0, looking = 0;
+	int faces = 0, small = 0, prints_made = 0, lifted = 0, darkest = 255, brightest = 0;
 	BOOL matched = NO;
 	while (ms_since(t0) < ms && !client_gone(s)) {
-		if (!camera_frame(&c, grey)) {
+		if (!camera_frame(&c)) {
 			break;
 		}
+		if (first_frame < 0) {
+			first_frame = ms_since(asked);
+		}
 		@autoreleasepool {
-			CVPixelBufferRef pb = upright_buffer(grey);
+			uint64_t begun = mach_absolute_time();
+			int top;
+			CVPixelBufferRef pb = readable_picture(visionFrame, &top);
+			lifted += pb != visionFrame;
+			darkest = top < darkest ? top : darkest;
+			brightest = top > brightest ? top : brightest;
 			VNFaceObservation *face = pb ? find_face(pb) : nil;
-			face_seen(face != nil);
-			if (face && face.boundingBox.size.width >= 0.15) {
+			looking += ms_since(begun);
+			double width = face ? face.boundingBox.size.width : 0;
+			widest = width > widest ? width : widest;
+			if (face && width < SCAN_WIDTH) {
+				small++;
+			} else if (face) {
 				faces++;
-				remember_exposure(&c);
+				if (first_face < 0) {
+					first_face = ms_since(asked);
+				}
 				NSError *e = nil;
 				NSData *fp = faceprint(pb, face, &e);
 				if (fp) {
@@ -770,9 +867,7 @@ do_scan(int s, int ms)
 			break;
 		}
 	}
-	camera_close(&c);
-	say("scan: %s, best %.3f (threshold %.2f), %d frames, %d faces, %d prints, %.0f ms", matched ? "MATCH" : faces ? "no match" :
-	    "no face", best, threshold, c.frames, faces, prints_made, ms_since(t0));
+	/* (the answer first: stopping the camera session takes its time, and the lock screen is waiting) */
 	if (matched) {
 		reply(s, "MATCH %.3f", best);
 	} else if (faces) {
@@ -780,32 +875,84 @@ do_scan(int s, int ms)
 	} else {
 		reply(s, "NOFACE");
 	}
+	say("scan: %s, best %.3f (threshold %.2f), %d frames, %d faces, %d prints, %.0f ms; first frame after %.0f ms, first face "
+	    "after %.0f ms; %d faces too small, widest %.2f; light %d..%d, %d frames lifted; %.0f ms a frame to look",
+	    matched ? "MATCH" : faces ? "no match" : "no face", best, threshold, c.frames, faces, prints_made, ms_since(asked),
+	    first_frame, first_face, small, widest, darkest, brightest, lifted, c.frames ? looking / c.frames : 0);
+	camera_close(&c);
 }
 
 /*
- * ENROLL: Apple's enrolment asks for a slow circle of the head, so the prints are taken at DIFFERENT head angles:
- * ENROLL_ANGLES prints, each at least MIN_TURN (radians, yaw/pitch from Vision) from all the earlier ones. With "faces"
- * (Apple's screen), every frame is also told as FACE <found> <yaw> <pitch> <roll> <width> (radians; width = the face's
- * share of the picture), for its "position your face" stage and its coaching.
- * (27) A detector that gives no head angles (the legacy FaceCore one): the angles are guessed from where the face is in
- * the picture against the first one seen, and a print is also taken when ANGLE_WAIT ms went by without a new angle.
- * The same person throughout: every print against the average of them; an APPEND (Apple's second scan) against the first
- * scan too.
+ * ENROLL: Apple's enrolment asks for two slow circles of the head. The pictures are looked at from the request until the
+ * client says FINISH (Apple's screen decides when its ring was full twice, or that a partial capture is enough), so its ring
+ * always has a head to follow; until 2027-01 this ended after 8 prints, about six seconds, and the ring froze half full.
+ * Every frame is told as FACE. The prints are one of the straight look, one for each of 16 directions, and one more for
+ * each of 8 sides turned wide (turn.h): TURN_PRINTS = 25 at most. Nothing is saved before FINISH.
+ *
+ * The threshold stays 0.90. A scan takes the best of all prints, so more prints may not bring in strangers:
+ *  - each is kept only if it is the face of the first one: SAME_MEAN against the average of those kept (the old limit, then
+ *    asked at the end) and SAME_CENTRE against the straight one (the old pairwise limit). One that is not is left out and
+ *    its direction stays wanted; CHANGED_MOST in a row end the enrolment.
+ *  - 25 is the order of what two scans of 8 were to keep (16). Measured on a Mac with this faceprint: 14 different faces of
+ *    stock pictures (mostly children, two drawn: a small sample) gave 0.3 to 0.78 against each other, 0.83 at worst in any
+ *    size and light tried.
  */
-#define ENROLL_ANGLES   8
-#define MIN_TURN        0.08
-#define ANGLE_WAIT      1500
+#define ENROLL_TIME     300000  /* ms, for somebody who walks away */
+#define SAME_MEAN       0.80
+#define SAME_CENTRE     0.55
+#define CHANGED_MOST    12
+
+/* the average of some prints, unit length */
+static NSData *
+average(NSArray *some)
+{
+	float mean[PRINT_FLOATS] = { 0 };
+	double n2 = 0;
+	for (NSData *g in some) {
+		const float *v = g.bytes;
+		for (int i = 0; i < PRINT_FLOATS; i++) {
+			mean[i] += v[i];
+		}
+	}
+	for (int i = 0; i < PRINT_FLOATS; i++) {
+		n2 += (double)mean[i] * mean[i];
+	}
+	for (int i = 0; i < PRINT_FLOATS; i++) {
+		mean[i] = (float)(mean[i] / sqrt(n2 > 0 ? n2 : 1));
+	}
+	return [NSData dataWithBytes:mean length:sizeof(mean)];
+}
+
+static BOOL
+same_person(NSArray *kept, NSData *one)
+{
+	return kept.count == 0 || (cosine(one, average(kept)) >= SAME_MEAN && cosine(one, kept[0]) >= SAME_CENTRE);
+}
+
+/* the prints an enrolment may save: those still like the average of them all */
+static NSMutableArray *
+consistent(NSArray *got, double *worst)
+{
+	NSMutableArray *keep = [NSMutableArray array];
+	NSData *avg = average(got);
+	*worst = 1;
+	for (NSData *g in got) {
+		double sc = cosine(g, avg);
+		if (sc >= SAME_MEAN) {
+			[keep addObject:g];
+			*worst = sc < *worst ? sc : *worst;
+		}
+	}
+	return keep;
+}
 
 static void
-do_enroll(int s, BOOL append, BOOL faces, BOOL frames)
+do_enroll(int s, BOOL faces, BOOL frames)
 {
-	say("enroll: request received (append %d, pictures from the screen %d)", append, frames);
+	say("enroll: request received (pictures from the screen %d)", frames);
 	if (!faceprint_works()) {
 		reply(s, "ERROR no faceprint");
 		return;
-	}
-	if (append && !prints_usable()) {
-		append = NO;    /* nothing to add to: a first scan */
 	}
 	struct camera c = { .client = frames ? s : -1 };
 	if (!frames && !camera_open(&c)) {
@@ -813,129 +960,101 @@ do_enroll(int s, BOOL append, BOOL faces, BOOL frames)
 		reply(s, "ERROR camera");
 		return;
 	}
-	static uint8_t grey[OUT_W * OUT_H];
 	NSMutableArray *got = [NSMutableArray array];
-	double yaws[ENROLL_ANGLES], pitches[ENROLL_ANGLES];
-	double cx0 = -1, cy0 = -1, last_print = 0;
-	BOOL said_noprint = NO;
-	int faces_seen = 0;
+	struct turn turn = { 0 };
+	double cx0 = -1, cy0 = -1;
+	BOOL said_noprint = NO, gone = NO;
+	int faces_seen = 0, empty = 0, changed = 0, others = 0;
 	uint64_t t0 = mach_absolute_time();
-	say("enroll: start (append %d, faces %d)", append, faces);
-	while (got.count < ENROLL_ANGLES && ms_since(t0) < 45000 && !client_gone(s)) {
-		if (!camera_frame(&c, grey)) {
-			break;
-		}
-		@autoreleasepool {
-			CVPixelBufferRef pb = upright_buffer(grey);
-			VNFaceObservation *face = pb ? find_face(pb) : nil;
-			face_seen(face != nil);
-			if (face) {
-				faces_seen++;
+	while (ms_since(t0) < ENROLL_TIME && !c.finish) {
+		if (!frames) {
+			gone = client_gone(s);
+			c.finish = !gone && client_finished(s);
+			if (gone || c.finish) {
+				break;
 			}
-			BOOL have_pose = face.yaw != nil;
+		}
+		if (!camera_frame(&c)) {
+			/* (Apple's screen may hold its camera back between its two scans, until "Continue": each wait is 2 to 6 s) */
+			if (c.finish || c.gone || ++empty >= (c.frames ? 20 : 3)) {
+				gone = c.gone;
+				break;
+			}
+			continue;
+		}
+		empty = 0;
+		@autoreleasepool {
+			int top;
+			CVPixelBufferRef pb = readable_picture(visionFrame, &top);
+			VNFaceObservation *face = pb ? find_face(pb) : nil;
 			double yaw = face.yaw ? face.yaw.doubleValue : 0, pitch = face.pitch ? face.pitch.doubleValue : 0;
 			double roll = face.roll ? face.roll.doubleValue : 0, width = face ? face.boundingBox.size.width : 0;
-			if (face && !have_pose) {
+			if (face) {
+				faces_seen++;
+				/* (27) a detector that gives no head angles (the legacy FaceCore one): guessed from where the face is in the
+				 * picture against the first one seen. Vision's y goes up; its pitch is + looking down. */
 				double cx = CGRectGetMidX(face.boundingBox), cy = CGRectGetMidY(face.boundingBox);
 				if (cx0 < 0) {
 					cx0 = cx;
 					cy0 = cy;
 				}
-				yaw = (cx - cx0) * 2.0;
-				pitch = (cy0 - cy) * 2.0;       /* (Vision's y goes up; its pitch is + looking down) */
+				yaw = face.yaw ? yaw : (cx - cx0) * 2.0;
+				pitch = face.pitch ? pitch : (cy0 - cy) * 2.0;
 			}
+			int sector = -1;
+			enum turn_want want = face && width >= ENROLL_WIDTH ? turn_look(&turn, yaw, pitch, &sector) : TURN_NOTHING;
 			if (faces) {
-				reply(s, "FACE %d %.3f %.3f %.3f %.3f", face != nil, yaw, pitch, roll, width);
+				reply(s, "FACE %d %.3f %.3f %.3f %.3f %d", face != nil, yaw, pitch, roll, width, sector);
 			}
-			if (face && width >= 0.15) {
-				remember_exposure(&c);
-				BOOL new_angle = YES;
-				for (NSUInteger i = 0; i < got.count; i++) {
-					if (hypot(yaw - yaws[i], pitch - pitches[i]) < MIN_TURN) {
-						new_angle = NO;
-					}
-				}
-				if (!new_angle && ms_since(t0) - last_print >= ANGLE_WAIT) {
-					new_angle = YES;
-				}
+			if (want != TURN_NOTHING) {
 				NSError *e = nil;
-				NSData *fp = new_angle ? faceprint(pb, face, &e) : nil;
-				if (new_angle && !fp && !said_noprint) {
+				NSData *fp = faceprint(pb, face, &e);
+				if (!fp && !said_noprint) {
 					char b[240];
 					said_noprint = YES;
 					say("enroll: no faceprint (%s)", err_text(e, b, sizeof(b)));
 				}
-				if (fp) {
-					yaws[got.count] = yaw;
-					pitches[got.count] = pitch;
+				if (fp && !same_person(got, fp)) {
+					others++;
+					changed++;
+				} else if (fp) {
+					changed = 0;
 					[got addObject:fp];
-					last_print = ms_since(t0);
-					/* + the head angle of this print (radians): Apple's ring wants a 3 x 3 pose grid */
-					reply(s, "PROGRESS %lu %d %.3f %.3f", (unsigned long)got.count, ENROLL_ANGLES, yaw, pitch);
+					turn_keep(&turn, want, sector);
+					/* + the most and the least there can be, and the head angle of this print (radians) */
+					reply(s, "PROGRESS %lu %d %d %.3f %.3f", (unsigned long)got.count, TURN_PRINTS, TURN_ENOUGH, yaw, pitch);
 				}
 			}
 			if (pb) {
 				CVPixelBufferRelease(pb);
 			}
 		}
+		if (changed >= CHANGED_MOST) {
+			break;
+		}
 	}
-	camera_close(&c);
-	if (got.count < ENROLL_ANGLES) {
-		say("enroll: %lu of %d angles (%d frames, %d faces), not kept", (unsigned long)got.count, ENROLL_ANGLES, c.frames,
-		    faces_seen);
-		reply(s, "ERROR %s", client_gone(s) ? "cancelled" : "not enough head angles");
+	say("enroll: %s after %.0f s: %lu prints, %d of %d directions, %d wide, %d not like the first, %d frames, %d faces",
+	    c.finish ? "finish" : gone ? "cancelled" : changed >= CHANGED_MOST ? "another face" : empty ? "no pictures" : "time is up",
+	    ms_since(t0) / 1000, (unsigned long)got.count, turn_bits(turn.near), TURN_SECTORS, turn_bits(turn.wide), others, c.frames,
+	    faces_seen);
+	double worst = 1;
+	NSMutableArray *keep = consistent(got, &worst);
+	if (!c.finish || keep.count < TURN_ENOUGH) {
+		reply(s, "ERROR %s", gone ? "cancelled" : changed >= CHANGED_MOST ? "the face changed" : c.finish ?
+		    "not enough head angles" : "the scan stopped");
+		camera_close(&c);
 		return;
 	}
-	/* the same person throughout: each against the average */
-	float mean[PRINT_FLOATS] = { 0 };
-	for (NSData *g in got) {
-		const float *v = g.bytes;
-		for (int i = 0; i < PRINT_FLOATS; i++) {
-			mean[i] += v[i];
-		}
-	}
-	double n2 = 0;
-	for (int i = 0; i < PRINT_FLOATS; i++) {
-		n2 += (double)mean[i] * mean[i];
-	}
-	for (int i = 0; i < PRINT_FLOATS; i++) {
-		mean[i] = (float)(mean[i] / sqrt(n2 > 0 ? n2 : 1));
-	}
-	NSData *avg = [NSData dataWithBytes:mean length:sizeof(mean)];
-	double worst = 1, pair_worst = 1;
-	for (NSUInteger i = 0; i < got.count; i++) {
-		double sc = cosine(got[i], avg);
-		worst = sc < worst ? sc : worst;
-		for (NSUInteger j = i + 1; j < got.count; j++) {
-			double p = cosine(got[i], got[j]);
-			pair_worst = p < pair_worst ? p : pair_worst;
-		}
-	}
-	/* a second scan must be the face of the first */
-	double to_first = 1;
-	for (NSData *g in append ? got : @[]) {
-		double best = -1;
-		for (NSData *p in prints) {
-			double sc = cosine(g, p);
-			best = sc > best ? sc : best;
-		}
-		to_first = best < to_first ? best : to_first;
-	}
-	if (worst < 0.80 || pair_worst < 0.55 || to_first < 0.75) {
-		say("enroll: prints disagree (to the average %.3f, pairwise %.3f, to the first scan %.3f), not kept", worst, pair_worst,
-		    to_first);
-		reply(s, "ERROR the face changed");
-		return;
-	}
-	if (append) {
-		[prints addObjectsFromArray:got];
-	} else {
-		prints = got;
-	}
+	NSMutableArray *before = prints;
+	prints = keep;
 	BOOL ok = save_store();
-	say("enroll: %lu prints kept (to the average %.3f, pairwise %.3f, to the first scan %.3f), saved %d",
-	    (unsigned long)prints.count, worst, pair_worst, to_first, ok);
+	if (!ok) {
+		prints = before;
+	}
+	say("enroll: %lu prints kept of %lu (worst to the average %.3f), saved %d", (unsigned long)keep.count,
+	    (unsigned long)got.count, worst, ok);
 	reply(s, ok ? "ENROLLED %lu" : "ERROR saving", (unsigned long)prints.count);
+	camera_close(&c);
 }
 
 /* ---- who may ask ------------------------------------------------------------------------------------------------------- */
@@ -986,8 +1105,8 @@ serve(int s)
 	if (sscanf(line, "SCAN %d", &ms) == 1) {
 		do_scan(s, ms);
 	} else if (strncmp(line, "ENROLL", 6) == 0 && (line[6] == 0 || line[6] == ' ')) {
-		/* ENROLL [APPEND] [FACES] [FRAMES]: APPEND = Apple's second Face ID scan; FACES = every frame told */
-		do_enroll(s, strstr(line, " APPEND") != NULL, strstr(line, " FACES") != NULL, strstr(line, " FRAMES") != NULL);
+		/* ENROLL [FACES] [FRAMES]: FACES = every frame told */
+		do_enroll(s, strstr(line, " FACES") != NULL, strstr(line, " FRAMES") != NULL);
 	} else if (strcmp(line, "RESET") == 0) {
 		[prints removeAllObjects];
 		save_store();
@@ -1007,9 +1126,7 @@ static int
 selftest(void)
 {
 	@autoreleasepool {
-		static uint8_t grey[OUT_W * OUT_H];
-		memset(grey, 128, sizeof(grey));
-		CVPixelBufferRef pb = upright_buffer(grey);
+		CVPixelBufferRef pb = grey_picture();
 		if (!pb) {
 			say("selftest: FAIL no picture buffer");
 			return 1;

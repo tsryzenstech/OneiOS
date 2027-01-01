@@ -13,6 +13,11 @@
 //! biometrics/common/aidl_api, gatekeeper/aidl_api, security/keymint/aidl_api). [I] until a phone answers.
 
 use super::{aidl, error_text, parcel, Hal, Object, Parcel, Reader};
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -38,7 +43,10 @@ pub const ENROLL: u32 = 3; // enroll(HardwareAuthToken): ICancellationSignal
 pub const AUTHENTICATE: u32 = 4; // authenticate(long operationId): ICancellationSignal
 pub const ENUMERATE: u32 = 6;
 pub const REMOVE: u32 = 7; // removeEnrollments(int[])
+pub const RESET_LOCKOUT: u32 = 10; // resetLockout(HardwareAuthToken)
 pub const CLOSE: u32 = 11;
+pub const POINTER_DOWN: u32 = 12; // onPointerDown(int pointerId, int x, int y, float minor, float major)
+pub const POINTER_UP: u32 = 13; // onPointerUp(int pointerId)
 const CANCEL: u32 = 1; // ICancellationSignal.cancel(), one way
 
 // IGatekeeper. Its code 1 is deleteAllUsers(), which would take One UI's screen lock with it, and 2 deleteUser(int):
@@ -197,6 +205,11 @@ pub enum Event {
     Died,
     /// Android's system_server came back: the sensor is One UI's again.
     OneUi,
+    /// Not the HAL's: whoever asked wants no answer any more ([`Fingerprint::sender`]).
+    Stop,
+    /// Not the HAL's: the screen saw a finger come down on the sensor's place (its pixels), or go (None). For a HAL that
+    /// does not find the finger by itself.
+    Touch(Option<(i32, i32)>),
     Other(u32),
 }
 
@@ -236,6 +249,9 @@ pub enum Op<'a> {
     Cancel,
     Enumerate,
     Remove(&'a [i32]),
+    ResetLockout(&'a AuthToken),
+    PointerDown(i32, i32),
+    PointerUp,
     Close,
 }
 
@@ -247,6 +263,8 @@ pub trait Port {
 }
 
 const ONE_UI_IS_BACK: &str = "One UI is starting: the sensor is left to it";
+/// What an operation ended by [`Event::Stop`] fails with.
+pub const STOPPED: &str = "stopped";
 
 /// Whether One UI's framework runs: a process whose first argument is "system_server".
 pub fn system_server_running() -> bool {
@@ -272,6 +290,7 @@ fn ask<T>(port: &mut dyn Port, op: Op<'_>, what: &str, pick: impl Fn(&Event) -> 
             None => return Err(format!("{what}: no answer in {} s", PROMPT.as_secs())),
             Some(Event::Died) => return Err(format!("{what}: the HAL's process died")),
             Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
+            Some(Event::Stop) => return Err(STOPPED.to_owned()),
             Some(Event::Error(e, v)) => return Err(format!("{what}: error {e} (vendor {v})")),
             Some(e) => {
                 if let Some(v) = pick(&e) {
@@ -299,6 +318,24 @@ pub fn only_ours(port: &mut dyn Port, ours: &[i32]) -> Result<Vec<i32>, String> 
     Ok(there)
 }
 
+/// Ends the enrollment or authentication under way, and waits for the HAL to say so (it answers a cancel with an error):
+/// else that late error would be taken for the answer to the next question.
+fn cancel(port: &mut dyn Port) {
+    if port.send(Op::Cancel).is_err() {
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(1);
+    while !matches!(
+        port.wait(until.saturating_duration_since(Instant::now())),
+        None | Some(Event::Error(..) | Event::Died | Event::OneUi)
+    ) {}
+}
+
+/// Tells the HAL of a finger on the screen; one that finds the finger itself is never told ([`Event::Touch`]).
+fn touched(port: &mut dyn Port, at: Option<(i32, i32)>) {
+    let _ = port.send(at.map_or(Op::PointerUp, |(x, y)| Op::PointerDown(x, y)));
+}
+
 /// Enrolls one more finger: its number. `token` turns the HAL's challenge into the gatekeeper's token; `progress` is
 /// told the pictures still wanted. A cancelled or failed enrollment keeps nothing (the HAL's contract).
 pub fn enroll(
@@ -323,11 +360,19 @@ pub fn enroll(
         loop {
             match port.wait(until.saturating_duration_since(Instant::now())) {
                 None => {
-                    let _ = port.send(Op::Cancel);
+                    cancel(port);
                     return Err(format!("the enrollment was not finished in {} s", most.as_secs()));
                 }
                 Some(Event::Died) => return Err("the HAL's process died".to_owned()),
                 Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
+                Some(Event::Stop) => {
+                    cancel(port);
+                    return Err(STOPPED.to_owned());
+                }
+                Some(e @ Event::Touch(at)) => {
+                    touched(port, at);
+                    progress(&e);
+                }
                 Some(Event::Error(e, v)) => return Err(format!("the enrollment ended: error {e} (vendor {v})")),
                 Some(Event::Progress(id, 0)) if id != 0 && !there.contains(&id) => return Ok(id),
                 Some(Event::Progress(_, 0)) => {
@@ -368,7 +413,7 @@ pub fn authenticate(
     loop {
         match port.wait(until.saturating_duration_since(Instant::now())) {
             None => {
-                let _ = port.send(Op::Cancel);
+                cancel(port);
                 return Ok(if misses > 0 { Verdict::NoMatch(misses) } else { Verdict::NoFinger });
             }
             Some(Event::Matched(id)) if ours.contains(&id) => return Ok(Verdict::Match(id)),
@@ -376,6 +421,14 @@ pub fn authenticate(
             Some(Event::Lockout(_)) => return Ok(Verdict::Lockout),
             Some(Event::Died) => return Err("the HAL's process died".to_owned()),
             Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
+            Some(Event::Stop) => {
+                cancel(port);
+                return Err(STOPPED.to_owned());
+            }
+            Some(e @ Event::Touch(at)) => {
+                touched(port, at);
+                progress(&e);
+            }
             Some(Event::Error(e, v)) => return Err(format!("the sensor stopped: error {e} (vendor {v})")),
             Some(e) => {
                 misses += u32::from(e == Event::NoMatch);
@@ -387,7 +440,13 @@ pub fn authenticate(
 
 /// Removes our fingers, and only those.
 pub fn remove_ours(port: &mut dyn Port, ours: &[i32]) -> Result<Vec<i32>, String> {
+    remove(port, ours, ours)
+}
+
+/// Removes those of our fingers that `which` names: the ones that were there.
+pub fn remove(port: &mut dyn Port, ours: &[i32], which: &[i32]) -> Result<Vec<i32>, String> {
     let mut left = only_ours(port, ours)?;
+    left.retain(|id| which.contains(id));
     let gone = left.clone();
     if left.is_empty() {
         return Ok(gone);
@@ -401,16 +460,30 @@ pub fn remove_ours(port: &mut dyn Port, ours: &[i32]) -> Result<Vec<i32>, String
             Some(Event::Error(e, v)) => return Err(format!("removing: error {e} (vendor {v})")),
             Some(Event::Died) | None => return Err("removing: no answer".to_owned()),
             Some(Event::OneUi) => return Err(ONE_UI_IS_BACK.to_owned()),
+            Some(Event::Stop) => return Err(STOPPED.to_owned()),
             Some(_) => {}
         }
     }
     Ok(gone)
 }
 
+/// Lets a sensor that locked itself after too many misses match again. `token`: the gatekeeper's, for challenge 0 as
+/// Android's own reset. Only for a user who just entered the passcode: the sensor's lockout is what bounds the guesses.
+pub fn reset_lockout(port: &mut dyn Port, token: impl FnOnce(i64) -> Result<AuthToken, String>) -> Result<(), String> {
+    let token = token(0)?;
+    if token.challenge != 0 || token.mac.is_empty() {
+        return Err("the gatekeeper's token is not for this reset".to_owned());
+    }
+    ask(port, Op::ResetLockout(&token), "ending the lockout", |e| (*e == Event::LockoutCleared).then_some(()))
+}
+
 /// The HAL, its service found.
 pub struct Fingerprint {
     hal: Hal,
     events: Receiver<Event>,
+    sender: Sender<Event>,
+    /// Look for One UI every second of a wait. Off in xnuhost, which itself ends the session before One UI starts.
+    pub watch_one_ui: bool,
 }
 
 /// Our callback's id on the connection, and the cookie of the HAL's death.
@@ -438,17 +511,23 @@ impl Fingerprint {
     pub fn open(device: Option<&str>) -> Result<Fingerprint, String> {
         let (tx, events) = std::sync::mpsc::channel();
         let died = Mutex::new(tx.clone());
+        let sender = tx.clone();
         let tx = Mutex::new(tx);
         let death = Box::new(move |_| {
             let _ = died.lock().unwrap_or_else(|e| e.into_inner()).send(Event::Died);
         });
         let calls = Box::new(move |o: u64, code: u32, _: bool, r: &mut Reader<'_>| incoming(&tx, o, code, r));
         let hal = Hal::open_serving(device, FINGERPRINT_INSTANCE, FINGERPRINT, Some(calls), Some(death))?;
-        Ok(Fingerprint { hal, events })
+        Ok(Fingerprint { hal, events, sender, watch_one_ui: true })
     }
 
     pub fn version(&self) -> i32 {
         self.hal.version()
+    }
+
+    /// Puts [`Event::Stop`] and [`Event::Touch`] among the HAL's events, from any thread.
+    pub fn sender(&self) -> Sender<Event> {
+        self.sender.clone()
     }
 
     pub fn sensors(&self) -> Result<Vec<SensorProps>, String> {
@@ -536,6 +615,20 @@ impl Port for Session<'_> {
                 ids.iter().for_each(|&id| p.put_i32(id));
                 self.call(REMOVE, &p)
             }
+            Op::ResetLockout(token) => {
+                token.encode(&mut p);
+                self.call(RESET_LOCKOUT, &p)
+            }
+            Op::PointerDown(x, y) => {
+                [0, x, y].iter().for_each(|&v| p.put_i32(v));
+                p.put_f32(0.0);
+                p.put_f32(0.0);
+                self.call(POINTER_DOWN, &p)
+            }
+            Op::PointerUp => {
+                p.put_i32(0);
+                self.call(POINTER_UP, &p)
+            }
             Op::Close => {
                 self.closed = true;
                 self.call(CLOSE, &p)
@@ -546,6 +639,13 @@ impl Port for Session<'_> {
     /// Looks for One UI every second of a wait: the HAL has one session, and a return to Android must find it free.
     /// system_server needs longer than that from its start to its first session.
     fn wait(&mut self, most: Duration) -> Option<Event> {
+        if !self.hal.watch_one_ui {
+            return match self.hal.events.recv_timeout(most) {
+                Ok(e) => Some(e),
+                Err(RecvTimeoutError::Disconnected) => Some(Event::Died),
+                Err(RecvTimeoutError::Timeout) => None,
+            };
+        }
         let until = Instant::now() + most;
         loop {
             let left = until.saturating_duration_since(Instant::now());
@@ -638,6 +738,147 @@ impl Gatekeeper {
     }
 }
 
+/// Our fingers' record, for `fingerctl` and xnuhost: the numbers of our fingers, and the password of our own gatekeeper
+/// user, which is good for enrolling under that user and nothing else. Root's only.
+pub struct Store(PathBuf);
+
+/// Held while the sensor is used: the HAL has one session, and a second one would end the first.
+pub struct InUse(#[allow(dead_code)] fs::File);
+
+impl Store {
+    /// ONEIOS_FINGER_DIR, else /data/local/tmp/oneios/config/fingerprint.
+    pub fn open() -> Store {
+        let dir = std::env::var_os("ONEIOS_FINGER_DIR");
+        Store(dir.map_or_else(|| "/data/local/tmp/oneios/config/fingerprint".into(), PathBuf::from))
+    }
+
+    pub fn at(dir: PathBuf) -> Store {
+        Store(dir)
+    }
+
+    fn make_dir(&self) -> std::io::Result<()> {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.0)
+    }
+
+    /// Err when another process uses the sensor.
+    pub fn use_sensor(&self) -> Result<InUse, String> {
+        let open = || {
+            self.make_dir()?;
+            fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(self.0.join("lock"))
+        };
+        let file = open().map_err(|e: std::io::Error| format!("{}: {e}", self.0.join("lock").display()))?;
+        // SAFETY: flock on our open file; it goes with the descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("the sensor is in use (iOS's lock screen or another fingerctl)".to_owned());
+        }
+        Ok(InUse(file))
+    }
+
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        match fs::read(self.0.join(name)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            other => other.map_err(|e| format!("{name}: {e}")),
+        }
+    }
+
+    /// Whole or not at all.
+    fn write(&self, name: &str, data: &[u8]) -> Result<(), String> {
+        let write = || {
+            self.make_dir()?;
+            let new = self.0.join(format!("{name}.new"));
+            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            fs::rename(new, self.0.join(name))
+        };
+        write().map_err(|e: std::io::Error| format!("{}: {e}", self.0.join(name).display()))
+    }
+
+    pub fn fingers(&self) -> Result<Vec<i32>, String> {
+        let text = String::from_utf8(self.read("fingers")?).map_err(|_| "fingers: not text".to_owned())?;
+        text.lines().map(|l| l.parse().map_err(|_| "fingers: a line is not a number".to_owned())).collect()
+    }
+
+    pub fn set_fingers(&self, ids: &[i32]) -> Result<(), String> {
+        self.write("fingers", ids.iter().map(|id| format!("{id}\n")).collect::<String>().as_bytes())
+    }
+
+    /// Our gatekeeper user's password and handle, made at the first enrollment: 32 bytes, then the handle.
+    fn secret(&self, gk: &Gatekeeper) -> Result<Vec<u8>, String> {
+        let kept = self.read("gatekeeper")?;
+        if kept.len() > 32 {
+            return Ok(kept);
+        }
+        let mut new = vec![0; 32];
+        fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut new)).map_err(|e| format!("urandom: {e}"))?;
+        let handle = gk.enroll(&new)?;
+        new.extend(handle);
+        self.write("gatekeeper", &new)?;
+        Ok(new)
+    }
+
+    /// The gatekeeper's token for `challenge`, under our own user.
+    pub fn token(&self, challenge: i64) -> Result<AuthToken, String> {
+        let gk = Gatekeeper::open(None)?;
+        let secret = self.secret(&gk)?;
+        let (password, handle) = secret.split_at(32);
+        gk.token(challenge, handle, password)
+    }
+
+    /// [`enroll`], the record kept with it: how many fingers of ours there are then.
+    pub fn enroll(
+        &self,
+        port: &mut dyn Port,
+        token: impl FnOnce(i64) -> Result<AuthToken, String>,
+        most: Duration,
+        mut progress: impl FnMut(&Event),
+    ) -> Result<usize, String> {
+        let ours = self.fingers()?;
+        // The number is kept from the first picture on: a finger the sensor has and the record does not would look like
+        // One UI's.
+        let mut kept = Ok(());
+        let id = enroll(port, &ours, token, most, |e| {
+            progress(e);
+            if let Event::Progress(id, _) = e {
+                if *id != 0 && !ours.contains(id) && kept.is_ok() {
+                    kept = self.set_fingers(&[&ours[..], &[*id]].concat());
+                }
+            }
+        });
+        match id {
+            Ok(id) => {
+                self.set_fingers(&[&ours[..], &[id]].concat())?;
+                Ok(ours.len() + 1)
+            }
+            Err(why) => {
+                // A failed enrollment keeps nothing, so its number goes again. One the sensor kept all the same stays on
+                // the record, as does any when the sensor can no longer be asked.
+                let record = self.fingers()?;
+                if record != ours && why != ONE_UI_IS_BACK {
+                    if let Ok(there) = only_ours(port, &record) {
+                        self.set_fingers(
+                            &record
+                                .into_iter()
+                                .filter(|id| ours.contains(id) || there.contains(id))
+                                .collect::<Vec<_>>(),
+                        )?;
+                    }
+                }
+                Err(why)
+            }
+        }
+    }
+
+    /// Removes one of our fingers (None: all), from the sensor and then from the record: how many went.
+    pub fn remove(&self, port: &mut dyn Port, which: Option<i32>) -> Result<usize, String> {
+        let ours = self.fingers()?;
+        let which = which.map_or_else(|| ours.clone(), |id| vec![id]);
+        let gone = remove(port, &ours, &which)?;
+        self.set_fingers(&ours.into_iter().filter(|id| !which.contains(id)).collect::<Vec<_>>())?;
+        Ok(gone.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +891,8 @@ mod tests {
         script: Vec<Event>,
         queue: VecDeque<Event>,
         log: Vec<String>,
+        /// The finger a cancelled enrollment leaves on this sensor.
+        keeps: Option<i32>,
     }
 
     impl Port for Fake {
@@ -666,6 +909,7 @@ mod tests {
                     ids.iter().for_each(|&id| self.queue.push_back(Event::Removed(vec![id])));
                 }
                 Op::Enroll(_) | Op::Authenticate => self.queue.extend(self.script.drain(..)),
+                Op::Cancel => self.fingers.extend(self.keeps.take()),
                 _ => {}
             }
             Ok(())
@@ -736,6 +980,73 @@ mod tests {
         assert_eq!(remove_ours(&mut f, &[5, 6]), Ok(vec![5]));
         assert_eq!(f.log, ["Enumerate", "Remove([5])"]);
         assert_eq!(remove_ours(&mut f, &[5]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_stop_cancels_and_never_matches() {
+        let script = vec![Event::Stop, Event::Matched(5), Event::Error(5, 0), Event::Matched(5)];
+        let mut f = Fake { fingers: vec![5], script, ..Default::default() };
+        assert_eq!(authenticate(&mut f, &[5], SOON, |_| {}), Err(STOPPED.to_owned()));
+        assert_eq!(f.log, ["Enumerate", "Authenticate", "Cancel"]);
+        // The late match and the cancel's error went with it.
+        assert_eq!(f.queue, [Event::Matched(5)]);
+        let mut f =
+            Fake { script: vec![Event::Progress(8, 2), Event::Stop, Event::Progress(8, 0)], ..Default::default() };
+        assert_eq!(enroll(&mut f, &[], token, SOON, |_| {}), Err(STOPPED.to_owned()));
+    }
+
+    #[test]
+    fn a_touch_is_handed_to_the_sensor() {
+        let script = vec![Event::Touch(Some((720, 2500))), Event::Touch(None), Event::Matched(5)];
+        let mut f = Fake { fingers: vec![5], script, ..Default::default() };
+        let mut told = Vec::new();
+        assert_eq!(authenticate(&mut f, &[5], SOON, |e| told.push(e.clone())), Ok(Verdict::Match(5)));
+        assert_eq!(f.log[2..], ["PointerDown(720, 2500)", "PointerUp"]);
+        assert_eq!(told, [Event::Touch(Some((720, 2500))), Event::Touch(None)]);
+    }
+
+    #[test]
+    fn a_lockout_ends_only_with_a_token_for_it() {
+        let mut f = Fake { queue: [Event::LockoutCleared].into(), ..Default::default() };
+        assert_eq!(reset_lockout(&mut f, token), Ok(()));
+        assert!(f.log[0].starts_with("ResetLockout"));
+        let mut f = Fake { queue: [Event::LockoutCleared].into(), ..Default::default() };
+        assert!(reset_lockout(&mut f, |c| token(c + 1)).is_err());
+        assert!(reset_lockout(&mut f, |_| Ok(AuthToken::default())).is_err());
+        assert!(f.log.is_empty());
+    }
+
+    #[test]
+    fn the_record_follows_the_sensor() {
+        let dir = std::env::temp_dir().join(format!("oneios-finger-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone());
+        assert_eq!(store.fingers(), Ok(vec![]));
+        let mut f = Fake { script: vec![Event::Progress(8, 1), Event::Progress(8, 0)], ..Default::default() };
+        assert_eq!(store.enroll(&mut f, token, SOON, |_| {}), Ok(1));
+        assert_eq!(store.fingers(), Ok(vec![8]));
+        // A second one given up half way leaves no number behind.
+        let mut f = Fake { fingers: vec![8], script: vec![Event::Progress(9, 1), Event::Stop], ..Default::default() };
+        let mut seen = vec![];
+        assert_eq!(store.enroll(&mut f, token, SOON, |_| seen.push(store.fingers())), Err(STOPPED.to_owned()));
+        assert_eq!(store.fingers(), Ok(vec![8]));
+        // Unless the sensor kept it: then it is known as ours.
+        let script = vec![Event::Progress(9, 1), Event::Stop];
+        let mut f = Fake { fingers: vec![8], script, keeps: Some(9), ..Default::default() };
+        assert!(store.enroll(&mut f, token, SOON, |_| {}).is_err());
+        assert_eq!(store.fingers(), Ok(vec![8, 9]));
+        // One removed, a number that is not ours, then the rest.
+        assert_eq!(store.remove(&mut f, Some(77)), Ok(0));
+        assert_eq!(store.remove(&mut f, Some(8)), Ok(1));
+        assert_eq!((store.fingers(), f.fingers.clone()), (Ok(vec![9]), vec![9]));
+        assert_eq!(store.remove(&mut f, None), Ok(1));
+        assert_eq!(store.fingers(), Ok(vec![]));
+        // One user of the sensor at a time.
+        let used = store.use_sensor().unwrap();
+        assert!(store.use_sensor().is_err());
+        drop(used);
+        assert!(store.use_sensor().is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -29,6 +29,8 @@
  * left alone and logged. Lines on /dev/console: "oneios-faceid: ...". Data files (16.5's names):
  * /var/mobile/Library/Preferences/org.oneios.faceunlock.ui.plist (the switches, mobile's; no face data in it).
  */
+#import "faceid.h"
+#include "turn.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -69,7 +71,7 @@ static BOOL in_sb, in_prefs;
 // Settings reads MobileGestalt's cached answer through its own function pointer.
 // The faceunlockd cache job supplies PearlIDCapability before Settings opens.
 
-static void
+void
 say(const char *fmt, ...)
 {
 	static int said;
@@ -100,7 +102,7 @@ say(const char *fmt, ...)
 
 static int hooks_done, hooks_missing;
 
-static BOOL
+BOOL
 replace(Class cls, const char *name, IMP mine, IMP *orig)
 {
 	SEL sel = sel_registerName(name);
@@ -120,6 +122,23 @@ replace(Class cls, const char *name, IMP mine, IMP *orig)
 	}
 	hooks_done++;
 	return YES;
+}
+
+BOOL
+is_typed(Class cls, const char *name, char result, const char *args)
+{
+	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
+	char type[16] = { 0 };
+	if (m == NULL || method_getNumberOfArguments(m) != strlen(args) + 2) {
+		return NO;
+	}
+	method_getReturnType(m, type, sizeof(type));
+	BOOL same = type[0] == result;
+	for (unsigned i = 0; args[i]; i++) {
+		method_getArgumentType(m, i + 2, type, sizeof(type));
+		same &= type[0] == args[i];
+	}
+	return same;
 }
 
 static BOOL
@@ -321,7 +340,7 @@ lock_scanning(void)
 	locks_do(sel_registerName("_updateLockForMatchStarted"), -1);
 }
 
-static void
+void
 lock_matched(void)
 {
 	island_do(sel_registerName("_setAcquiring:"), 0);
@@ -330,7 +349,7 @@ lock_matched(void)
 	say("padlock: %lu + island %lu told: matched", (unsigned long)find_locks().count, (unsigned long)island_locks.allObjects.count);
 }
 
-static void
+void
 lock_failed(void)
 {
 	island_do(sel_registerName("_setAcquiring:"), 0);
@@ -341,7 +360,7 @@ lock_failed(void)
 static int scan_fd = -1;                /* the request under way, -1 if none (main thread only) */
 static unsigned scan_number;
 static CFAbsoluteTime pad_since;        /* 0: no PIN pad scanning */
-static int pads_up;                     /* PIN pad views in a window now */
+int pads_up;                     /* PIN pad views in a window now */
 
 static void start_scan(void);
 
@@ -392,6 +411,7 @@ finished(unsigned number, NSString *answer)
 	BOOL done = ep_unlock_by_face(pad);         /* (the one thing done to the lock; refused before the first PIN) */
 	if (done) {
 		lock_matched();
+		finger_update();
 	}
 	say("unlocked by face: %d (PIN pad %s)", done, pad ? "up: opened" : "not up: swipe up to open");
 }
@@ -486,6 +506,13 @@ my_lock_load(id self, SEL _cmd)
 /* -[SBUIPasscodeLockViewBase didMoveToWindow] (SpringBoardUIServices): the PIN pad's views counted (16.5: SpringBoard's
  * -isPasscodeLockVisible said NO with the pad up) */
 static IMP o_pad_move;
+static __weak UIView *pad_now;
+
+UIView *
+pad_view(void)
+{
+	return pad_now.window ? pad_now : nil;
+}
 
 static void
 my_pad_move(id self, SEL _cmd)
@@ -498,6 +525,7 @@ my_pad_move(id self, SEL _cmd)
 	UIWindow *w = [(UIView *)self window];
 	if (w) {
 		[shown addObject:self];
+		pad_now = self;
 	} else {
 		[shown removeObject:self];
 	}
@@ -513,6 +541,7 @@ my_pad_move(id self, SEL _cmd)
 	} else if (!w && pads_up == 0) {
 		pad_since = 0;
 	}
+	finger_update();
 }
 
 static BOOL sb_hooked;
@@ -538,7 +567,7 @@ hook_springboard(void)
  * Settings shows Face ID only when BiometricKit hands it a Face ID device (+[BKDevice deviceWithDescriptor:error:] for
  * descriptor type 2). This phone has none, so a STAND-IN takes its place: an NSProxy that passes as a BKDevicePearl and
  * answers what Settings and BiometricKitUI ask from faceunlockd. Its enrol operation (OIFaceEnrollOperation, a
- * BKEnrollPearlOperation made at run time) runs faceunlockd's ENROLL / ENROLL APPEND and feeds Apple's ring.
+ * BKEnrollPearlOperation made at run time) runs faceunlockd's ENROLL, one for both of Apple's scans, and feeds Apple's ring.
  * Anything not answered is logged ("pearl: NOT ANSWERED ...") and gets zero / nil.
  */
 
@@ -1065,7 +1094,7 @@ recolor_view(UIView *v)
 
 /* -- the smiley in the circle (the owner's, tuned against reference/smiley.png on 16.5): still, grey, in the middle of the
  * ring (BKUIPearlPillContainerView, at its enrollViewCenter), only while the camera picture is not there (state 0..2) -- */
-static int screen_state;
+static volatile int screen_state;       /* (the enrolment's thread reads it too) */
 static NSHashTable *rings;
 static const NSInteger kGlyphTag = 0xFACE1D;
 
@@ -1241,8 +1270,34 @@ my_face_done(UIViewController *controller, SEL _cmd, id sender)
 	}
 }
 
-/* a "Done" at the top right next to Apple's "Cancel" (its escape hatch) on the scan page, doing the same: the owner's way to
- * finish (11-20) */
+static __weak id op_now;                /* the enrolment under way (main thread) */
+static NSHashTable *done_items;         /* its "Done" buttons */
+static BOOL enough_now;                 /* ... and "Done" can keep what it has (main thread) */
+static BOOL op_ask_finish(id me);
+
+static void
+done_enable(BOOL on)
+{
+	for (UIBarButtonItem *b in done_items.allObjects) {
+		b.enabled = on;
+	}
+}
+
+/* "Done": the prints there are become the face, though the ring is not full. Nobody has to turn the head all the way */
+static void
+my_face_finish(UIViewController *controller, SEL _cmd, id sender)
+{
+	id op = op_now;
+	say("pane: Done pressed (enrolment %s, enough %d)", op ? "running" : "over", enough_now);
+	if (op && enough_now && op_ask_finish(op)) {
+		done_enable(NO);
+	} else if (!op) {
+		my_face_done(controller, _cmd, sender);
+	}
+}
+
+/* a "Done" at the top right next to Apple's "Cancel" (its escape hatch) on the scan page: the owner's way to finish
+ * (11-20). It can be pressed once there are enough prints, and Cancel keeps nothing. Apple's own last page has its own. */
 static void
 my_vc_left(id self, SEL _cmd)
 {
@@ -1253,25 +1308,23 @@ my_vc_left(id self, SEL _cmd)
 		[items addObject:p.navigationItem];
 	}
 	for (UINavigationItem *ni in items) {
-		if (!ni.leftBarButtonItem || screen_state < 3) {
-			if (screen_state < 3 && ni.rightBarButtonItem.tag == kGlyphTag) {
+		BOOL scanning = screen_state >= 3 && screen_state < 8;
+		if (!ni.leftBarButtonItem || !scanning) {
+			if (!scanning && ni.rightBarButtonItem.tag == kGlyphTag) {
 				ni.rightBarButtonItem = nil;
 			}
 			continue;
 		}
 		if (ni.rightBarButtonItem.tag != kGlyphTag) {
-			// Use the actual Cancel action installed by this version of BiometricKitUI.
-			// The older escapeHatchButtonPressed selector is not present on all versions.
-			UIBarButtonItem *cancel = ni.leftBarButtonItem;
-			SEL action = cancel.action;
-			id target = cancel.target;
-			if (!action) {
-				action = sel_registerName("oneios_faceDone:");
-				class_addMethod([self class], action, (IMP)my_face_done, "v@:@");
-				target = self;
-			}
+			SEL action = sel_registerName("oneios_faceDone:");
+			class_addMethod([self class], action, (IMP)my_face_finish, "v@:@");
 			UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithTitle:@"Done" style:UIBarButtonItemStyleDone
-			    target:target action:action];
+			    target:self action:action];
+			done.enabled = enough_now;
+			if (!done_items) {
+				done_items = [NSHashTable weakObjectsHashTable];
+			}
+			[done_items addObject:done];
 			done.tag = kGlyphTag;
 			ni.rightBarButtonItem = done;
 			say("pane: Done added next to Cancel");
@@ -1317,7 +1370,7 @@ templates(void)
 	return engine_enrolled() ? @[ [[NSUUID alloc] initWithUUIDString:IDENTITY_UUID] ] : @[];
 }
 
-static void
+void
 reload_pane(id controller)
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -1437,7 +1490,8 @@ my_delete_check(id self, SEL _cmd, id specifier)
 
 /* ---- the enrol operation: OIFaceEnrollOperation, a BKEnrollPearlOperation made at run time ---- */
 
-static const void *k_socket = &k_socket, *k_pass = &k_pass;
+static const void *k_socket = &k_socket, *k_frames = &k_frames, *k_finish = &k_finish, *k_quiet = &k_quiet, *k_again = &k_again,
+    *k_saved = &k_saved;
 
 static int
 op_socket(id op)
@@ -1523,6 +1577,7 @@ op_finish(id me)
  */
 struct picture_head { uint32_t magic, width, height, stride; };        /* (faceunlockd.m has the same) */
 #define PICTURE_MAGIC   0x5246494fu
+#define FINISH_MAGIC    0x4e46494fu
 #define PICTURE_WIDTH   480
 
 @interface OIFaceFrames : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -1566,6 +1621,7 @@ struct picture_head { uint32_t magic, width, height, stride; };        /* (faceu
 	if (!on) {
 		CVPixelBufferRelease(_latest);
 		_latest = NULL;
+		[self.condition broadcast];     /* (-copyNext waits up to 6 s) */
 	}
 	[self.condition unlock];
 }
@@ -1722,131 +1778,211 @@ my_capture_stack(id self, SEL _cmd)
 	});
 }
 
-static void
-op_run_pass(id me)
+/*
+ * One ENROLL of the engine is both of Apple's scans. Apple's screen (BKUILegacyOperationsHandler, read in 24C69) runs one
+ * operation for the two: its ring is filled by the head angles of -operation:faceDetectStateChanged:, the first scan (state
+ * 5) ends when the ring is full, "Continue" starts the second (state 7) without a word to the operation, and with the ring
+ * full again and 100 percent it sends -completeWithError:. So the engine is asked to save only then (or from "Done"), and
+ * its FACE lines must go on until then: until 2027-01 they ended after 8 prints, and the ring stayed half full.
+ */
+/* main thread: keep the prints there are and end the enrolment. NO: nothing runs */
+static BOOL
+op_ask_finish(id me)
 {
-	int pass = [objc_getAssociatedObject(me, k_pass) intValue] + 1;
-	objc_setAssociatedObject(me, k_pass, @(pass), OBJC_ASSOCIATION_RETAIN);
+	int s = op_socket(me);
+	if (s < 0) {
+		return NO;
+	}
+	objc_setAssociatedObject(me, k_finish, @YES, OBJC_ASSOCIATION_RETAIN);
+	OIFaceFrames *frames = objc_getAssociatedObject(me, k_frames);
+	if (frames) {
+		[frames want:NO];       /* (the engine's next FRAME is answered with the finish) */
+	} else {
+		struct picture_head finish = { FINISH_MAGIC, 0, 0, 0 };
+		send_all(s, (const uint8_t *)&finish, sizeof(finish));
+	}
+	return YES;
+}
+
+/* Apple's screen is told of the prints: their share in percent, and the 3 x 3 grid of head poses its handler checks
+ * (-_validateEnrolledPoses:, exactly 3 rows of 3, else the scan ends): rows head up / level / down, columns turned left /
+ * straight / right, a done one is 3. The middle one starts the first scan and shows the accessibility way out. */
+static void
+tell_progress(id me, int percent, uint32_t sectors, BOOL centre)
+{
+	static const int cell[8][2] = { { 1, 2 }, { 0, 2 }, { 0, 1 }, { 0, 0 }, { 1, 0 }, { 2, 0 }, { 2, 1 }, { 2, 2 } };
+	int grid[3][3] = { { 0 } };
+	grid[1][1] = centre ? 3 : 0;
+	for (int k = 0; k < TURN_SECTORS; k++) {
+		if (sectors & (1u << k)) {
+			grid[cell[turn_eighth(k)][0]][cell[turn_eighth(k)][1]] = 3;
+		}
+	}
+	Class P = objc_getClass("BKEnrollPearlProgressInfo");
+	id info = [P instancesRespondToSelector:@selector(initWithPercents:)] ? [(id<OIFaceRuntime>)[P alloc]
+	    initWithPercents:percent] : nil;
+	NSMutableArray *rows = [NSMutableArray array];
+	for (int r = 0; r < 3; r++) {
+		[rows addObject:@[ @(grid[r][0]), @(grid[r][1]), @(grid[r][2]) ]];
+	}
+	@try {
+		[info setValue:rows forKey:@"enrolledPoses"];
+	} @catch (NSException *e) {
+		say("pearl: poses not set: %s", e.reason.UTF8String ?: "?");
+	}
+	if (info) {
+		op_tell(me, sel_registerName("enrollOperation:progressedWithInfo:"), info);
+	}
+	op_tell_number(me, sel_registerName("enrollOperation:percentCompleted:"), percent);
+}
+
+static void
+tell_face(id me, BOOL found, double yaw, double pitch, double roll, double width)
+{
+	/* Apple's "position your face within the frame" waits for these: BKFaceDetectStateInfo, the head's
+	 * angles in degrees, the distance guessed from the face's width (about 30 cm at 45 %) */
+	Class F = objc_getClass("BKFaceDetectStateInfo");
+	id info = [F instancesRespondToSelector:@selector(initWithPresenceState:)] ?
+	    [(id<OIFaceRuntime>)[F alloc] initWithPresenceState:found] : [[F alloc] init];
+	@try {
+		[info setValue:@(found) forKey:@"faceDetected"];
+		if (found) {
+			[info setValue:@(yaw * 180 / M_PI) forKey:@"yaw"];
+			/* (16.5: Vision's pitch is + for looking down; Apple's coaching wants the other sign) */
+			[info setValue:@(-pitch * 180 / M_PI) forKey:@"pitch"];
+			[info setValue:@(roll * 180 / M_PI) forKey:@"roll"];
+			[info setValue:@(width > 0 ? 300.0 * 0.45 / width : 0) forKey:@"distance"];
+			[info setValue:@(width > 0.75) forKey:@"tooCloseToCamera"];
+			[info setValue:@(width > 0 && width < 0.2) forKey:@"tooFarFromCamera"];
+		}
+	} @catch (NSException *e) {
+		say("pearl: face info not filled: %s", e.reason.UTF8String ?: "?");
+	}
+	if (info) {
+		op_tell(me, sel_registerName("operation:faceDetectStateChanged:"), info);
+	}
+}
+
+/* what the engine says, until it ends; whether the face was saved */
+static BOOL
+op_follow(id me, int s, OIFaceFrames *frames)
+{
+	NSString *line;
+	uint32_t sectors = 0;
+	unsigned long prints = 0, most = 0, enough = 0;
+	int told = -1, looks = 0;
+	BOOL second = NO;
+	CFAbsoluteTime told_at = 0;
+	while ((line = engine_line(s))) {
+		int found = 0, sector = -1;
+		double yaw = 0, pitch = 0, roll = 0, width = 0;
+		if ([line isEqualToString:@"FRAME"]) {
+			if (objc_getAssociatedObject(me, k_finish)) {
+				struct picture_head finish = { FINISH_MAGIC, 0, 0, 0 };
+				if (!send_all(s, (const uint8_t *)&finish, sizeof(finish))) {
+					break;
+				}
+			} else if (!send_picture(s, frames)) {
+				break;
+			}
+			continue;
+		}
+		if (sscanf(line.UTF8String, "FACE %d %lf %lf %lf %lf %d", &found, &yaw, &pitch, &roll, &width, &sector) == 6) {
+			int state = screen_state;
+			if (!second && state == 7) {
+				second = YES;
+				say("pearl: first scan: %d of %d directions, %lu prints in %d looks; the second one starts", turn_bits(sectors),
+				    TURN_SECTORS, prints, looks);
+				sectors = 0;
+			}
+			looks++;
+			if (sector >= 0 && sector < TURN_SECTORS) {
+				sectors |= 1u << sector;
+			}
+			/* (a screen whose states are not seen: one circle has to do) */
+			int percent = turn_percent(sectors, second || o_vc_state == NULL, (int)prints);
+			tell_face(me, found != 0, yaw, pitch, roll, width);
+			/* "position your face" (3, 4) goes on to the scan only with a progress: it is told again there, as the
+			 * one of the straight print may have come before the screen was ready for it */
+			CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+			if (prints && (percent != told || (found && (state == 3 || state == 4) && now - told_at > 0.4))) {
+				tell_progress(me, percent, sectors, YES);
+				told = percent;
+				told_at = now;
+			}
+		} else if (sscanf(line.UTF8String, "PROGRESS %lu %lu %lu", &prints, &most, &enough) == 3) {
+			if (prints == 1) {
+				tell_progress(me, 0, sectors, YES);
+				told = 0;
+				told_at = CFAbsoluteTimeGetCurrent();
+			}
+			if (prints == enough) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					enough_now = op_now == me;
+					done_enable(enough_now);
+				});
+			}
+		} else if ([line hasPrefix:@"ENROLLED"]) {
+			say("pearl: %s: %lu prints in %d looks, second scan %d, %d of %d directions in it", line.UTF8String, prints, looks,
+			    second, turn_bits(sectors), TURN_SECTORS);
+			return YES;
+		} else {
+			say("pearl: enrolment: %s", line.UTF8String);
+			break;
+		}
+	}
+	return NO;
+}
+
+static void
+op_run(id me)
+{
 	enrolled_forget();
 	(void)engine_enrolled();        /* (asked now, while the engine is free; the pane gets this answer during the scan) */
 	int s = engine_connect();
 	if (s < 0) {
-		say("pearl: enrol pass %d: no face engine", pass);
+		say("pearl: enrolment: no face engine");
 		op_tell_number(me, sel_registerName("enrollOperation:failedWithReason:"), 1);
 		return;
 	}
 	op_set_socket(me, s);
+	op_now = me;
+	enough_now = NO;
+	done_enable(NO);
 	enrolling++;
 	OIFaceFrames *frames = frames_now.attached ? frames_now : nil;
+	objc_setAssociatedObject(me, k_frames, frames, OBJC_ASSOCIATION_RETAIN);
+	objc_setAssociatedObject(me, k_finish, nil, OBJC_ASSOCIATION_RETAIN);
+	objc_setAssociatedObject(me, k_quiet, nil, OBJC_ASSOCIATION_RETAIN);
 	[frames want:YES];
-	const char *req = pass == 1 ? frames ? "ENROLL FACES FRAMES\n" : "ENROLL FACES\n" :
-	    frames ? "ENROLL APPEND FACES FRAMES\n" : "ENROLL APPEND FACES\n";
+	const char *req = frames ? "ENROLL FACES FRAMES\n" : "ENROLL FACES\n";
 	send(s, req, strlen(req), 0);
-	say("pearl: enrol pass %d started (%s)", pass, pass == 1 ? "ENROLL" : "ENROLL APPEND");
+	say("pearl: enrolment started");
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		NSString *line;
-		BOOL done = NO;
-		int grid[3][3] = { { 0 } };
-		while ((line = engine_line(s))) {
-			unsigned long k = 0, of = 0;
-			int found = 0;
-			double yaw = 0, pitch = 0, roll = 0, width = 0;
-			if ([line isEqualToString:@"FRAME"]) {
-				if (!send_picture(s, frames)) {
-					break;
-				}
-				continue;
-			}
-			if (sscanf(line.UTF8String, "FACE %d %lf %lf %lf %lf", &found, &yaw, &pitch, &roll, &width) == 5) {
-				/* Apple's "position your face within the frame" waits for these: BKFaceDetectStateInfo, the head's
-				 * angles in degrees, the distance guessed from the face's width (about 30 cm at 45 %) */
-				Class F = objc_getClass("BKFaceDetectStateInfo");
-				id info = [F instancesRespondToSelector:@selector(initWithPresenceState:)] ?
-				    [(id<OIFaceRuntime>)[F alloc] initWithPresenceState:found != 0] : [[F alloc] init];
-				@try {
-					[info setValue:@(found != 0) forKey:@"faceDetected"];
-					if (found) {
-						[info setValue:@(yaw * 180 / M_PI) forKey:@"yaw"];
-						/* (16.5: Vision's pitch is + for looking down; Apple's coaching wants the other sign) */
-						[info setValue:@(-pitch * 180 / M_PI) forKey:@"pitch"];
-						[info setValue:@(roll * 180 / M_PI) forKey:@"roll"];
-						[info setValue:@(width > 0 ? 300.0 * 0.45 / width : 0) forKey:@"distance"];
-						[info setValue:@(width > 0.75) forKey:@"tooCloseToCamera"];
-						[info setValue:@(width > 0 && width < 0.2) forKey:@"tooFarFromCamera"];
-					}
-				} @catch (NSException *e) {
-					say("pearl: face info not filled: %s", e.reason.UTF8String ?: "?");
-				}
-				if (info) {
-					op_tell(me, sel_registerName("operation:faceDetectStateChanged:"), info);
-				}
-			} else if (sscanf(line.UTF8String, "PROGRESS %lu %lu %lf %lf", &k, &of, &yaw, &pitch) >= 2 && of) {
-				long long pc = (long long)(k * 100 / of);
-				Class P = objc_getClass("BKEnrollPearlProgressInfo");
-				id info = [P instancesRespondToSelector:@selector(initWithPercents:)] ? [(id<OIFaceRuntime>)[P alloc]
-				    initWithPercents:pc] : nil;
-				/* the pose grid Apple's handler checks (-_validateEnrolledPoses:, 24A437 @0x255b3e9f4 as on 16.5:
-				 * exactly 3 rows of 3, else the scan ends): rows = head up / level / down, columns = turned left /
-				 * straight / right; a done cell is 3 (-operation:faceDetectStateChanged: @0x255b3db78: centerBinComplete
-				 * = poseStatus[8] == 3). (27) A cell taken already: the next free one, the centre first (the legacy
-				 * detector gives no head angles) */
-				int row = pitch < -0.12 ? 0 : pitch > 0.12 ? 2 : 1, col = yaw < -0.12 ? 0 : yaw > 0.12 ? 2 : 1;
-				if (grid[row][col] == 3) {
-					static const int order[9][2] = { { 1, 1 }, { 0, 1 }, { 1, 2 }, { 2, 1 }, { 1, 0 }, { 0, 0 }, { 0, 2 },
-					    { 2, 2 }, { 2, 0 } };
-					for (int o = 0; o < 9; o++) {
-						if (grid[order[o][0]][order[o][1]] != 3) {
-							row = order[o][0];
-							col = order[o][1];
-							break;
-						}
-					}
-				}
-				grid[row][col] = 3;
-				if (k >= of) {
-					for (int r = 0; r < 3; r++) {
-						for (int c = 0; c < 3; c++) {
-							grid[r][c] = 3;
-						}
-					}
-				}
-				NSMutableArray *rows = [NSMutableArray array];
-				for (int r = 0; r < 3; r++) {
-					[rows addObject:@[ @(grid[r][0]), @(grid[r][1]), @(grid[r][2]) ]];
-				}
-				@try {
-					[info setValue:rows forKey:@"enrolledPoses"];
-				} @catch (NSException *e) {
-					say("pearl: poses not set: %s", e.reason.UTF8String ?: "?");
-				}
-				say("pearl: enrol pass %d: %lld %%, pose row %d col %d", pass, pc, row, col);
-				if (info) {
-					op_tell(me, sel_registerName("enrollOperation:progressedWithInfo:"), info);
-				}
-				op_tell_number(me, sel_registerName("enrollOperation:percentCompleted:"), pc);
-			} else if ([line hasPrefix:@"ENROLLED"]) {
-				done = YES;
-				break;
-			} else {
-				say("pearl: enrol pass %d: %s", pass, line.UTF8String);
-				break;
-			}
-		}
-		[frames want:NO];
-		close(s);
+		BOOL done = op_follow(me, s, frames);
 		dispatch_async(dispatch_get_main_queue(), ^{
+			/* (closed here: -cancel and the finish use the number on this thread) */
+			BOOL again = objc_getAssociatedObject(me, k_again) != nil;
 			op_set_socket(me, -1);
+			objc_setAssociatedObject(me, k_again, nil, OBJC_ASSOCIATION_RETAIN);
+			close(s);
+			[frames want:NO];
+			if (op_now == me) {
+				op_now = nil;
+				enough_now = NO;
+				done_enable(NO);
+			}
 			enrolling--;
 			enrolled_forget();
-			if (!done) {
-				op_tell_number(me, sel_registerName("enrollOperation:failedWithReason:"), 1);
-				return;
-			}
-			say("pearl: enrol pass %d complete", pass);
-			[ui_prefs() setObject:[NSDate date] forKey:@"enrolledAt"];
-			set_unlock_enabled(YES, "a face was added");
-			if (pass >= 2) {
+			if (done) {
+				objc_setAssociatedObject(me, k_saved, @YES, OBJC_ASSOCIATION_RETAIN);
+				[ui_prefs() setObject:[NSDate date] forKey:@"enrolledAt"];
+				set_unlock_enabled(YES, "a face was added");
 				op_finish(me);
+			} else if (again) {
+				op_run(me);
+			} else if (!objc_getAssociatedObject(me, k_quiet)) {
+				op_tell_number(me, sel_registerName("enrollOperation:failedWithReason:"), 1);
 			}
 		});
 	});
@@ -1864,9 +2000,9 @@ op_start(id self, SEL _cmd, NSError *__autoreleasing *e)
 	if (e) {
 		*e = nil;
 	}
-	op_set_socket(self, -1);
-	objc_setAssociatedObject(self, k_pass, @0, OBJC_ASSOCIATION_RETAIN);
-	op_run_pass(self);
+	if (op_socket(self) < 0) {
+		op_run(self);
+	}
 	return YES;
 }
 
@@ -1878,6 +2014,22 @@ op_start_reply(id self, SEL _cmd, id reply)
 	reply_ok(reply, "startWithReply:");
 }
 
+/* end the engine's enrolment; nothing of it is kept */
+static void
+op_stop(id me, BOOL quiet)
+{
+	int s = op_socket(me);
+	if (s >= 0) {
+		if (quiet) {
+			objc_setAssociatedObject(me, k_quiet, @YES, OBJC_ASSOCIATION_RETAIN);
+		}
+		[(OIFaceFrames *)objc_getAssociatedObject(me, k_frames) want:NO];
+		shutdown(s, SHUT_RDWR);
+	}
+}
+
+/* (sent when Settings goes to the background, where it has no camera: the engine is let go for the lock screen's scans,
+ * and a resume looks at the face from the start, whatever Apple's ring still shows) */
 static BOOL
 op_suspend(id self, SEL _cmd, NSError *__autoreleasing *e)
 {
@@ -1885,18 +2037,21 @@ op_suspend(id self, SEL _cmd, NSError *__autoreleasing *e)
 	if (e) {
 		*e = nil;
 	}
+	op_stop(self, YES);
 	return YES;
 }
 
 static BOOL
 op_resume(id self, SEL _cmd, NSError *__autoreleasing *e)
 {
-	say("pearl: -resumeWithError: -> the second scan");
+	say("pearl: -resumeWithError:");
 	if (e) {
 		*e = nil;
 	}
 	if (op_socket(self) < 0) {
-		op_run_pass(self);
+		op_run(self);
+	} else {
+		objc_setAssociatedObject(self, k_again, @YES, OBJC_ASSOCIATION_RETAIN);
 	}
 	return YES;
 }
@@ -1908,7 +2063,9 @@ op_complete(id self, SEL _cmd, NSError *__autoreleasing *e)
 	if (e) {
 		*e = nil;
 	}
-	op_finish(self);
+	if (!objc_getAssociatedObject(self, k_saved) && !op_ask_finish(self)) {
+		op_tell_number(self, sel_registerName("enrollOperation:failedWithReason:"), 1);
+	}
 	return YES;
 }
 
@@ -1916,10 +2073,7 @@ static void
 op_cancel(id self, SEL _cmd)
 {
 	say("pearl: -cancel");
-	int s = op_socket(self);
-	if (s >= 0) {
-		shutdown(s, SHUT_RDWR);
-	}
+	op_stop(self, NO);
 }
 
 static BOOL
@@ -2084,6 +2238,7 @@ oneios_faceid_start(void)
 			standin = [OIFacePearlStandIn alloc];
 			hook_settings();
 			_dyld_register_func_for_add_image(image_added);
+			finger_start(NO);
 			say("built in (liboneios-faceid 1): the Face ID pane with faceunlockd behind it");
 			return;
 		}
@@ -2100,9 +2255,11 @@ oneios_faceid_start(void)
 			} else {
 				start_scan();
 			}
+			finger_screen(!blanked);
 		});
 		hook_springboard();
 		_dyld_register_func_for_add_image(image_added);
+		finger_start(YES);
 		say("built in (liboneios-faceid 1): passcode functions %s", find_passcode() ? "found" : "not found yet");
 	}
 }
