@@ -7431,7 +7431,10 @@ running took 776.0ms`, 2026-12-31). Both modes ask for 1920x1080 and the same st
 which a request carries. A stop now ends the requests and leaves the HAL session configured for 0.7 s (`KEEP_WARM`). A
 start for the same camera, sizes and still goes on with it, with the new rate and no controls set. No request runs in
 between, so the sensor gets no work. Every other start closes the session first, as do the torch, a photo still under
-way, a HAL error, a rate above 30 that differs, and the end of the 0.7 s. Only the HAL back end does this. Expected: a
+way, a HAL error, a rate above 30 that differs, and the end of the 0.7 s. Only the HAL back end does this. A camera that
+sends no new picture within 0.8 s of going on is closed and opened again with the same settings (`camera 0 sent nothing
+after the pause: opened again`), and the helper closes for real from then on. That ends before xnuhost's own limit for
+a first frame, 1.5 s, at which it ends the helper. Expected: a
 warm open took 220 to 390 ms to its acknowledgement and 130 to 150 ms more to the first frame; the first part goes away,
 and so does the closing before it. `ikernel-camera-warm=0` closes at once. Proof on the phone: `camera 0 stays open at
 30-30 fps (paused N ms)` instead of `hal: opening cam 0`.
