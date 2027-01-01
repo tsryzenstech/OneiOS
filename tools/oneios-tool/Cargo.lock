@@ -1649,6 +1649,7 @@ dependencies = [
  "oneios-log",
  "oneios-package",
  "oneios-switches",
+ "oneios-sym",
  "oneios-testkit",
  "oneios-tweaks",
  "png",

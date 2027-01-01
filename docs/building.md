@@ -3383,9 +3383,12 @@ Update both binaries together. The OneOS storage editor calls the same command l
 Use `oneios-tool phone ikernel power --seconds 60` on an unplugged phone (adb over Wi-Fi) for the battery's drain in
 mW, or `power --seconds 60 -- COMMAND` while a command runs. Charging is not touched. Only `--suspend-charging`
 suspends it; the phone then restores it by itself when the measurement, this computer or adb goes away, and
-`phone ikernel power --restore` does it by hand. See the
-[tool's README](../tools/oneios-tool/README.md#battery-drain-phone-ikernel-power) for the limits and
-`--detached` over USB. It has host tests and had not run on a phone when added (2026-12-31).
+`phone ikernel power --restore` does it by hand. Use
+`oneios-tool phone ikernel stacks SpringBoard --seconds 5 --dyld-cache out/dsc/24C69/dyld_shared_cache_arm64e`
+to sample a live guest process's stacks without stopping it. `stacks` needs the matching `oneios-tool` in the staged
+runtime, or its Android build with `--phone-tool`. See the
+[tool's README](../tools/oneios-tool/README.md#battery-drain-phone-ikernel-power) for the limits,
+`--detached` over USB, and symbolizing simpleperf output. Both have host tests; neither had run on a phone when added (2026-12-31).
 
 Native iPhone takeover runs the following [SAPD preparation](sapd.md#native-ikernel) automatically.
 For an offline upgrade check, use a private scratch directory outside the guest root and image.

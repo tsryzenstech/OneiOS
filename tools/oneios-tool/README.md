@@ -3402,6 +3402,29 @@ at once with SIGKILL; `--restore` then checks and corrects the value.
 Sampling starts no process where the phone's shell has its own `sleep`; the report warns when it has not. The
 driver updates `current_now` at its own pace, so neighbouring samples can repeat a value.
 
+### Guest stacks: `phone ikernel stacks`
+
+`oneios-tool phone ikernel stacks PID|NAME [--seconds N] [--hz 10] [--top 3] [--dyld-cache MAIN]` shows where
+the threads of a running guest process are in iOS's code. It stops and signals nothing. The staged runtime's
+`oneios-tool` reads each thread's `/proc/PID/task/TID/syscall` and follows the guest's frame pointers through
+`/proc/PID/mem`; with `--seconds` it counts equal stacks. When the staged tool is older than this command, give
+an Android build with `--phone-tool FILE`: it is used for the one run and removed.
+
+```sh
+oneios-tool phone ikernel stacks SpringBoard --seconds 5 --dyld-cache out/dsc/24C69/dyld_shared_cache_arm64e
+```
+
+A thread waiting in a system call has a whole stack, with the Darwin call number (negative for Mach traps) and the
+host call it waits in. A thread that runs guest code has its registers only in the processor: it is counted
+as `guest code, running`, without a stack. Use `phone procs --threads PID --sample` or simpleperf for those.
+`--dyld-cache` takes the main cache file, as for `phone pull-log`, and is refused when its UUID is not the
+running process's. Its folder is indexed once, as for `oneios-tool sym`. Other images show their file and file offset.
+
+When you name simpleperf's addresses yourself, record raw instruction pointers and give those to
+`oneios-tool sym --slide 0x0 --stdin`; iKernel maps the cache without a slide. Do not use simpleperf's
+`dyld_shared_cache_arm64e.NN+offset` form: for a subcache mapped from a file offset other than 0 it leaves that
+offset out, and the names are wrong.
+
 ### Phone command reference
 
 Use the running guest's SSH service through a temporary, automatically
@@ -3450,6 +3473,7 @@ oneios-tool phone ikernel storage --auto                   # use shared space ab
 oneios-tool phone ikernel sync-v54 [FILE OPTIONS] # refresh policy and optionally install guest components
 oneios-tool phone ikernel power [--seconds N] [-- COMMAND] # battery drain; charging is left alone (unplug the phone)
 oneios-tool phone ikernel power --restore      # put charging back by hand
+oneios-tool phone ikernel stacks PID|NAME [--seconds N] [--dyld-cache MAIN] # sampled guest stacks of a live process
 oneios-tool phone ikernel netbench [--from DIR] # Android and guest loopback with iOS stopped
 oneios-tool phone ikernel aiocheck [--from DIR] # asynchronous file I/O with iOS stopped
 oneios-tool phone ikernel ipccheck [--from DIR] # semaphore permits and Mach rights with iOS stopped

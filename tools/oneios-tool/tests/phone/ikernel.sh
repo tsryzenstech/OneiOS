@@ -8,7 +8,7 @@
 # guest files copied into the root, the log kept, the exit status passed on); a word with shell characters refused
 # before anything reaches the phone; boot (detached, in the cgroup, boot.log) and run refused while it runs; stop;
 # status; log --file; diff (same after the addresses are masked; differ with --raw). power (a stand-in battery: charging
-# suspended, sampled and back, by hand too).
+# suspended, sampled and back, by hand too) and stacks (a stand-in answer of the staged tool).
 ikernel_checks() {
   local P=$W/ikphone O=$W/ikout before=${FAKE_PHONE:-} out st
   local I=$P/data/local/tmp/oneios/ikernel cache=$P/data/local/tmp/oneios/data/.cache
@@ -144,5 +144,22 @@ SH
   check "ikernel power: charging suspended already is refused" 1 "Run phone ikernel power --restore first" ik power
   check "ikernel power --restore" 0 "batt_slate_mode is 0 again, read back" ik power --restore
   [ "$(cat "$B/batt_slate_mode")" = 0 ] && ok "ikernel power --restore: 0 in the node" || bad "ikernel power --restore"
+
+  # ---- stacks: the staged tool's answer, printed
+  f=$P/data/local/tmp/oneios/runtime/bin/oneios-tool
+  cat > "$f" <<'SH'
+#!/bin/sh
+echo "$*" > "$FAKE_PHONE/.fake/stacks-args"
+[ "$4" != Old ] || { echo "error: unrecognized subcommand 'stacks'" >&2; exit 2; }
+[ "$4" != None ] || { echo "@@REFUSED no guest process is named None"; exit 0; }
+printf '@@process 20 1\tSpringBoard\n@@cache ab\n@@look 21\tmain\t1\tin call 301, host call 98\t180001000 104001004\n@@file 104001004 5004 /x/SpringBoard\n@@end\n'
+SH
+  chmod 755 "$f"
+  check "ikernel stacks" 0 "SpringBoard  file offset 0x5004" ik stacks SpringBoard
+  grep -qx "phone ikernel stacks SpringBoard --local --seconds 0 --hz 10" "$P/.fake/stacks-args" \
+    && ok "ikernel stacks: the staged tool's arguments" || bad "ikernel stacks: arguments" "$(cat "$P/.fake/stacks-args")"
+  check "ikernel stacks: no such process" 1 "no guest process is named None" ik stacks None
+  check "ikernel stacks: an older staged tool" 1 "does not have this command yet: .*--phone-tool" ik stacks Old
+  check "ikernel stacks: shell characters refused" 1 "not a process name" ik stacks "a'b"
   export FAKE_PHONE=$before
 }
