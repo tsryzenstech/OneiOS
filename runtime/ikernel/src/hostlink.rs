@@ -300,9 +300,9 @@ static g_started: AtomicBool = AtomicBool::new(false);
 /// A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
     fd: c_int,
-    gone: bool,        // its connection ended (under g_lock)
-    host_shown: bool,  // it takes the pictures the GPU's host shows itself too (under g_lock)
-    wants_color: bool, // opted into 'IDCX' via 'IDCO' (under g_lock)
+    gone: bool,            // its connection ended (under g_lock)
+    host_shown: bool,      // it takes the pictures the GPU's host shows itself too (under g_lock)
+    wants_color: bool,     // opted into 'IDCX' via 'IDCO' (under g_lock)
     wants_low_power: bool, // it sent 'IDRC' (under g_lock)
 }
 
@@ -656,7 +656,13 @@ fn find_sensor_changed(sent: &[u32; kSensors as usize + 1]) -> Option<(usize, u3
 /// it. Each client's input goes to the one sink.
 extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
     unsafe {
-        let mut client = PanelClient { fd: arg as isize as c_int, gone: false, host_shown: true, wants_color: false, wants_low_power: false };
+        let mut client = PanelClient {
+            fd: arg as isize as c_int,
+            gone: false,
+            host_shown: true,
+            wants_color: false,
+            wants_low_power: false,
+        };
         let fd = client.fd;
         let one: c_int = 1;
         libc::setsockopt(
@@ -2195,7 +2201,13 @@ mod tests {
             }
         }
         drop(panel);
-        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
+        let mut client = PanelClient {
+            fd: reader.as_raw_fd(),
+            gone: false,
+            host_shown: true,
+            wants_color: false,
+            wants_low_power: false,
+        };
         let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
         // SAFETY: the test owns the reader and panel state for the whole call.
         unsafe {
@@ -2246,7 +2258,13 @@ mod tests {
             }
         }
         drop(panel);
-        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
+        let mut client = PanelClient {
+            fd: reader.as_raw_fd(),
+            gone: false,
+            host_shown: true,
+            wants_color: false,
+            wants_low_power: false,
+        };
         let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
         // SAFETY: the test owns the reader and panel state for the whole call.
         unsafe {
@@ -2360,7 +2378,13 @@ mod tests {
         phone.write_all(&record).unwrap();
         phone.write_all(&record).unwrap(); // the stream is still in step
         drop(phone);
-        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
+        let mut client = PanelClient {
+            fd: guest.into_raw_fd(),
+            gone: false,
+            host_shown: true,
+            wants_color: false,
+            wants_low_power: false,
+        };
         touch_main(ptr::from_mut(&mut client).cast());
         g_sink.store(old_sink, Ordering::SeqCst);
         // SAFETY: the test's own descriptor.
@@ -2488,7 +2512,13 @@ mod tests {
         record[16..20].copy_from_slice(&108.883f32.to_le_bytes());
         phone.write_all(&record).unwrap();
         drop(phone);
-        let mut client = PanelClient { fd: guest.into_raw_fd(), gone: false, host_shown: true, wants_color: false, wants_low_power: false };
+        let mut client = PanelClient {
+            fd: guest.into_raw_fd(),
+            gone: false,
+            host_shown: true,
+            wants_color: false,
+            wants_low_power: false,
+        };
         touch_main(ptr::from_mut(&mut client).cast());
         g_sink.store(old_sink, Ordering::SeqCst);
         // SAFETY: the test's own descriptor.
