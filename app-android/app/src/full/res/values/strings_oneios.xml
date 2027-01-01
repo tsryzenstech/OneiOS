@@ -593,7 +593,7 @@
     <string name="oneios_switches_session">An iOS session is open: return to One UI to change switches.</string>
     <string name="oneios_switches_session_returning">One UI is back; switches unlock once the return check finishes.</string>
     <string name="oneios_switches_edit_raw">Edit raw value</string>
-    <string name="oneios_switches_ikernel_all_on">All 10 features on (default)</string>
+    <string name="oneios_switches_ikernel_all_on">All features on (default)</string>
     <string name="oneios_switches_ikernel_raw_hint">-port-limit,-frame-hint</string>
     <string name="oneios_ikernel_gpu_engine_title">iKernel GPU engine</string>
     <string name="oneios_ikernel_gpu_engine_reims_title">Metal2Vulkan + Reims (default)</string>

@@ -2,7 +2,7 @@ package com.fahadali.oneos.core.model
 
 /**
  * Pure parsing, formatting, and validation for xnuhost's `ikernel-features` switch
- * (the 10 changes taken over from iDroid `60710777` in `runtime/ikernel/src/features.rs`).
+ * (the changes named in `runtime/ikernel/src/features.rs`).
  *
  * Semantics:
  * - Every feature defaults to ON when `ikernel-features` is unset or empty.
@@ -55,7 +55,7 @@ object OneiosIkernelFeatures {
         Feature(
             name = "home-cores",
             title = "Faster SpringBoard touch cores",
-            summary = "Move SpringBoard's main thread to faster cores briefly after touch until the next frame.",
+            summary = "Move SpringBoard's main thread to faster cores briefly after a touch.",
         ),
         Feature(
             name = "tsd-reads",
@@ -66,6 +66,16 @@ object OneiosIkernelFeatures {
             name = "frame-hint",
             title = "Frame performance hints",
             summary = "Send frame-thread performance hints to Android's power HAL for smoother frame pacing.",
+        ),
+        Feature(
+            name = "poster-refresh",
+            title = "Wallpaper refresh at start",
+            summary = "Ask every wallpaper extension for its current content each time iOS starts.",
+        ),
+        Feature(
+            name = "app-open",
+            title = "App opening first",
+            summary = "Keep SpringBoard on the faster cores while an app opens and start the app ahead of background work.",
         ),
     )
 
@@ -173,7 +183,7 @@ object OneiosIkernelFeatures {
         off = null,
         group = "iKernel",
         title = "iKernel iDroid features",
-        help = "Turn individual iKernel iDroid features off (-name) or on (name). All 10 features are on by default.",
+        help = "Turn individual iKernel iDroid features off (-name) or on (name). All features are on by default.",
         phone = null,
         warning = null,
         restart = "session",

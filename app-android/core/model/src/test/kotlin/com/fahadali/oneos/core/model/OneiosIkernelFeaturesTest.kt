@@ -9,7 +9,7 @@ import org.junit.Test
 
 class OneiosIkernelFeaturesTest {
     @Test
-    fun knowsAllTenIdroidFeaturesAndDefaultsAllOn() {
+    fun knowsEveryFeatureAndDefaultsAllOn() {
         assertEquals(
             listOf(
                 "port-limit",
@@ -22,6 +22,8 @@ class OneiosIkernelFeaturesTest {
                 "home-cores",
                 "tsd-reads",
                 "frame-hint",
+                "poster-refresh",
+                "app-open",
             ),
             OneiosIkernelFeatures.KNOWN.map { it.name },
         )
