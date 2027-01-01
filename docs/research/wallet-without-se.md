@@ -17,7 +17,7 @@ state of Android during takeover. Its "recommended first step" is now implemente
 |---|---|---|
 | Wallet opens as a passes app, every process agrees there is no Secure Element | Yes | Implemented, host-tested, not booted |
 | Add, show, update and share signed `.pkpass` files | Yes: no Secure Element check in the path **[P]** | Never tried on the phone |
-| Passes the user makes in Wallet | The feature is there, but its button sits behind a Secure Element check **[P]** | Experiment 3 |
+| Passes the user makes in Wallet | Yes: no Secure Element check in the path we read, only in front of its button **[P]** | "+" hook built, host-tested, not booted (section 1.4) |
 | Read NFC tags in iOS apps | Possible with a stand-in for `nfcd` over Android's NFC HAL | Design, section 3 |
 | Loyalty passes at an NFC reader | Possible in principle: this protocol runs in software, not in the chip **[P]** | Design, section 3 |
 | The owner's bank cards from inside iOS | No | Sections 4 and 5 |
@@ -76,19 +76,26 @@ Proof on the phone: the line `IOKit registry: pruned 4 NFC and Secure Element no
 `file a radar` line from `passd`, and almost no lookups of `com.apple.nfcd.hwmanager`. `Secure element available: NO`
 and the `-5001` error may stay; they are now simply true.
 
-### 1.4 Limit: the add button
+### 1.4 The add button
 
 The "+" button is always drawn. **[P]** It starts the card setup flow, which asks for the Secure Element first, in the
-app and again in `passd`. **[P]** Without one it ends in an alert, before and after this fix. The user-made pass
-feature of iOS 27 ("create a pass") is a row inside that flow. Its own conditions are a feature flag and an Apple
-account that is not managed by an organisation; it does not need the chip. **[P]** Two ways to reach it:
+app and again in `passd`. **[P]** Without one it ends in an alert, before and after the fix of section 1.3. The user-made
+pass feature of iOS 27 ("create a pass") is a row inside that flow. Its own conditions are a feature flag and an Apple
+account that is not managed by an organisation; it does not need the chip. **[P]**
 
-- iOS has a system action that creates a user pass from a picture (`CreateUserPassIntent`). It does not go through the
-  card setup flow, so Shortcuts may offer it here. **[I]**
-- A guest hook in the Wallet app that opens the template picker from "+" when there is no Secure Element. This needs its
-  own trace of the Swift flow classes. Not written.
+The opt-in library [userland/wallet](../../userland/wallet/README.md) now answers "+" in the Wallet app when there is no
+Secure Element. Built and host-tested, not booted. Its sheet offers:
 
-Ordinary passes do not use "+". They come from Safari, Mail, Files or AirDrop, or from the welcome card's scan action.
+- **Make a pass** (membership card, event ticket, other). `PKPassGroupsViewController` has an Objective-C method, kept
+  for App Intents, that opens the pass editor for a given pass and style. The empty templates are made on the phone by
+  the object behind the Swift template picker. We found no chip or server request in either. **[P]** The finished pass
+  goes to `passd` by the same call as in Apple's flow; what `passd` does with it was not read. **[G]**
+- **Scan a code**: the camera address that Wallet's empty page uses. **[P]**
+- **Choose from Files**: a `.pkpass`, then Wallet's own "add pass" page.
+
+Payment cards have no row. The switch `oneios-wallet-add=0` brings the alert back. A second way to a user-made pass is
+the system action that creates one from a picture (`CreateUserPassIntent`); Shortcuts may offer it here. **[I]** Passes
+also still come from Safari, Mail or AirDrop.
 
 ## 2. The software boundary to the chip
 
@@ -236,6 +243,19 @@ Limits:
   around Play Integrity or Knox is out of scope.
 - The OneOS part is in the `app/` submodule and needs a change there.
 
+Not built, because step 3 is in `app/` and a button that only returns to One UI would promise too much. The exact change:
+
+- **Guest, `userland/wallet`**: one more row, "Pay with Android (Google Wallet)", with a confirmation, which writes the
+  text `after=wallet` to `/private/var/run/oneios/return.request`. Check first that the Wallet app's sandbox may write
+  there. **[G]** If not, put the row in the OneiOS app.
+- **xnuhost, `control_link.rs`**: `take_request` already reads and removes `return.request`. When the text is exactly
+  `after=wallet`, create `session/after-return` (mode 0600, same text) before `session/return.request`. Remove an old
+  note at the start of every session.
+- **`app/switcher/assets/return_to_oneui.sh`**, after its last line (`say "One UI restored in place ..."`): if the
+  session's `after-return` is exactly `after=wallet`, delete it, then in a detached, time-limited child wait for the
+  owner's unlock and start the launcher activity of the constant package `com.google.android.apps.walletnfcrel`.
+  Ignore every error. Nothing before that line changes.
+
 A pass whose issuer offers both formats needs none of this: keep it as a `.pkpass` in iOS.
 
 ## 5. Apple Pay: which steps need Apple's keys
@@ -270,11 +290,11 @@ Ranked by value for the cost. The owner is present for each. No card is added an
 |---|---|---|---|---|
 | 1 | Boot with the fix. Open Wallet and Settings; pull the log | One boot | Low; `oneios-nfc-hide=0` undoes it | Prune line present, no `file a radar`, no Apple Pay offers, widget and mobile data as before |
 | 2 | Add a signed sample `.pkpass` from Safari and from Files; close, restart, share by AirDrop, pull to refresh | Same boot | Low | `wrote pass` in the log; the pass and its barcode survive a restart |
-| 3 | Look for the create-pass action in Shortcuts and make a loyalty card from a picture | Same boot | Low | The editor opens. If not, trace the template picker and write the "+" hook |
+| 3 | With the library of section 1.4: press "+", make a membership card, restart Wallet; then choose the sample `.pkpass` from Files. Also look for the create-pass action in Shortcuts | Same boot | Low; `oneios-wallet-add=0` undoes it | `oneios-wallet: add sheet: create=1 scan=1 files=1`; the editor opens and the card survives a restart. If it is refused, the log of `passd` says why |
 | 4 | In One UI with NFC turned off, a root helper opens the NFC HAL, reads its configuration, closes it. Then turn NFC on. Repeat after killing the helper | Small tool, one session | Medium: NFC may need a restart of One UI. No firmware, no factory reset, no vendor settings | Open succeeds, and Android's NFC works afterwards |
 | 5 | Guest test program that lists NearField's protocols and type encodings at run time; no service published | Small tool, same boot as 1 | Low | All protocols of section 2.2 are found, which makes level B possible |
 | 6 | In One UI, check whether Google Wallet opens with a usable card on this phone. Do not pay | Minutes | None | Decides whether "Pay with Android" is worth building |
-| 7 | "Pay with Android" (section 4.2) | Medium, two repositories | Low to medium: it touches the return script | One UI returns as before, then Google Wallet opens after the unlock |
+| 7 | "Pay with Android" (section 4.2, with the exact change) | Medium, two repositories | Low to medium: it touches the return script | One UI returns as before, then Google Wallet opens after the unlock |
 | 8 | Tag reading through `oneios-nfcd` and the HAL. Needs 4 and 5 | Large | Medium | An iOS app reads an NDEF tag; the return stays clean |
 | 9 | Our own NDEF tag by host card emulation. Needs 8 | Medium | Medium | Another phone reads our link |
 | 10 | Loyalty pass with our own test reader key, then a real reader. Needs 9 | Large | Medium | The test reader decrypts our test pass |

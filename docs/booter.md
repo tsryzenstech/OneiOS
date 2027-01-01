@@ -2827,6 +2827,8 @@ Element that no host has. The proof is `IOKit registry: pruned 4 NFC and Secure 
 `boot-args-add=oneios-nfc-hide=0` keeps them. MobileGestalt's cache is cleared while the staged `registry.bin` still
 holds `nfc-express`. Host-tested, not booted.
 
+`boot-args-add=oneios-wallet-add=0` keeps the opt-in [Wallet library](../userland/wallet/README.md) out of the Wallet app.
+
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
 starts a fresh session. The OGNS accuracy hint is independent of interval.
