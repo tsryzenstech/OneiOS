@@ -3888,6 +3888,15 @@ late, and send the HAL's own resume hint. `0` (`IKERNEL_HINT_MOTION=0` in the GP
 out; the headroom after an idle gap of 250 ms stays. Host-tested, not booted. See the
 [measurements](gpu.md#the-first-frames-after-a-pause-1-january-2027).
 
+On a Qualcomm command-mode panel xnuhost's ten-second line says what the panel itself finished:
+`ikernel: scanout: N frames flipped (...) in 10 s; panel: N intervals, N missed, N in a row, p95 X ms,
+p99 X ms, N of N late after a pause`. The times are those at which the kernel signalled each frame's own
+out-fence (`SYNC_IOC_FILE_INFO`, one call a frame, read a frame later so that nothing waits). `missed`
+counts refreshes that showed the picture before once more, `in a row` the longest run of them, and the
+last pair the first eight frames after a gap of more than 50 ms. Content of 60 fps counts as missing
+every other refresh. The part is absent where the fences have no times and on other panels. Host-tested,
+not booted.
+
 On every phone xnuhost sets `IKERNEL_QUEUE_DISPLAY=1` in the GPU host
 unless inherited, so the window's copy is queued behind the frame's
 submitted writers. `ikernel-features=-queued-present` sets it to `0`:

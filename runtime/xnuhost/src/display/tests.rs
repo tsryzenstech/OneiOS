@@ -1702,6 +1702,7 @@ fn kms_fence_completion_requires_successful_sync_file_status() {
 fn readable_non_sync_file_cannot_confirm_a_kms_fence() {
     let readable = dsys::memfd("not-a-kms-fence", 1).unwrap();
     assert!(!kms::fence_completed(readable.as_raw_fd()));
+    assert_eq!(kms::fence_time_ns(readable.as_raw_fd()), None);
 }
 
 #[test]

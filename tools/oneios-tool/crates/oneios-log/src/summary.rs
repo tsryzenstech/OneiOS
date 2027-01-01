@@ -949,6 +949,10 @@ pub fn report(log: &Log, window: Window, all: bool) -> String {
             let _ =
                 writeln!(out, "GPU host out of memory at {} (line {}): {}", at(r.time), r.line, short(&r.text, 120));
         }
+        let in_window = |r: &&Rec| !r.time.is_some_and(|t| t < from || t > to) && (r.time.is_some() || !window_set);
+        if let Some(panel) = crate::panel::summary(recs.iter().filter(in_window).map(|r| r.text.as_str())) {
+            let _ = writeln!(out, "{panel}");
+        }
         if gestures > 0 {
             let _ = writeln!(
                 out,

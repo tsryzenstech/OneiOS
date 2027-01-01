@@ -2848,6 +2848,8 @@ can precede a different exit. The summary reports launchd's nonzero exit separat
 when xnuhost exits 4. It labels a guest shutdown clean only after a PID 1 reboot
 request, a zero launchd exit and a zero iKernel session exit.
 
+`log summary` has the same `panel:` line for the boot or the window asked for (`crates/oneios-log/src/panel.rs`).
+
 ```sh
 oneios-tool log summary xnuhost.log                 # the last boot
 oneios-tool log summary xnuhost.log --all           # every boot
@@ -5542,6 +5544,9 @@ sent divided by observed seconds, the lowest window and its log timestamp, drops
 release waits. Missing legacy counters read `unknown`. The separate count of distinct
 present warnings over 50 ms covers the full gesture capture and is rate-limited.
 Window FPS cannot establish individual frame times, touch latency or physical refresh.
+The `panel:` line adds up the panel's own ten-second reports that ended during the drag (docs/booter.md): missed
+refreshes, the longest run, the middle and the worst of the windows' p95 and p99, and the share late after a pause.
+It is left out for a runtime before 2027-01-01 and for a drag too short for a report; use `--seconds 30` or more.
 
 Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
 repeat with `--step 36` (default) and `--step 54` to vary reversal cadence

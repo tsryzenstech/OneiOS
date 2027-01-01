@@ -131,6 +131,8 @@ fn time_weighted_soc_avg(samples: &[TempPoint]) -> Option<f64> {
 fn native_scanout(line: &str) -> Option<f64> {
     let (frames, tail) = line.strip_prefix("ikernel: scanout: ")?.split_once(" frames flipped (")?;
     let (_, window) = tail.rsplit_once(") in ")?;
+    // Since 2027-01-01 the panel's own times follow (panel.rs).
+    let window = window.split_once("; ").map_or(window, |(window, _)| window);
     let frames = frames.parse::<u64>().ok()?;
     let secs = window.strip_suffix(" s")?.parse::<f64>().ok()?;
     (secs.is_finite() && secs > 0.0).then(|| round1(frames as f64 / secs))
@@ -664,7 +666,7 @@ mod tests {
     fn native_report_uses_panel_flips_and_keeps_thermal_pressure_peaks() {
         let log = "\
 [0.000] xnuhost I versions: runtime 0.1.83
-[10.000] xnuhost I ikernel: scanout: 1102 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s
+[10.000] xnuhost I ikernel: scanout: 1102 frames flipped (0 skipped, 0 dropped, 0 ebusy) in 10 s; panel: 1101 intervals, 2 missed, 1 in a row, p95 8.40 ms, p99 9.10 ms, 0 of 8 late after a pause
 [10.000] xnuhost I display: 10 s: flushes 1200
 [11.000] xnuhost I ikernel: thermal: pressure nominal -> heavy (case 39.5 C, SoC 95.3 C)
 [30.000] xnuhost I thermal: 30 s: host CPU 516% of 800 (sys 233%, user 239%, irq 45%), swap in 2 out 0 KiB/s, xnuhost 6%; battery 36.2 C, Full -592 mA; case 45.4 C, SoC 86.5 C (cpu-2-1-1)

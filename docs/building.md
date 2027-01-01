@@ -2005,6 +2005,9 @@ overlapping windows and the receiver's ten-second flip counts. Fewer than three 
 reports leave no complete window. The mean divides total frames sent by total reported
 seconds, which the GPU host rounds to hundredths per window. The lowest window's end
 timestamp locates it in the log. Drops and release waits cover the same complete windows.
+The `panel:` line sums the ten-second reports of what the panel itself finished: missed refreshes, the longest
+run of them, p95 and p99, and the frames late after a pause. It needs a drag of 30 seconds or more and a
+runtime that writes them ([booter.md](booter.md)). `oneios-tool log summary` shows the same line for a whole log.
 
 Use `oneios-tool phone ikernel bench --seconds 15 --hz 120 --step 18` and
 repeat with `--step 36` (default) and `--step 54` to vary reversal cadence
