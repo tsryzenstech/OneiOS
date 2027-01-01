@@ -19,7 +19,7 @@
 //!   honoring `IDSR(Sensor::AmbientLight)` rate control and optional auto-brightness synchronization while iOS's
 //!   display is on. Cleanly restores backlight and touch/pen IC state on [`ThermalAlsLink::stop`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -37,6 +37,7 @@ use super::color_transform;
 use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
+
 use super::realtime::{
     boot_init_uclamp_max, is_proactive_soc_bg_eligible_thread, is_thermal_bg_backoff_eligible_thread,
     thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX, UCLAMP_MAX_UNBOUNDED,
@@ -794,6 +795,9 @@ struct BgBackoffState {
     boot_cap_lifted: bool,
     /// Follow-up lift scan timestamp to catch any thread forked mid-lift before `launchd` was restored.
     boot_lift_recheck_ns: u64,
+    /// Every ceiling this session has set. Linux copies `uclamp.max` to a thread's children, so a thread nobody
+    /// recorded that carries one of these got it from a capped parent, not from its own policy.
+    used_ceilings: Vec<u32>,
 }
 
 impl Default for BgBackoffState {
@@ -807,6 +811,7 @@ impl Default for BgBackoffState {
             boot_init_cap: None,
             boot_cap_lifted: false,
             boot_lift_recheck_ns: 0,
+            used_ceilings: Vec::new(),
         }
     }
 }
@@ -885,12 +890,26 @@ impl BgThermalBackoff {
         lifted
     }
 
+    /// Threads that took a ceiling of ours from their parent and were never recorded: without this they kept it for
+    /// the rest of their life, long after the heat was gone.
+    fn lift_inherited_locked(&self, st: &BgBackoffState, known: &HashSet<i32>) -> usize {
+        let inherited = |t: &BgThreadSched| {
+            t.policy == super::realtime::SCHED_OTHER
+                && !known.contains(&t.tid)
+                && st.used_ceilings.contains(&t.util_max)
+        };
+        let threads = self.ops.threads();
+        threads.iter().filter(|t| inherited(t) && self.ops.set_uclamp_max(t.tid, UCLAMP_MAX_UNBOUNDED).is_ok()).count()
+    }
+
     fn restore_locked(&self, st: &mut BgBackoffState, final_stop: bool) -> usize {
         let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
         let boot_cap = st.boot_init_cap;
         let latched = !final_stop && self.battery_latched.load(Ordering::Acquire);
         let mut restored = 0usize;
+        let mut known = HashSet::with_capacity(st.applied.len());
         for (tid, cap) in std::mem::take(&mut st.applied) {
+            known.insert(tid);
             let base = if boot_cap.is_some_and(|b| cap.before == b) { UCLAMP_MAX_UNBOUNDED } else { cap.before };
             // While the 55 C battery safeguard is latched, never lift any thread above the 60% ceiling.
             let target = if latched { base.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { base };
@@ -907,6 +926,10 @@ impl BgThermalBackoff {
                     restored += 1;
                 }
             }
+        }
+        // At the end the guest's threads are about to go anyway.
+        if was_active && !final_stop && !latched {
+            restored += self.lift_inherited_locked(st, &known);
         }
         st.active_ceiling = if latched { BATTERY_SAFEGUARD_UCLAMP_MAX } else { UCLAMP_MAX_UNBOUNDED };
         st.active_bg_only = false;
@@ -926,10 +949,13 @@ impl BgThermalBackoff {
 
     #[cfg(test)]
     fn update(&self, level: u32, now_ns: u64) {
-        self.apply(level, thermal_bg_uclamp_max(level), now_ns, BG_BACKOFF_REFRESH_NS, false, false);
+        let ceiling = thermal_bg_uclamp_max(level);
+        let refresh_ns = BG_BACKOFF_REFRESH_NS;
+        self.apply(BgRequest { level, ceiling, now_ns, refresh_ns, in_boot: false, proactive_bg_only: false });
     }
 
-    fn apply(&self, level: u32, ceiling: u32, now_ns: u64, refresh_ns: u64, in_boot: bool, proactive_bg_only: bool) {
+    fn apply(&self, request: BgRequest) {
+        let BgRequest { level, ceiling, now_ns, refresh_ns, in_boot, proactive_bg_only } = request;
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return;
@@ -992,13 +1018,19 @@ impl BgThermalBackoff {
         let threads = self.ops.threads();
         let mut next_applied = HashMap::with_capacity(prev_applied.len().max(16));
         let boot_cap = st.boot_init_cap;
+        if !st.used_ceilings.contains(&ceiling) {
+            st.used_ceilings.push(ceiling);
+        }
 
         for t in threads {
             // A change by another scheduler replaces the baseline. Keep a
             // stricter ceiling through cooldown and foreground promotion.
             let ours = prev_applied.get(&t.tid).copied().filter(|c| c.applied == t.util_max);
             let mut before = ours.map_or(t.util_max, |c| c.before);
-            if !in_boot && boot_cap.is_some_and(|b| before == b) {
+            if ours.is_none() && st.used_ceilings.contains(&before) {
+                // From a capped parent: what this thread would have had without us.
+                before = boot_cap.filter(|_| in_boot).unwrap_or(UCLAMP_MAX_UNBOUNDED);
+            } else if !in_boot && boot_cap.is_some_and(|b| before == b) {
                 before = UCLAMP_MAX_UNBOUNDED;
             }
             let eligible = if proactive_bg_only {
@@ -1083,13 +1115,38 @@ struct BgRequest {
 
 impl BgRequest {
     fn run(self, bg: &BgThermalBackoff) {
-        bg.apply(self.level, self.ceiling, self.now_ns, self.refresh_ns, self.in_boot, self.proactive_bg_only);
+        bg.apply(self);
+    }
+}
+
+/// A ceiling goes down at once and comes back up only after a while without the heat. The SoC crosses a level for one
+/// second again and again, and each change walks every thread of the session: about 3000 clamps, twice in two seconds.
+struct CeilingHold {
+    held: u32,
+    cool_since: Option<u64>,
+}
+
+impl Default for CeilingHold {
+    fn default() -> Self {
+        Self { held: UCLAMP_MAX_UNBOUNDED, cool_since: None }
+    }
+}
+
+impl CeilingHold {
+    fn update(&mut self, want: u32, now_ns: u64) -> u32 {
+        if want <= self.held {
+            (self.held, self.cool_since) = (want, None);
+        } else if now_ns.saturating_sub(*self.cool_since.get_or_insert(now_ns)) >= PROACTIVE_SOC_FALL_DWELL_NS {
+            (self.held, self.cool_since) = (want, None);
+        }
+        self.held
     }
 }
 
 #[derive(Default)]
 struct BgPending {
     soc: S25SocBackoff,
+    hold: CeilingHold,
     proactive: ProactiveSocBackoff,
     request: Option<BgRequest>,
 }
@@ -1114,7 +1171,11 @@ impl BgPending {
     }
 
     fn sample_live(&mut self, state: &ThermalState, s25_ultra: bool, proactive: bool, now_ns: u64) {
-        let base = if s25_ultra { self.soc.update(state, now_ns) } else { thermal_bg_uclamp_max(state.level) };
+        let base = if s25_ultra {
+            self.soc.update(state, now_ns)
+        } else {
+            self.hold.update(thermal_bg_uclamp_max(state.level), now_ns)
+        };
         let (pro_ceiling, in_boot) =
             if proactive { self.proactive.update(state.raw.soc, now_ns) } else { (UCLAMP_MAX_UNBOUNDED, false) };
         let ceiling = base.min(pro_ceiling);
@@ -1429,6 +1490,7 @@ impl ThermalAlsLink {
                 let sg_sample = safeguard.clone();
                 let kgsl_sample = cfg.kgsl.clone();
                 let control_sample = cfg.control.clone();
+
                 t.on_sample(Some(Arc::new(move |st: &ThermalState| {
                     if let Some(bg) = &fast_bg_cb {
                         bg(st);
@@ -2284,6 +2346,73 @@ mod tests {
         observe(420, 45);
         assert_eq!(ops.util_max_of(301), 1024);
         assert_eq!(ops.util_max_of(302), 1024);
+    }
+
+    fn guest_thread(tid: i32, nice: i32, util_min: u32, util_max: u32, proc_comm: &str) -> BgThreadSched {
+        let thread_comm = proc_comm.to_owned();
+        BgThreadSched { tid, policy: 0, nice, util_min, util_max, proc_comm: proc_comm.into(), thread_comm }
+    }
+
+    /// Linux copies a thread's ceiling to what it starts.
+    fn started_by(ops: &FakeBgOps, parent: i32, tid: i32, nice: i32) {
+        let mut threads = ops.threads.lock().unwrap();
+        let mut child = threads.iter().find(|t| t.tid == parent).unwrap().clone();
+        (child.tid, child.nice) = (tid, nice);
+        threads.push(child);
+    }
+
+    #[test]
+    fn a_thread_born_under_a_ceiling_does_not_keep_it() {
+        let ops = FakeBgOps::new(vec![guest_thread(501, 0, 0, 1024, "cloudd")], false);
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        bg.update(30, 1);
+        assert_eq!(ops.util_max_of(501), 320);
+        started_by(&ops, 501, 502, 0);
+        started_by(&ops, 501, 503, -4);
+        bg.update(30, 1 + BG_BACKOFF_REFRESH_NS);
+        assert_eq!(ops.util_max_of(502), 320, "a background thread stays capped while it is hot");
+        assert_eq!(ops.util_max_of(503), 1024, "a foreground one was never meant to be");
+        started_by(&ops, 501, 504, 0); // after the last look: nobody has recorded it
+        bg.update(0, 2 + BG_BACKOFF_REFRESH_NS);
+        for tid in 501..=504 {
+            assert_eq!(ops.util_max_of(tid), 1024, "{tid}");
+        }
+    }
+
+    #[test]
+    fn a_thread_born_in_the_boot_window_loses_the_boot_ceiling_too() {
+        use onebridges::thermal::{decide, Limits};
+        let ops = FakeBgOps::new(vec![guest_thread(511, 0, 0, 480, "cloudd")], false);
+        let bg = BgThermalBackoff::with_ops_and_boot_cap(Box::new(SharedBgOps(ops.clone())), Some(480));
+        let mut pending = BgPending::default();
+        let mut observe = |soc: i32, sec: u64| {
+            let state = decide(&Limits::default(), &Raw { skin: 290, battery: 250, soc, ..Raw::default() }, None);
+            pending.sample_live(&state, false, true, sec * 1_000_000_000);
+            pending.request.take().unwrap().run(&bg);
+        };
+        observe(600, 1);
+        assert_eq!(ops.util_max_of(511), 256);
+        started_by(&ops, 511, 512, 0);
+        observe(600, 5);
+        assert_eq!(ops.util_max_of(512), 256);
+        observe(400, 45);
+        assert_eq!((ops.util_max_of(511), ops.util_max_of(512)), (1024, 1024));
+    }
+
+    #[test]
+    fn a_one_second_dip_does_not_lift_and_set_every_ceiling_again() {
+        let mut hold = CeilingHold::default();
+        let s = 1_000_000_000;
+        assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 0), UCLAMP_MAX_UNBOUNDED);
+        assert_eq!(hold.update(320, s), 320, "down at once");
+        assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 2 * s), 320);
+        assert_eq!(hold.update(320, 3 * s), 320);
+        assert_eq!(hold.update(192, 4 * s), 192);
+        assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 5 * s), 192);
+        assert_eq!(hold.update(512, 10 * s), 192);
+        assert_eq!(hold.update(512, 11 * s), 512, "cooler for six seconds: as warm as it is now");
+        assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 12 * s), 512);
+        assert_eq!(hold.update(UCLAMP_MAX_UNBOUNDED, 18 * s), UCLAMP_MAX_UNBOUNDED);
     }
 
     #[test]

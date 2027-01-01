@@ -3777,6 +3777,15 @@ the peak SoC and case readings, frame delivery and One UI return with the
 same workload. Setting `ONEIOS_THERMAL_SOC=95,105` explicitly restores
 the previous native cadence and backoff at those thresholds.
 
+Linux copies `uclamp.max` to the threads a thread starts. Until 2027-01-01 a thread born under a ceiling
+was recorded with that ceiling as its own, so it kept it after the heat was gone, and one born after the last
+scan was never looked at again. Now a thread nobody recorded that carries one of the session's ceilings
+counts as unlimited, and the end of a backoff lifts such threads too. Outside the S25 Ultra profile the ceiling
+also waits 6 s of cooler readings before it goes up again; it still goes down at once. A session log of
+2026-12-31 had it set on 1,481 threads, lifted after 0.9 s and set again 2 s later. Host-tested, not booted.
+On a phone, `bg backoff off (restored N thread(s)` should come at least 6 s after the last `bg backoff` line, and
+`phone ikernel bench` after a hot spell should match one before it.
+
 The December 15 [cold wallpaper check](port-handoff/turnip-scratch.md)
 on SM-S928B used this build of xnuhost. Its existing heavy policy applied
 `uclamp.max 320` to 1,681 background threads. After cooldown the host
