@@ -1532,6 +1532,17 @@ jobs do is. Two parts of it were repeated at every start for no new result:
   without the switch), and check that the lock screen and the wallpaper gallery look the
   same.
 
+`backboardd` needed 6.4 to 7.8 s until its system shells could start, in four starts read on
+2026-12-31. 3.1 to 4.4 s of that was its `window server` stage, and most of that one question to MobileGestalt:
+0.9, 1.9, 2.0 and 3.0 s. `MobileGestaltHelper` was then waiting for the device's factory data (syscfg), 5.0 s
+each time, until `giving up waiting for match - runloop result is 3`. It looks for
+`syscfg-v2-data` in `IODeviceTree:/chosen` first, and only without it waits for the service
+`AppleDiagnosticDataAccessReadOnly`. iKernel now publishes an empty block there, as `fwprep` does
+for a Mac root (`publish_empty_syscfg`, 2027-01-01, host-tested, not booted). Keys are still
+not found, only at once. The helper waits a second time, for the Wi-Fi chip's vendor (`AppleOLYHAL`), and
+no program was seen waiting behind that, so it stays. On a phone, compare `window server ready in` in iOS's log, and expect one
+`giving up waiting for match` a start instead of two.
+
 Checked and not a cause: `analyticsd` is disabled, and CoreAnalytics' clients log
 `XPC message reply connection invalidated` thousands of times. In 24C69 the client
 drops such a message (it queues a retry only after an interrupted connection), and

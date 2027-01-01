@@ -2442,6 +2442,7 @@ fn build_registry() {
             }
         }
     }
+    publish_empty_syscfg(building_nodes());
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sanitize_audio_capture();
@@ -2499,6 +2500,20 @@ fn build_registry() {
         car_touch::add_slot();
     }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
+}
+
+/// A factory data block (syscfg) with no entry in `IODeviceTree:/chosen`, where iOS looks first. There is none here, and
+/// without the property MobileGestalt waits 5 s for a diagnostics service that never comes. Its helper answers one
+/// question at a time meanwhile, so at every start backboardd stood still for up to 3 s behind it. Each lookup in the
+/// empty block ends as it did after the wait: not found. `fwprep` gives a Mac root the same.
+fn publish_empty_syscfg(nodes: &mut [Node]) {
+    // 'SCfg', size, room, version 2.2, flags, number of entries.
+    const EMPTY: [u32; 6] = [0x5343_6667, 24, 24, 0x0002_0002, 0, 0];
+    for n in nodes.iter_mut().filter(|n| n.name == b"chosen" && n.planes & 2 != 0) {
+        if n.props.get(b"syscfg-v2-data").is_none() {
+            set_prop(&mut n.props, b"syscfg-v2-data", vbytes(&EMPTY.map(u32::to_le_bytes).concat()));
+        }
+    }
 }
 
 /// The iPhone's panel promises 8 times the light of plain white for HDR. iOS then draws plain white darker by the headroom
@@ -12931,6 +12946,21 @@ mod tests {
         g_io_stats.store(saved_stats, Ordering::Release);
         *building_registry() = saved_reg;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn mobilegestalt_finds_an_empty_syscfg_instead_of_waiting_for_one() {
+        let node = |name: &[u8], planes| Node { name: name.to_vec(), planes, ..Default::default() };
+        let mut nodes = vec![node(b"chosen", 2), node(b"chosen", 2), node(b"product", 2), node(b"chosen", 1)];
+        set_prop(&mut nodes[1].props, b"syscfg-v2-data", vbytes(b"its own"));
+        publish_empty_syscfg(&mut nodes);
+        let data = nodes[0].props.get(b"syscfg-v2-data").unwrap();
+        assert_eq!(data.t, T::kData);
+        // What libMobileGestalt checks: 24 bytes or more, the magic, and room for the number of entries at 0x14.
+        let word = |at: usize| u32::from_le_bytes(data.s[at..at + 4].try_into().unwrap());
+        assert_eq!((data.s.len(), word(0), word(4), word(0x14)), (24, 0x5343_6667, 24, 0));
+        assert_eq!(nodes[1].props.get(b"syscfg-v2-data").unwrap().s, b"its own");
+        assert!(nodes[2..].iter().all(|n| n.props.get(b"syscfg-v2-data").is_none()));
     }
 
     #[test]
