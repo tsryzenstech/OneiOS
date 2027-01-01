@@ -2877,7 +2877,8 @@ compatibility libraries, `oneios-anisetted` and `oneios-fairplayd` in every unpa
 Any missing or different file stops the release, including a local `--build-only` run.
 The same kit command is a lane of `oneios-tool build all` (`--no-kit`, or `--no-sapd`, leaves it
 out), which packs what the guest and helpers lanes already built. The lane needs the iOS cross
-toolchain of section 9 (`scripts/setup/ios-toolchain.sh`), `ldid`, `codesign_allocate`, and network access to the
+toolchain of section 9 (`scripts/setup/ios-toolchain.sh`), `codesign_allocate` (Xcode's or cctools'; `ldid` signs the
+phone signer and the inject dylibs where it is installed), and network access to the
 pinned hakios inject sources and to Unicorn's 2.1.4 release tarball. With `--no-kit`, the phone cannot fetch a
 kit for this version. When the kit is enabled, a build or upload failure stops the release. The CLI publishes
 [`sapd-kit-<VERSION>`](releases.md#the-sapd-kit) after the main release as a separate prerelease with its own notes.
