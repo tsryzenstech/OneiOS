@@ -365,6 +365,9 @@ pub fn gpu_host_env_for_settings(
     if settings.hint_run_delay {
         set_env_var(&mut out, "IKERNEL_HINT_RUN_DELAY", "1");
     }
+    if !settings.hint_motion {
+        set_env_var(&mut out, "IKERNEL_HINT_MOTION", "0");
+    }
     if settings.resident_frames {
         set_env_var(&mut out, "IKERNEL_RESIDENT_FRAMES", "1");
     }
@@ -2175,6 +2178,7 @@ mod tests {
         rolled_back.set("ikernel-scanout-ubwc", "0").unwrap();
         rolled_back.set("ikernel-resident-frames", "1").unwrap();
         rolled_back.set("ikernel-hint-run-delay", "1").unwrap();
+        rolled_back.set("ikernel-hint-motion", "0").unwrap();
 
         let ik_rb = ikernel_env(&base, &rolled_back, None, 0);
         assert!(ik_rb.contains(&"IKERNEL_VSYNC=0".to_owned()));
@@ -2189,6 +2193,8 @@ mod tests {
         assert!(gpu_rb.contains(&"IKERNEL_SCANOUT_UBWC=0".to_owned()));
         assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_HINT_RUN_DELAY=")));
         assert!(gpu_rb.contains(&"IKERNEL_HINT_RUN_DELAY=1".to_owned()));
+        assert!(!gpu_default.iter().any(|e| e.starts_with("IKERNEL_HINT_MOTION=")));
+        assert!(gpu_rb.contains(&"IKERNEL_HINT_MOTION=0".to_owned()));
         for env in [&ik_rb, &gpu_rb] {
             assert!(env.contains(&"IKERNEL_RESIDENT_FRAMES=1".to_owned()));
         }

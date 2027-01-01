@@ -4,7 +4,7 @@
 //! system_server, which an iOS session stops; what that layer checks is checked here.
 //!
 //! The method codes and parcels are those of the frozen AIDL of each version (AOSP hardware/interfaces,
-//! power/aidl/aidl_api/android.hardware.power/1 to 5): version 2 brought the sessions, 4 `setThreads`, 5 three more
+//! power/aidl/aidl_api/android.hardware.power/1 to 5): version 2 brought the sessions, 4 `sendHint` and `setThreads`, 5 three more
 //! fields of a `WorkDuration`. `setMode` and `setBoost` are never called.
 //!
 //! No list of threads leaves here that is empty, longer than [`MAX_THREADS`], names a thread twice, or names one that is
@@ -26,7 +26,18 @@ pub const PREFERRED_RATE: u32 = 6; // getHintSessionPreferredRate(): long: versi
 pub const UPDATE_TARGET: u32 = 1; // oneway updateTargetWorkDuration(long)
 pub const REPORT_ACTUAL: u32 = 2; // oneway reportActualWorkDuration(WorkDuration[])
 pub const CLOSE: u32 = 5; // oneway close()
+pub const SEND_HINT: u32 = 6; // oneway sendHint(SessionHint): version 4
 pub const SET_THREADS: u32 = 7; // setThreads(int[]): version 4
+
+/// What a session may say ahead of its reports (`SessionHint`, an int): only those of version 4 that ask for the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SessionHint {
+    /// The work grows.
+    CpuLoadUp = 0,
+    /// The work of before is back after a pause: wake the session, with about what it had.
+    CpuLoadResume = 3,
+}
 
 /// One 32-bit count and up to 31 thread IDs fit in 128 bytes.
 pub const MAX_THREADS: usize = 31;
@@ -164,6 +175,16 @@ impl PowerHal {
             });
         }
         self.oneway(s, REPORT_ACTUAL, &p)
+    }
+
+    /// -ENOSYS before version 4.
+    pub fn send_hint(&self, s: &HintSession, hint: SessionHint) -> Result<(), i32> {
+        if self.version() < 4 {
+            return Err(-libc::ENOSYS);
+        }
+        let mut p = parcel(HINT_SESSION);
+        p.put_i32(hint as i32);
+        self.oneway(s, SEND_HINT, &p)
     }
 
     /// Other threads for a session. -ENOSYS before version 4: close it and make another.

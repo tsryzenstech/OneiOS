@@ -13,9 +13,11 @@
 //! So this process keeps one hint session of its threads, the way a game's renderer does, and reports for each present
 //! the window drew how long the frame took from the compositor's swap (ikernel's SwapEnd) to the window's picture of
 //! it. The target is three quarters of the refresh period. After an idle gap, or when a sparse cadence picks up, the
-//! first report asks for extra headroom, while the log keeps the measured time. iOS's own frame threads (the thread that
-//! gives the compositor's swaps and the main thread of each app, `gpulink::FRAME_THREAD`) go in a second session with
-//! the same target. App CPU time can raise the guest report alone.
+//! first report asks for extra headroom, while the log keeps the measured time. So do the first frame after the short
+//! pause between two flicks and, for iOS's threads, a frame that came a refresh late: its time here says nothing of
+//! what held it before the swap ([`motion`]; `IKERNEL_HINT_MOTION=0` leaves both out). iOS's own frame threads (the
+//! thread that gives the compositor's swaps and the main thread of each app, `gpulink::FRAME_THREAD`) go in a
+//! second session with the same target. App CPU time can raise the guest report alone.
 //!
 //! **Who answers.** Android's `performance_hint` service lives in system_server, which a session stops; asking the NDK
 //! for its manager would then wait forever. So the NDK is used only where that service is registered, and otherwise the
@@ -42,6 +44,7 @@
 //! SIGTERM.
 
 mod guest;
+mod motion;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -50,7 +53,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use onehal::power::{HintSession, PowerHal};
+use onehal::power::{HintSession, PowerHal, SessionHint};
 
 const K_SECOND_NS: i64 = 1_000_000_000;
 const K_THREAD_REFRESH_NS: i64 = 2 * K_SECOND_NS;
@@ -185,7 +188,12 @@ trait Service {
     fn max_threads(&self) -> usize {
         0
     }
+    /// More work than before is about to come.
     fn notify_increase(&mut self, _: Session) {}
+    /// The work of before is back after a pause.
+    fn notify_resume(&mut self, s: Session) {
+        self.notify_increase(s);
+    }
     /// Why it refuses every session, where it does.
     fn unsupported(&self) -> Option<String> {
         None
@@ -399,11 +407,19 @@ struct Vendor {
     hal: PowerHal,
     sessions: HashMap<Session, (HintSession, i64, Pace)>,
     made: Session,
+    hints: bool,
 }
 
 impl Vendor {
     fn open(device: Option<&str>) -> Result<Vendor, String> {
-        Ok(Vendor { hal: PowerHal::open(device)?, sessions: HashMap::new(), made: 0 })
+        Ok(Vendor { hal: PowerHal::open(device)?, sessions: HashMap::new(), made: 0, hints: motion_hints() })
+    }
+
+    /// Nothing before version 4, and nothing with `IKERNEL_HINT_MOTION=0`.
+    fn hint(&self, s: Session, hint: SessionHint) {
+        if let Some((session, ..)) = self.sessions.get(&s).filter(|_| self.hints) {
+            let _ = self.hal.send_hint(session, hint);
+        }
     }
 }
 
@@ -448,9 +464,20 @@ impl Service for Vendor {
         let (session, ..) = self.sessions.get(&s).ok_or("no session")?;
         self.hal.set_threads(session, tids).map_err(onehal::error_text)
     }
+    fn notify_increase(&mut self, s: Session) {
+        self.hint(s, SessionHint::CpuLoadUp);
+    }
+    fn notify_resume(&mut self, s: Session) {
+        self.hint(s, SessionHint::CpuLoadResume);
+    }
     fn is_dead(&self) -> bool {
         self.hal.is_dead()
     }
+}
+
+/// `ikernel-hint-motion` (on).
+fn motion_hints() -> bool {
+    std::env::var_os("IKERNEL_HINT_MOTION").as_deref() != Some("0".as_ref())
 }
 
 /// The service this phone has now. Err: why there is none.
@@ -520,6 +547,11 @@ struct Sessions {
     launch_tid: i32,
     last_report_at: i64,
     sparse_since: i64,
+    /// None: `IKERNEL_HINT_MOTION=0`.
+    motion: Option<motion::Motion>,
+    /// Since the last note: pauses whose first frame asked for headroom, and frames told as late.
+    resumes: u32,
+    late: u32,
     since: i64,
     times: Vec<i64>,
 }
@@ -558,6 +590,9 @@ impl Sessions {
             launch_tid: 0,
             last_report_at: -1,
             sparse_since: -1,
+            motion: motion_hints().then(motion::Motion::default),
+            resumes: 0,
+            late: 0,
             since: 0,
             times: Vec::new(),
         }
@@ -664,27 +699,35 @@ impl Sessions {
         let gap = if self.last_report_at < 0 { 0 } else { now - self.last_report_at };
         let active = gap > 0 && gap <= 50_000_000; // 30 Hz animation, not the idle Home Screen's ~100 ms updates
         let busy = actual_ns > gap / 2;
+        let motion = self.motion.as_mut().map_or(motion::Event::None, |m| m.frame(gap, period_ns));
         let resume = gap > K_IDLE_GAP_NS
+            || motion == motion::Event::Resume
             || (active && self.sparse_since >= 0 && self.last_report_at - self.sparse_since > K_IDLE_GAP_NS);
         if gap <= 0 || active || gap > K_IDLE_GAP_NS || busy {
             self.sparse_since = -1;
         } else if self.sparse_since < 0 {
             self.sparse_since = self.last_report_at;
         }
+        self.resumes += u32::from(resume);
+        self.late += u32::from(motion == motion::Event::Late);
         self.last_report_at = now;
         let reported = if resume { actual_ns.max(target * 2) } else { actual_ns };
         if let Some(s) = self.session {
             if resume {
-                self.service.notify_increase(s);
+                self.service.notify_resume(s);
             }
             self.service.report(s, now, reported);
         }
         if let Some(s) = self.guest_session {
             let cpu = self.work.sample(now, period_ns);
             if resume {
-                self.service.notify_increase(s);
+                self.service.notify_resume(s);
             }
             let mut guest = if resume { reported } else { reported.max(cpu) };
+            // What held it back was before the swap: in the app, the compositor, or the wait for a core.
+            if motion == motion::Event::Late {
+                guest = guest.max(target * 2);
+            }
             if self.launch_tid != 0 {
                 if now - self.last_launch >= LAUNCH_NS
                     || !self.guest_tids.contains(&self.launch_tid)
@@ -1131,9 +1174,10 @@ impl Sessions {
         }
         self.times.sort_unstable();
         let ms = |ns: i64| ns as f64 / 1e6;
+        let (resumes, late) = (std::mem::take(&mut self.resumes), std::mem::take(&mut self.late));
         self.log(&format!(
             "{} frames in {:.1} s took {:.1} ms from swap to picture at the median (longest {:.1}) against {:.2} ms; \
-             {} + {} threads",
+             {} + {} threads, {resumes} resumed after a pause, {late} late",
             self.times.len(),
             (now - self.since) as f64 / 1e9,
             ms(self.times[self.times.len() / 2]),
@@ -1586,6 +1630,28 @@ mod tests {
         (0..6).for_each(|_| r.frame(100_000_000, 60_000_000));
         r.frame(8_000_000, 3_000_000);
         assert_eq!(r.w().increases, 1);
+    }
+
+    #[test]
+    fn a_flick_after_a_short_pause_and_a_late_frame_ask_for_headroom() {
+        let mut r = Rig::hosts(1..=1, 1);
+        r.guest(500, "backboardd", true);
+        (0..9).for_each(|_| r.frame(REFRESH, 2_000_000));
+        assert!(r.w().reports.iter().all(|&t| t == 2_000_000));
+        assert_eq!(r.w().increases, 0);
+        let last = |r: &Rig| r.w().reports.iter().rev().take(2).copied().collect::<Vec<_>>();
+        r.frame(126_000_000, 2_000_000);
+        assert_eq!((last(&r), r.w().increases), (vec![12_000_000; 2], 2), "both sessions, once");
+        r.frame(REFRESH, 2_000_000);
+        assert_eq!((last(&r), r.w().increases), (vec![2_000_000; 2], 2));
+        // The guest's session alone: this process did its part in time.
+        r.frame(2 * REFRESH, 2_000_000);
+        assert_eq!((last(&r), r.w().increases), (vec![12_000_000, 2_000_000], 2));
+        r.hint.motion = None;
+        (0..9).for_each(|_| r.frame(REFRESH, 2_000_000));
+        r.frame(2 * REFRESH, 2_000_000);
+        r.frame(126_000_000, 2_000_000);
+        assert_eq!((last(&r), r.w().increases), (vec![2_000_000; 2], 2), "switched off");
     }
 
     #[test]

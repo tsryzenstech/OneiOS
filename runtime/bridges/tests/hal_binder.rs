@@ -9,7 +9,7 @@
 
 use onebridges::battery::{self, Battery};
 use onebridges::hal::binderfs;
-use onebridges::hal::power::{PowerHal, MAX_THREADS, POWER_INSTANCE};
+use onebridges::hal::power::{PowerHal, SessionHint, MAX_THREADS, POWER_INSTANCE};
 use onebridges::haptics::{self, Haptic, Impact};
 use onebridges::hw::{hw_configure, Backend, HwSettings};
 use onebridges::log::Capture;
@@ -420,6 +420,7 @@ fn test_power(v: &Values) {
     check!(hal.version() == 5 && hal.has_set_threads() && hal.preferred_rate_ns() == 16_000_000);
     let s = hal.create_session(&[me], 6_250_000).unwrap();
     check!(hal.update_target(&s, 12_500_000).is_ok() && hal.report(&s, &[(1000, 2000)]).is_ok());
+    check!(hal.send_hint(&s, SessionHint::CpuLoadResume).is_ok() && hal.send_hint(&s, SessionHint::CpuLoadUp).is_ok());
     check!(hal.set_threads(&s, &[me]).is_ok());
     // What must never reach a HAL: too many, none, one twice, one that is not there.
     let many: Vec<i32> = (1..=MAX_THREADS as i32 + 1).collect();
@@ -427,13 +428,13 @@ fn test_power(v: &Values) {
         check!(hal.set_threads(&s, bad).is_err() && hal.create_session(bad, 1).is_err());
     }
     hal.close(s);
-    let mut log = power_log(v, 6);
+    let mut log = power_log(v, 8);
     // A call that is waited for overtakes the one-way calls before it.
     if let Some(at) = log.iter().position(|l| l.starts_with("0 threads")) {
         let threads = log.remove(at);
-        log.insert(3, threads);
+        log.insert(5, threads);
     }
-    if log.len() != 6 {
+    if log.len() != 8 {
         println!("{log:?}");
     }
     check!(
@@ -441,6 +442,8 @@ fn test_power(v: &Values) {
             format!("0 create {me} [{me}] 6250000"),
             "0 target 12500000".into(),
             "0 report [1000, 2000, 0, 2000, 0]".into(),
+            "0 hint 3".into(),
+            "0 hint 0".into(),
             format!("0 threads [{me}]"),
             "0 close".into(),
             "0 released".into(),
@@ -475,6 +478,7 @@ fn test_power(v: &Values) {
     let fake = Fake::start(&v.0);
     if let Ok(hal) = PowerHal::open(None) {
         let s = hal.create_session(&[me], 1).unwrap();
+        check!(hal.send_hint(&s, SessionHint::CpuLoadUp) == Err(-libc::ENOSYS));
         check!(hal.set_threads(&s, &[me]) == Err(-libc::ENOSYS) && hal.report(&s, &[(5, 6), (7, 8)]).is_ok());
         check!(power_log(v, 2) == [format!("0 create {me} [{me}] 1"), "0 report [5, 6] [7, 8]".into()]);
         hal.close(s);
