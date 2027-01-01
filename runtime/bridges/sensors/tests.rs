@@ -294,6 +294,29 @@ fn stream_sensor(kind: Kind, socket: Socket) -> Sensor {
     }
 }
 
+/// A call: the phone at the ear turns iOS's display off, and the "far" that turns it on again must still come.
+#[test]
+fn a_covered_proximity_sensor_streams_with_the_display_off_until_it_is_uncovered() {
+    let h = hub();
+    let (prox, _prox_hub) = Socket::test_pair().unwrap();
+    let (light, _light_hub) = Socket::test_pair().unwrap();
+    let mut sensors = [stream_sensor(Kind::Proximity, prox), stream_sensor(Kind::Light, light)];
+    let on = Some(MotionDemand::default());
+    let none = || panic!("no new client");
+    h.set_streams(&mut sensors, on, none);
+    assert!(sensors[0].active && sensors[1].active);
+    h.counts.last_prox_near.store(true, Relaxed);
+    h.set_streams(&mut sensors, None, none);
+    assert!(sensors[0].active && !sensors[1].active, "only the covered sensor goes on");
+    h.counts.last_prox_near.store(false, Relaxed);
+    h.set_streams(&mut sensors, None, none);
+    assert!(!sensors[0].active, "uncovered: nothing streams with the display off");
+    // A stream that was not on is not started by an old reading.
+    h.counts.last_prox_near.store(true, Relaxed);
+    h.set_streams(&mut sensors, None, none);
+    assert!(!sensors[0].active);
+}
+
 #[test]
 fn failed_reopen_retries_on_new_demand_with_fresh_port_and_configured_batch() {
     let mut h = hub();
