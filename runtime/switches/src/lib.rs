@@ -1167,6 +1167,17 @@ pub const SWITCHES: &[Switch] = &[
              0: off.",
         )
     },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-nfc-hide", BOOL, "1", Some("0")),
+            "iOS",
+            "No NFC chip or Secure Element",
+            "1: iOS is told the truth, that the phone has no Apple NFC controller and no Secure Element, so Wallet works \
+             with passes and does not offer Apple Pay (default, native iKernel). 0: the iPhone's NFC nodes stay, as before.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -1724,6 +1735,7 @@ mod tests {
             "oneios-fp-pager",
             "oneios-fpdec",
             "oneios-store-download",
+            "oneios-nfc-hide",
         ] {
             let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
             assert_eq!(s.place, Place::BootArg, "{name}");

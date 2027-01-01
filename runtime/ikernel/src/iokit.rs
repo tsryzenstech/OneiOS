@@ -456,7 +456,8 @@ fn prepare_registry() {
     // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
     // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
     // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
-    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture"];
+    // `nfc-express` stands for the NFC nodes of prune_unbacked_nfc.
+    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture", b"nfc-express"];
     if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
         return;
     }
@@ -2164,6 +2165,52 @@ fn prune_exclave_indicator() {
     ilog!(kLoad, "IOKit registry: pruned the exclave indicator controller /arm-io/eic");
 }
 
+// MobileGestalt answers `SecureElement` (and the reader-mode and NFC radio questions) from the device tree node `stockholm`
+// alone. V54AP has it, and no host has Apple's NFC controller or Secure Element behind it. PassKitCore's
+// `PKSecureElementIsAvailable` then says YES in Wallet, Settings and SpringBoard, but asks for the chip's serial number
+// too inside passd, where the answer is NO: Wallet offers Apple Pay on top of a daemon that refuses it, and passd looks
+// `com.apple.nfcd.hwmanager` up again and again. Without the nodes every process gets the same true answer, and PassKit
+// takes its own branch for a device with no Secure Element (passes, no cards). Done at load time, so staged registry.bin
+// images heal on a runtime update. `oneios-nfc-hide=0` keeps the nodes. docs/research/wallet-without-se.md.
+const NFC_NODES: [&[u8]; 4] = [b"stockholm", b"stockholm-spmi", b"hammerfest", b"hammerfest-spmi"];
+
+fn nfc_hidden() -> bool {
+    nfc_hidden_for(identity::phone(), std::env::var_os("ONEIOS_IKERNEL_NFC_HIDE").as_deref())
+}
+
+fn nfc_hidden_for(phone: bool, switch: Option<&std::ffi::OsStr>) -> bool {
+    phone && switch != Some(std::ffi::OsStr::new("0"))
+}
+
+fn prune_unbacked_nfc() {
+    let found: Vec<c_int> = g_nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.planes & 2 != 0 && NFC_NODES.contains(&n.name.as_slice()))
+        .map(|(i, _)| i as c_int)
+        .collect();
+    let nodes = building_nodes();
+    for &i in &found {
+        let parent = nodes[i as usize].parent;
+        if parent >= 0 {
+            nodes[parent as usize].children.retain(|&c| c != i);
+        }
+        clear_subtree_planes(nodes, i);
+    }
+    let mut express = 0usize;
+    for n in nodes.iter_mut().filter(|n| n.name == b"product") {
+        express += usize::from(del_prop(&mut n.props, b"nfc-express"));
+    }
+    if !found.is_empty() || express != 0 {
+        ilog!(
+            kLoad,
+            "IOKit registry: pruned %zu NFC and Secure Element node(s) and %zu nfc-express key(s) with no chip behind them",
+            found.len(),
+            express
+        );
+    }
+}
+
 // IOMobileFramebuffer.framework (`_iomfb_match_callback` -> `_isServicingInternalSecondary`) reads
 // IORegistry property `"primary"` via CFNumberGetValue (which coerces kCFBooleanTrue to 1 via
 // `-[__NSCFBoolean _getValue:forType:]`). Any non-zero `"primary"` property marks the framebuffer as
@@ -2448,6 +2495,9 @@ fn build_registry() {
     sync_display_timing();
     prune_unbacked_display_subsystems();
     prune_exclave_indicator();
+    if nfc_hidden() {
+        prune_unbacked_nfc();
+    }
     if identity::mac() {
         prepare_mac_volume_group(building_nodes());
     }
@@ -11987,6 +12037,78 @@ mod tests {
         }
         assert_eq!(g_nodes()[eic as usize].planes, 0);
         assert!(from_path(b"IODeviceTree:/arm-io/disp0") >= 0);
+
+        *building_registry() = saved;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn nfc_nodes_are_hidden_on_a_phone_unless_the_switch_is_0() {
+        let value = std::ffi::OsStr::new;
+        assert!(nfc_hidden_for(true, None) && nfc_hidden_for(true, Some(value("1"))));
+        assert!(!nfc_hidden_for(true, Some(value("0"))));
+        assert!(!nfc_hidden_for(false, None) && !nfc_hidden_for(false, Some(value("1"))));
+    }
+
+    #[test]
+    fn prunes_the_nfc_nodes_no_chip_backs_and_keeps_the_rest() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_loaded = REGISTRY_READY.load(Ordering::Relaxed);
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        REGISTRY_READY.store(true, Ordering::Release);
+        // Also accept a phone's V54 registry, as the APFS partition test does.
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_V54_REGISTRY") {
+            let mut root = Value::default();
+            assert!(BinParser::new(&std::fs::read(path).unwrap()).parse(&mut root));
+            add_node(&root, -1);
+        } else {
+            let node = |name: &[u8], parent, children| {
+                let mut n = Node { name: name.to_vec(), planes: 2, parent, children, ..Default::default() };
+                n.props.t = T::kDict;
+                n
+            };
+            let mut tree = vec![
+                node(b"device-tree", -1, vec![1, 7]),
+                node(b"arm-io", 0, vec![2, 4, 5, 6]),
+                node(b"stockholm", 1, vec![3]),
+                node(b"stockholm-child", 2, vec![]),
+                node(b"hammerfest", 1, vec![]),
+                node(b"stockholm-spmi", 1, vec![]),
+                node(b"uart6", 1, vec![]),
+                node(b"product", 0, vec![]),
+            ];
+            set_prop(&mut tree[7].props, b"nfc-express", vbytes(&1u32.to_le_bytes()));
+            set_prop(&mut tree[7].props, b"oled-display", vbytes(&1u32.to_le_bytes()));
+            building_registry().g_nodes = tree;
+            building_registry().g_dt_root = 0;
+        }
+        let named = |name: &[u8]| {
+            g_nodes().iter().filter(|n| n.planes & 2 != 0 && n.name == name && registry_present(n)).count()
+        };
+        let listed = |names: &[&[u8]]| {
+            g_nodes().iter().flat_map(|n| &n.children).filter(|&&c| names.contains(&&g_nodes()[c as usize].name[..])).count()
+        };
+        let count = g_nodes().len();
+        let product = from_path(b"IODeviceTree:/product") as usize;
+        let keys = g_nodes()[product].props.dict.len();
+        assert!(named(b"stockholm") > 0 && g_nodes()[product].props.get(b"nfc-express").is_some());
+        let before: usize = g_nodes().iter().map(|n| n.children.len()).sum();
+        let nfc = listed(&NFC_NODES);
+        let synthetic = std::env::var_os("ONEIOS_TEST_V54_REGISTRY").is_none();
+        assert_eq!(nfc, if synthetic { 3 } else { 4 });
+
+        // The second call finds nothing, as with a registry that never had the nodes.
+        for _ in 0..2 {
+            prune_unbacked_nfc();
+            for name in NFC_NODES {
+                assert_eq!(named(name), 0);
+            }
+            assert_eq!(listed(&NFC_NODES), 0);
+            assert_eq!(g_nodes().len(), count, "indexes stay as other nodes refer to them");
+            assert_eq!(g_nodes().iter().map(|n| n.children.len()).sum::<usize>(), before - nfc);
+            assert!(g_nodes()[product].props.get(b"nfc-express").is_none());
+            assert_eq!(g_nodes()[product].props.dict.len(), keys - 1);
+        }
 
         *building_registry() = saved;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);

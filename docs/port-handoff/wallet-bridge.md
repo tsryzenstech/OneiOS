@@ -5,6 +5,10 @@ Question: can Apple Wallet on OneiOS use Google Wallet as its backend, through t
 Date: 2026-12-31. Phone: S24 Ultra, native takeover, runtime 0.1.129, iOS 27.3 (`24C69`, V54AP).
 This is a study. No code changed and nothing here was tested on the phone; the phone was only read.
 
+Update, 2027-01-01: the [recommended first step](#recommended-first-step) is implemented and host-tested, not booted.
+Its switch is `oneios-nfc-hide` (default `1`; `0` keeps the nodes). [Wallet without a Secure Element](../research/wallet-without-se.md)
+continues this study.
+
 Labels: **[P]** proven by a log line, a read of the phone or the code. **[I]** inferred from proven facts.
 **[G]** guess, needs a phone test.
 
@@ -187,7 +191,7 @@ Google Wallet afterwards. It would touch no payment data. Two limits:
 2. Delete `nfc-express` from `/product` with `del_prop`, as `sanitize_audio_capture()` does.
 3. Call it in `build_registry()` after `prune_unbacked_display_subsystems()`, for phone profiles only, not Watch or Mac.
 4. Log one line with the number of nodes removed.
-5. Add an off switch (for example `oneios-nfc-nodes=1` keeps them) as the rollback, default off.
+5. Off switch: `oneios-nfc-hide=0` keeps them.
 6. MobileGestalt's cache must be rebuilt once. This phone's registry still holds `supports-spatial-audio-capture`, so the
    existing code already clears the cache at every start (`cleared MobileGestalt cache` is in today's `xnuhost.log`). Add
    `nfc-express` to `NEEDLES` for registries without that key.

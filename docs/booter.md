@@ -2821,6 +2821,12 @@ the complete registry. A runtime update suffices without an image rebuild or set
 To verify a phone boot with FairPlay enabled, check `xnuhost.log` for
 `oneios-fairplay: FairPlayIOKit started in software` followed by `guest ready: first frame (it has content)`.
 
+On iPhone profiles the registry builder also leaves out the NFC and Secure Element nodes of V54AP
+(`stockholm`, `hammerfest` and their `-spmi` nodes) and `/product/nfc-express`. They made iOS report a Secure
+Element that no host has. The proof is `IOKit registry: pruned 4 NFC and Secure Element node(s)`.
+`boot-args-add=oneios-nfc-hide=0` keeps them. MobileGestalt's cache is cleared while the staged `registry.bin` still
+holds `nfc-express`. Host-tested, not booted.
+
 The [native GNSS link](hardware.md#native-gnss-availability) retires pending
 fixes when its last reader disconnects or the HAL dies. The next reader
 starts a fresh session. The OGNS accuracy hint is independent of interval.
