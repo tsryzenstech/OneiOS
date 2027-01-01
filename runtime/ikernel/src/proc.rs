@@ -863,6 +863,7 @@ const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
 const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
 const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
 const kHeadsetDylibPath: &CStr = c"/usr/local/lib/liboneios-headset.dylib";
+const kWalletDylibPath: &CStr = c"/usr/local/lib/liboneios-wallet.dylib";
 const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
@@ -873,6 +874,7 @@ static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
 static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
 static HAVE_HEADSET: AtomicBool = AtomicBool::new(false);
+static HAVE_WALLET: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -1361,6 +1363,16 @@ fn wants_headset_dylib(path: &[u8], installed: bool) -> bool {
         )
 }
 
+/// The add button library belongs to the Wallet app alone, not its extensions (userland/wallet/README.md).
+fn wants_wallet_dylib(path: &[u8], installed: bool) -> bool {
+    installed && strip_cryptex_prefix(path) == b"/Applications/Passbook.app/Passbook"
+}
+
+/// `oneios-wallet-add` (default on) and the exact iOS build whose names the library knows.
+fn wallet_dylib_allowed(phone: bool, build: &CStr, switch: Option<&str>) -> bool {
+    phone && build == c"24C69" && switch != Some("0")
+}
+
 fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
     program == crate::home_cores::kSpringBoard
         && build == c"24C69"
@@ -1406,6 +1418,10 @@ fn image_dylibs(
     }
     if n < out.len() && wants_headset_dylib(path, HAVE_HEADSET.load(Ordering::Relaxed)) {
         out[n] = kHeadsetDylibPath.to_bytes();
+        n += 1;
+    }
+    if n < out.len() && wants_wallet_dylib(path, HAVE_WALLET.load(Ordering::Relaxed)) {
+        out[n] = kWalletDylibPath.to_bytes();
         n += 1;
     }
     n
@@ -1677,6 +1693,16 @@ pub fn init_first(pid: i32) {
             && identity::phone()
             && identity::get().os_version().to_bytes().starts_with(b"27.")
             && guest_regular_file_exists(kHeadsetDylibPath),
+        Ordering::Relaxed,
+    );
+    HAVE_WALLET.store(
+        pid == 1
+            && wallet_dylib_allowed(
+                identity::phone(),
+                identity::get().os_build(),
+                std::env::var("ONEIOS_IKERNEL_WALLET_ADD").ok().as_deref(),
+            )
+            && guest_regular_file_exists(kWalletDylibPath),
         Ordering::Relaxed,
     );
     crate::bsd_fs::revision::init();
@@ -6399,6 +6425,33 @@ pub(crate) mod tests {
         for other in [c"/usr/sbin/bluetoothd", c"/usr/sbin/audiomxd", c"/private/var/containers/Bundle/SpringBoard"] {
             let count = image_dylibs(other, &[], &[], &mut slots);
             assert!(!slots[..count].contains(&kHeadsetDylibPath.to_bytes()));
+        }
+
+        // The Wallet library joins the Apple ID one in the Wallet app and is loaded nowhere else.
+        let wallet = c"/Applications/Passbook.app/Passbook";
+        let count = image_dylibs(wallet, &[], &[], &mut slots);
+        assert!(!slots[..count].contains(&kWalletDylibPath.to_bytes()));
+        HAVE_WALLET.store(true, Ordering::Relaxed);
+        for app in [wallet, c"/System/Cryptexes/OS/Applications/Passbook.app/Passbook"] {
+            let count = image_dylibs(app, &[], &[], &mut slots);
+            assert_eq!(slots[..count].last(), Some(&kWalletDylibPath.to_bytes()));
+        }
+        for other in [
+            c"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+            c"/Applications/Passbook.app/PlugIns/Passbook",
+            c"/private/var/containers/Bundle/Application/Passbook.app/Passbook",
+        ] {
+            let count = image_dylibs(other, &[], &[], &mut slots);
+            assert!(!slots[..count].contains(&kWalletDylibPath.to_bytes()));
+        }
+        for (phone, build, switch, want) in [
+            (true, c"24C69", None, true),
+            (true, c"24C69", Some("1"), true),
+            (true, c"24C69", Some("0"), false),
+            (true, c"24B156", None, false),
+            (false, c"24C69", None, false),
+        ] {
+            assert_eq!(wallet_dylib_allowed(phone, build, switch), want);
         }
         std::fs::remove_dir_all(&base).unwrap();
     }

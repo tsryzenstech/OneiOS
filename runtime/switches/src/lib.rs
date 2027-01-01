@@ -1222,6 +1222,18 @@ pub const SWITCHES: &[Switch] = &[
              with passes and does not offer Apple Pay (default, native iKernel). 0: the iPhone's NFC nodes stay, as before.",
         )
     },
+    Switch {
+        phone: Phone::NotBooted,
+        line: false,
+        ..text(
+            arg("oneios-wallet-add", BOOL, "1", Some("0")),
+            "iOS",
+            "Wallet's add button without Apple's chip",
+            "1: the add button in Wallet offers to make a pass, scan a code or choose a pass from Files, when the \
+             userland/wallet library is installed (default, native iKernel, iOS 27.3). 0: the button only says that \
+             cards cannot be added, as before.",
+        )
+    },
 ];
 
 const fn key(name: &'static str, kind: Kind) -> Key {
@@ -1782,6 +1794,7 @@ mod tests {
             "oneios-fpdec",
             "oneios-store-download",
             "oneios-nfc-hide",
+            "oneios-wallet-add",
         ] {
             let s = switch(name).unwrap_or_else(|| panic!("{name} missing from SWITCHES"));
             assert_eq!(s.place, Place::BootArg, "{name}");

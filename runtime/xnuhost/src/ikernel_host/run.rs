@@ -1360,10 +1360,13 @@ fn run_children(
     let store_download = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-store-download");
     // oneios-nfc-hide=1 (default): iokit.rs leaves out the NFC and Secure Element nodes that no chip backs.
     let nfc_hide = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-nfc-hide");
+    // oneios-wallet-add=1 (default): proc.rs loads the add button library into the Wallet app when it is installed.
+    let wallet_add = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-wallet-add");
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_NFC_HIDE", if nfc_hide { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_WALLET_ADD", if wallet_add { "1" } else { "0" });
     // The Data store identity hosted board.rs puts on IODeviceTree:/arm-io/data-store (oneios,volume-uuid
     // and oneios,sha256): native ikernel has no such node in its registry.bin, so pass it by environment for
     // the native FairPlay identity root and AppleKeyStore deviceKey / bag UUID / ref keys.

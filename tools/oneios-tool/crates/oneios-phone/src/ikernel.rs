@@ -469,6 +469,9 @@ pub enum Command {
         /// Install the signed headset library (userland/headset) in the runtime and stopped guest.
         #[arg(long, value_name = "FILE")]
         headset: Option<PathBuf>,
+        /// Install the signed Wallet add button library (userland/wallet) in the runtime and stopped guest.
+        #[arg(long, value_name = "FILE")]
+        wallet: Option<PathBuf>,
         /// Replace the Apple ID and App Store shims in the staged boot add-ons with DIR's (`build guest compat`).
         #[arg(long, value_name = "DIR")]
         compat: Option<PathBuf>,
@@ -2049,11 +2052,12 @@ fn face_model_item(path: &Path) -> Result<UpdateItem> {
 
 const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
 /// Guest helpers a kit may leave out. A root keeps exactly those of the runtime it was prepared from.
-const OPTIONAL_HELPERS: [&str; 5] = [
+const OPTIONAL_HELPERS: [&str; 6] = [
     pack::IKERNEL_PASSCODE,
     pack::IKERNEL_FACE_ID,
     pack::IKERNEL_FACE_UNLOCK,
     pack::IKERNEL_HEADSET,
+    pack::IKERNEL_WALLET,
     pack::IKERNEL_MISD,
 ];
 
@@ -2082,6 +2086,7 @@ pub fn collect_update_items(
                 pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
                 pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
                 pack::IKERNEL_HEADSET => ("--headset", "org.oneios.Headset"),
+                pack::IKERNEL_WALLET => ("--wallet", "org.oneios.Wallet"),
                 pack::IKERNEL_MISD => ("--misd", "org.oneios.misd"),
                 _ => ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID),
             };
@@ -2198,7 +2203,7 @@ pub fn collect_update_items(
     }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock, --face-model, --headset or --misd"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id, --face-unlock, --face-model, --headset, --wallet or --misd"
         );
     }
     Ok(items)
@@ -2980,6 +2985,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         face_id,
         face_unlock,
         headset,
+        wallet,
         compat,
         face_model,
         misd,
@@ -2993,6 +2999,7 @@ fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
         (face_id, pack::IKERNEL_FACE_ID),
         (face_unlock, pack::IKERNEL_FACE_UNLOCK),
         (headset, pack::IKERNEL_HEADSET),
+        (wallet, pack::IKERNEL_WALLET),
         (misd, pack::IKERNEL_MISD),
     ] {
         if let Some(path) = path {
@@ -5726,6 +5733,7 @@ esac
             ("--face-id", "org.oneios.FaceID", 6),
             ("--face-unlock", pack::IKERNEL_FACE_UNLOCK_ID, 2),
             ("--headset", "org.oneios.Headset", 6),
+            ("--wallet", "org.oneios.Wallet", 6),
             ("--misd", "org.oneios.misd", 2),
         ] {
             let src = dir.join(id);
@@ -5739,7 +5747,7 @@ esac
         let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_PASSCODE);
         args.extend(["--runtime-file".into(), format!("{rel}={}", args[3])]);
         let items = plan(&args).unwrap();
-        assert_eq!(items.len(), 10);
+        assert_eq!(items.len(), 12);
         for name in OPTIONAL_HELPERS {
             let root = items.iter().find(|i| i.in_root && i.rel == name).unwrap();
             let kit = items.iter().find(|i| !i.in_root && i.rel == format!("{}/{name}", pack::IKERNEL_GUEST)).unwrap();

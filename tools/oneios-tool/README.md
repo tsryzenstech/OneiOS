@@ -257,6 +257,8 @@ session before requesting a LaunchServices rescan. See [Jailbreak support](../..
   `--guest-parts headset` builds the opt-in [AirPods Max look for one headset](../../userland/headset/README.md)
   (`out/ikernel-headset`). Install it with `phone ikernel update --headset FILE`, with `--ikernel FILE` the first time,
   or add `--with-ikernel-headset` to `build all --with-ikernel`.
+  `--guest-parts wallet` builds the opt-in [rows behind Wallet's add button](../../userland/wallet/README.md)
+  (`out/ikernel-wallet`; `phone ikernel update --wallet FILE`; `--with-ikernel-wallet` in `build all`).
   `phone ikernel update --compat DIR` replaces the Apple ID and App Store shims (`build guest compat --out DIR`) in every
   staged boot add-on, with `DIR/oneios-fairplayd` when present, and updates `runtime.json` to match.
   `phone ikernel update --misd FILE` installs the [Internet Sharing service](../../docs/userland.md#internet-sharing-service)

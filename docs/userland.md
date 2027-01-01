@@ -2042,7 +2042,9 @@ This does not establish payment or account functionality.
 `passd` decided that there is no Secure Element while the Wallet app, Settings and SpringBoard were told that there is
 one, so Wallet offered Apple Pay that `passd` refused. Since 2027-01-01 iKernel does not serve the NFC nodes behind
 that answer, and all of them see a device without a Secure Element ([switch `oneios-nfc-hide`](switches.md)).
-Ordinary `.pkpass` passes need no Secure Element. Host-tested, not booted. [Wallet without a Secure
+Ordinary `.pkpass` passes need no Secure Element. Host-tested, not booted. The opt-in `wallet`
+guest part ([userland/wallet](../userland/wallet/README.md)) makes Wallet's "+" offer a new pass, a code scan or a file
+instead of an alert (`oneios-wallet-add`, built and host-tested, not booted). [Wallet without a Secure
 Element](research/wallet-without-se.md) has the trace, the map of the interface and the next experiments. The earlier
 [Wallet bridge study](port-handoff/wallet-bridge.md) covers Google Wallet.
 

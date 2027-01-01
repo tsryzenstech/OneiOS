@@ -110,6 +110,9 @@ struct Options {
     /// Include the opt-in AirPods Max look for one chosen Bluetooth headset (userland/headset).
     #[arg(long, requires = "with_ikernel", conflicts_with = "no_package")]
     with_ikernel_headset: bool,
+    /// Include what works without Apple's chip behind Wallet's add button (userland/wallet).
+    #[arg(long, requires = "with_ikernel", conflicts_with = "no_package")]
+    with_ikernel_wallet: bool,
     /// Include the Gunyah host stack and phone setup kit in a 24A446 runtime package.
     #[arg(long, requires = "profile", conflicts_with = "no_package")]
     with_gunyah_guest_kit: bool,
@@ -212,7 +215,9 @@ impl Plan {
                 } else {
                     "out/ikernel"
                 };
-                root.join(format!("{base}{}", if options.with_ikernel_headset { "-headset" } else { "" }))
+                let headset = if options.with_ikernel_headset { "-headset" } else { "" };
+                let wallet = if options.with_ikernel_wallet { "-wallet" } else { "" };
+                root.join(format!("{base}{headset}{wallet}"))
             },
             mac_guest: options.with_ikernel
                 && !options.no_package
@@ -376,6 +381,7 @@ fn build_lanes(plan: &Plan, jobs: usize) -> Vec<Lane> {
         guest.extend(plan.options.with_ikernel_passcode.then_some(crate::build_ikernel::GuestPart::Passcode));
         guest.extend(plan.options.with_ikernel_face_id.then_some(crate::build_ikernel::GuestPart::FaceId));
         guest.extend(plan.options.with_ikernel_headset.then_some(crate::build_ikernel::GuestPart::Headset));
+        guest.extend(plan.options.with_ikernel_wallet.then_some(crate::build_ikernel::GuestPart::Wallet));
         fn part_names<T: ValueEnum>(parts: &[T]) -> String {
             parts
                 .iter()
@@ -1284,6 +1290,22 @@ mod tests {
             let native = lanes.iter().find(|lane| lane.name == "ikernel").unwrap();
             let parts = native.args.windows(2).find(|pair| pair[0] == "--guest-parts").unwrap()[1].as_str();
             assert_eq!(parts.split(',').filter(|part| *part == "headset").count(), 1);
+        }
+    }
+
+    #[test]
+    fn ikernel_wallet_is_opt_in_with_separate_outputs() {
+        assert!(parse(&["--with-ikernel-wallet"]).is_err());
+        for (extra, out) in
+            [(None, "out/ikernel-wallet"), (Some("--with-ikernel-headset"), "out/ikernel-headset-wallet")]
+        {
+            let args: Vec<_> = ["--with-ikernel", "--with-ikernel-wallet"].into_iter().chain(extra).collect();
+            let plan = Plan::new(Path::new("/repo"), parse(&args).unwrap());
+            assert_eq!(plan.ikernel, Path::new("/repo").join(out));
+            let lanes = build_lanes(&plan, 4);
+            let native = lanes.iter().find(|lane| lane.name == "ikernel").unwrap();
+            let parts = native.args.windows(2).find(|pair| pair[0] == "--guest-parts").unwrap()[1].as_str();
+            assert_eq!(parts.split(',').filter(|part| *part == "wallet").count(), 1);
         }
     }
 
