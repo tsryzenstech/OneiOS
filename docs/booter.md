@@ -2882,7 +2882,9 @@ The Mi A3 Treble GSI selects `sysmem,noubwc` on staged Turnip. Use
 `ikernel-turnip-uncompressed=0` for the previous `nocb,sysmem` path.
 
 On this phone, default QoS in SpringBoard and backboardd retains CFS nice -8.
-Utility and background QoS still lower priority. Each image selects its scheduling
+Utility and background QoS still lower priority. A thread remembers the nice it gave
+itself and makes no `setpriority` call for the same one again (`set_own_nice`, host-tested
+only); once another thread has set its policy, it always makes the call. Each image selects its scheduling
 tier at exec and children inherit it until exec. On kernels rejecting the clamp
 ABI with E2BIG, xnuhost stops repeating the UI thread scan. The thermal limits,
 KGSL floor control, realtime policy and Android fallback are unchanged.
