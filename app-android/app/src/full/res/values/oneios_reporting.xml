@@ -39,7 +39,9 @@
     <string name="oneios_reporting_preview">Preview report</string>
     <string name="oneios_reporting_preview_explain">Review before sharing. GitHub issues are public. This draft does not attach logs or your full config. The next button copies it and opens a blank issue; you decide whether to paste and post.</string>
     <string name="oneios_reporting_back">Back</string>
+    <string name="oneios_reporting_preview_copy">Review before sharing. This draft does not attach logs or your full config. The next button only copies the text: nothing is sent and no issue is opened.</string>
     <string name="oneios_reporting_open_issue">Copy &amp; open GitHub</string>
+    <string name="oneios_reporting_copy">Copy report</string>
     <string name="oneios_reporting_copied">Draft copied. Review it again before posting.</string>
     <string name="oneios_reporting_private_zip">Private ZIP</string>
     <string name="oneios_reporting_zip_warning">This ZIP contains the report and unredacted session, switch, return, and available iOS logs. It can contain device identifiers, account or network details. Review the file before sending and choose a developer you trust. Do not attach it to a public issue. The Android share sheet does not send it until you choose a recipient.</string>
@@ -119,7 +121,7 @@
     <string name="oneios_private_profile_sent_body">Saved privately for tracker admins as Profile #%1$d (no public issue created).\n\nLog verification: %2$s</string>
     <string name="oneios_private_profile_verified_yes">iOS boot verified from session log</string>
     <string name="oneios_private_profile_verified_no">Stored for debugging (no completed iOS boot verified in session log)</string>
-    <string name="oneios_reporting_no_tracker">This build of the app cannot send to the iOSOnAnd tracker (it was built without the tracker key), so reports can only be copied to GitHub.</string>
+    <string name="oneios_reporting_no_tracker">This build of the app cannot send to the iOSOnAnd tracker (it was built without the tracker key), so reports can only be copied.</string>
     <string name="oneios_telemetry_sent">Performance telemetry sent (session #%1$d). Thank you.</string>
     <string name="oneios_telemetry_already">This session’s telemetry was already sent.</string>
     <string name="oneios_telemetry_no_session">No finished OneiOS session with performance data was found yet.</string>

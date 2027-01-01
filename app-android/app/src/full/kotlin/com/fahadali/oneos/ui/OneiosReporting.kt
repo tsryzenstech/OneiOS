@@ -59,7 +59,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *   returning a Report ID and linked GitHub issue.
  * - Keeps manual clipboard + GitHub issue draft and local private ZIP sharing available as fallbacks.
  * - Tracks submitted Report IDs (`GET /api/reports/{id}`) and public GitHub issues/comment threads
- *   (unauthenticated GETs to `https://api.github.com/repos/akshaynexus/OneiOS/...`, bounded <= 512 KiB).
+ *   (unauthenticated GETs to `https://api.github.com/repos/REPO/...`, bounded <= 512 KiB).
  */
 object OneiosReporting {
     private const val ZIP = "offerPrivateZip"
@@ -223,7 +223,7 @@ object OneiosReporting {
             .setMessage(OneiosGpu.message(a, u))
             .setPositiveButton(R.string.oneios_gpu_view_logs) { _, _ -> a.startActivity(OneiosLogsActivity.intent(a)) }
             .setNeutralButton(a.getString(R.string.oneios_gpu_open_issue, u.trackingIssue)) { _, _ ->
-                openUrl(a, "https://github.com/${OneiosIssueThread.REPO}/issues/${u.trackingIssue}")
+                openUrl(a, OneiosIssueThread.upstreamIssueUrl(u.trackingIssue))
             }
             .setNegativeButton(R.string.setup_close, null)
             .show()
@@ -242,7 +242,7 @@ object OneiosReporting {
             .setMessage(OneiosGpu.ikernelMessage(a, u))
             .setPositiveButton(R.string.oneios_gpu_view_logs) { _, _ -> a.startActivity(OneiosLogsActivity.intent(a)) }
             .setNeutralButton(a.getString(R.string.oneios_gpu_open_issue, u.trackingIssue)) { _, _ ->
-                openUrl(a, "https://github.com/${OneiosIssueThread.REPO}/issues/${u.trackingIssue}")
+                openUrl(a, OneiosIssueThread.upstreamIssueUrl(u.trackingIssue))
             }
             .setNegativeButton(R.string.setup_close, null)
             .show()
@@ -644,21 +644,28 @@ object OneiosReporting {
         val dialog = AlertDialog.Builder(a)
             .setTitle(R.string.oneios_reporting_preview)
             .setMessage(
-                a.getString(if (notes.deviceTest) R.string.oneios_device_test_preview else R.string.oneios_reporting_preview_explain) +
+                a.getString(
+                    when {
+                        !OneiosIssueThread.ISSUES_ENABLED -> R.string.oneios_reporting_preview_copy
+                        notes.deviceTest -> R.string.oneios_device_test_preview
+                        else -> R.string.oneios_reporting_preview_explain
+                    },
+                ) +
                     (if (trackerAvailable) "" else "\n\n" + a.getString(R.string.oneios_reporting_no_tracker)) +
                     "\n\n" + text,
             )
             .setNegativeButton(R.string.oneios_reporting_back) { _, _ -> edit(a, notes, selection, onSubmitted) }
 
+        val copyLabel = if (OneiosIssueThread.ISSUES_ENABLED) R.string.oneios_reporting_open_issue else R.string.oneios_reporting_copy
         if (trackerAvailable) {
             dialog.setPositiveButton(R.string.oneios_reporting_send_tracker) { _, _ ->
                 confirmSendTracker(a, notes, versions, settings, text, staged, selection, onSubmitted)
             }
-            dialog.setNeutralButton(R.string.oneios_reporting_open_issue) { _, _ ->
+            dialog.setNeutralButton(copyLabel) { _, _ ->
                 copyAndOpenGithub(a, text, notes.deviceTest)
             }
         } else {
-            dialog.setPositiveButton(R.string.oneios_reporting_open_issue) { _, _ ->
+            dialog.setPositiveButton(copyLabel) { _, _ ->
                 copyAndOpenGithub(a, text, notes.deviceTest)
             }
             if (!notes.deviceTest && prefs(a).getBoolean(ZIP, false) && staged) {
@@ -670,7 +677,7 @@ object OneiosReporting {
 
     private fun copyAndOpenGithub(a: EdgeToEdgeActivity, text: String, deviceTest: Boolean) {
         if (refuseForGpu(a, OneiosGpuSupport.metalRefusal(text))) return
-        if (OneiosErrors.copyContent(a, "OneiOS issue draft", text, R.string.oneios_reporting_copied)) {
+        if (OneiosErrors.copyContent(a, "OneiOS issue draft", text, R.string.oneios_reporting_copied) && OneiosIssueThread.ISSUES_ENABLED) {
             // Keep all device details and editable text off the URL, including in browser history.
             val title = if (deviceTest) "?title=" + Uri.encode(OneiosReportDraft.DEVICE_REQUEST) else ""
             openUrl(a, "${OneiosIssueThread.ISSUE_BASE_URL}/new$title")

@@ -67,7 +67,7 @@ class OneiosTrackerReportTest {
 
     @Test
     fun parsesSubmittedReportAndErrors() {
-        val ok201 = """{"report":{"id":42,"issue_number":180,"issue_url":"https://github.com/akshaynexus/OneiOS/issues/180","issue_state":"open","has_bundle":true}}"""
+        val ok201 = """{"report":{"id":42,"issue_number":180,"issue_url":"https://github.com/tsryzenstech/OneiOS/issues/180","issue_state":"open","has_bundle":true}}"""
         val parsed = OneiosTrackerReport.parseSubmitResponse("https://hackios.appaiproxy.com", 201, ok201).getOrThrow()
         assertEquals(42, parsed.reportId)
         assertEquals("https://hackios.appaiproxy.com/reports/42", parsed.reportUrl)
@@ -91,7 +91,7 @@ class OneiosTrackerReportTest {
 
     @Test
     fun parsesReportStatusAndFormatsReferenceLine() {
-        val json = """{"report":{"id":12,"issue_number":199,"issue_url":"https://github.com/akshaynexus/OneiOS/issues/199","issue_state":"completed","has_bundle":true,"broken_excerpt":"Audio stutters","created_at":"2026-12-11T05:00:00Z"}}"""
+        val json = """{"report":{"id":12,"issue_number":199,"issue_url":"https://github.com/tsryzenstech/OneiOS/issues/199","issue_state":"completed","has_bundle":true,"broken_excerpt":"Audio stutters","created_at":"2026-12-11T05:00:00Z"}}"""
         val status = OneiosTrackerReport.parseReportStatus("https://hackios.appaiproxy.com", json).getOrThrow()
         assertEquals(12, status.reportId)
         assertEquals(199, status.issueNumber)

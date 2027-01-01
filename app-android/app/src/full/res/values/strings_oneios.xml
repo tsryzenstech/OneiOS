@@ -540,7 +540,7 @@
     <string name="oneios_ikernel_prompt_switched_toast">iKernel selected for the next iOS session.</string>
     <string name="oneios_ikernel_prompt_queued_toast">iKernel selected — it will activate automatically once a runtime with iKernel is staged.</string>
 
-    <!-- In-app App Updater & Changelog Viewer (akshaynexus/OneiOS GitHub Releases). -->
+    <!-- In-app App Updater & Changelog Viewer (the GitHub Releases of OneiosReleases.REPO). -->
     <string name="app_update_dialog_title">Update available: OneiOS %1$s</string>
     <string name="app_update_meta_version">Installed %1$s → New %2$s</string>
     <string name="app_update_meta_details">%1$s · %2$s · SHA-256 verified</string>
@@ -559,8 +559,8 @@
     <string name="app_update_whats_new_got_it">Got it</string>
     <string name="settings_updates_category">Updates</string>
     <string name="settings_check_updates_title">Check for app updates</string>
-    <string name="settings_check_updates_summary">Installed %1$s · checks akshaynexus/OneiOS releases</string>
-    <string name="settings_check_updates_checking">Checking akshaynexus/OneiOS releases…</string>
+    <string name="settings_check_updates_summary">Installed %1$s · checks tsryzenstech/OneiOS releases</string>
+    <string name="settings_check_updates_checking">Checking tsryzenstech/OneiOS releases…</string>
     <string name="settings_check_updates_available">OneiOS %1$s is available — tap to view changelog &amp; install</string>
     <string name="settings_check_updates_current">OneiOS %1$s is up to date</string>
     <string name="settings_check_updates_failed">Check failed: %1$s</string>

@@ -1,5 +1,24 @@
 # iOS (OneiOS)
 
+## This fork
+
+`OneiosReleases.REPO` (`core/model`, `Oneios.kt`) is the one constant for the repository. The runtime, app updates,
+release notes, `devices.json` and the address checks of downloads all use it, and this fork sets it to
+`tsryzenstech/OneiOS`. `oneios-tool sapd kit-fetch` has its own constant in OneiOS (`oneios-common`, `repo.rs`).
+
+The application ID is `com.tsryzenstech.oneios` and the signing key is the fork's own. Android therefore installs the
+app **beside** upstream's `com.akshaynexus.oneios`, which cannot be updated in place because its key is not ours:
+
+1. Return to One UI, then install the fork's APK. Grant it root yourself in the KernelSU manager. It needs its own grant.
+2. Open the iOS page. The stage in `/data/local/tmp/oneios` (runtime, image and iOS data) does not belong to either
+   app and is found as it is. Settings of upstream's app do not move, since Android only trusts the same signer.
+3. Never set up, update or switch in both apps at once. Uninstall upstream's app when this one works. Use Android's
+   uninstall and not **Remove data** in the app, which deletes the shared stage.
+
+The fork takes no GitHub issues (`OneiosIssueThread.ISSUES_ENABLED`) and builds without a tracker key. **Copy report**
+only copies the text, and no report, crash or telemetry leaves the phone. The link to the GPU support list still opens
+the upstream project's issue for reading.
+
 ## Android manager
 
 The [platform selection](ios-platforms.md) starts with iOS and macOS on supported phones.
@@ -9,7 +28,7 @@ The optional Android guest flow still performs its own screen-lock checks.
 
 The launcher, storage controls, root prompts, device warnings and update prompts call the host app **OneiOS**. The separate guest app and upstream credits still use OneOS.
 
-Install **OneiOS** (`com.akshaynexus.oneios`) while the previous OneOS manager
+Install **OneiOS** (`com.tsryzenstech.oneios`) while the previous OneOS manager
 (`com.fahadali.oneos`) is still installed. Return to One UI first and grant root to
 the new app when prompted. Android treats the two apps separately. The iOS stage
 at `/data/local/tmp/oneios` stays in place. Check the selected OS, storage and
@@ -17,8 +36,8 @@ settings in OneiOS before uninstalling the previous manager. See [the migration 
 managers at the same time or use **Remove data** to uninstall the old app.
 
 The host's Kotlin namespace and the Android guest companion retain their existing
-names. The full and probe application IDs are `com.akshaynexus.oneios` and
-`com.akshaynexus.oneios.probe`. The session splash and self-update paths target
+names. The full and probe application IDs are `com.tsryzenstech.oneios` and
+`com.tsryzenstech.oneios.probe`. The session splash and self-update paths target
 the full app by ID and fully qualified activity class.
 
 Install the first `OneiOS-<version>-debug.apk` manually. Android updates require the
@@ -63,6 +82,7 @@ clean reboot failsafe otherwise. Holding **Power + Volume Down (~7 s)** performs
 state.
 
 The runtime, kernel patches, hardware bridges, and CLI live in
+[tsryzenstech/OneiOS](https://github.com/tsryzenstech/OneiOS), a fork of
 [akshaynexus/OneiOS](https://github.com/akshaynexus/OneiOS). This document describes OneOS's side of the integration and
 the contract between the two repositories.
 
@@ -120,7 +140,7 @@ The trial was tested with host fixtures only.
 
 ### Decentralized host device table
 
-Supported host devices are defined in `akshaynexus/OneiOS` (`runtime/bridges/hw/host_device.rs`), published as
+Supported host devices are defined in `tsryzenstech/OneiOS` (`runtime/bridges/hw/host_device.rs`), published as
 `devices.json` at the repo root and packed into every runtime tarball at `lib/devices.json`.
 The automatic offer leaves this list unchanged. Known profiles and valid manifest matches take priority.
 
@@ -136,7 +156,7 @@ cover these decisions. Neither named profile has been booted during validation.
 
 `OneiosHostDevices.resolve` resolves the device list in order without blocking the UI:
 
-1. Daily background fetch of `https://raw.githubusercontent.com/akshaynexus/OneiOS/main/devices.json` (30 min backoff on
+1. Daily background fetch of `https://raw.githubusercontent.com/tsryzenstech/OneiOS/main/devices.json` (30 min backoff on
    failure).
 2. Last-good cached copy in app storage.
 3. Staged runtime's `lib/devices.json`.
@@ -145,12 +165,12 @@ cover these decisions. Neither named profile has been booted during validation.
 ## Architecture: OneOS vs. OneiOS
 
 The integration splits strictly between the Android app (this repository) and the staged OneiOS runtime (from
-`akshaynexus/OneiOS` releases):
+`tsryzenstech/OneiOS` releases):
 
 | Component | Owned by | Contents & role |
 |---|---|---|
 | **OneOS Android app** | This repository (`app-android`, `full` edition only) | Systems card & iOS screens, root launcher & stage verification (`OneiosRoot`), pinned `assets/root/oneios_root.sh` and boot-status assets (`boot_status.sh`, `OneOSBootStatus.dex`, `oneos_boot_icon.png`), release download/import orchestration (`zstd-jni`), and `oneios-tool serve` JSON-RPC client. |
-| **OneiOS runtime package** (`oneios-runtime-<ver>-arm64.tar.zst` + `.sha256`) | `akshaynexus/OneiOS` GitHub Releases | `bin/xnuhost`, hardware bridges and phone check tools (`bridgectl`, `gpuctl`, `displayctl`, `brightctl`, `camctl`, `oneios-display`, `oneios-audio`), `bin/oneios-tool`, session scripts (`scripts/oneios_switch.sh`, `scripts/oneios_return.sh`), per-build XNU kernels (`kernel/`), prelink pairing files (`lib/kb/<build>/`), IPSW profiles (`lib/profiles/`), manifests (`lib/devices.json`, `lib/checks.json`, `lib/switches.json`), and guest plug-ins (`lib/guest/`). |
+| **OneiOS runtime package** (`oneios-runtime-<ver>-arm64.tar.zst` + `.sha256`) | `tsryzenstech/OneiOS` GitHub Releases | `bin/xnuhost`, hardware bridges and phone check tools (`bridgectl`, `gpuctl`, `displayctl`, `brightctl`, `camctl`, `oneios-display`, `oneios-audio`), `bin/oneios-tool`, session scripts (`scripts/oneios_switch.sh`, `scripts/oneios_return.sh`), per-build XNU kernels (`kernel/`), prelink pairing files (`lib/kb/<build>/`), IPSW profiles (`lib/profiles/`), manifests (`lib/devices.json`, `lib/checks.json`, `lib/switches.json`), and guest plug-ins (`lib/guest/`). |
 | **iOS image set** (`manifest.json`, volumes, `kernel.kc`, overlay) | User-owned (**never** bundled in git or releases) | Built on-phone via **Make iOS image** (downloads directly from Apple and prelinks locally) or imported from a user-built `.tar.zst`. Neither OneOS nor OneiOS ever hosts or ships Apple firmware, IPSWs, or kernelcaches. |
 
 ### Package and manifest contract (format 1, session ABI 1)
@@ -515,7 +535,7 @@ All OneiOS UI lives in `app/src/full` (never in OneOS Probe, verified by `ProbeA
 reuses OneOS's One UI layouts and components:
 
 - **In-app App Updater & Changelog Viewer (`UpdateCheck`, `AppUpdater`, `OneiosChangelog`, `AppUpdateDialog`):** Checks
-  `https://api.github.com/repos/akshaynexus/OneiOS/releases` (with `/releases/latest` fallback) automatically on launch
+  `https://api.github.com/repos/tsryzenstech/OneiOS/releases` (with `/releases/latest` fallback) automatically on launch
   (hourly rate limit, 10-minute retry backoff) and manually from **Settings → Updates** and **About**. Shows a
   dismissible update banner/card and a scrollable **Update Available + Changelog** dialog displaying version, release
   date, APK size, SHA-256 verification status, formatted markdown sections/bullets, **Download & Install** (with live
@@ -530,7 +550,7 @@ reuses OneOS's One UI layouts and components:
 
 - **Systems card & iOS page (`OneiosActivity`):** Displays phone/stage status, runtime engine selector (**Hosted XNU**
   vs **iKernel (Native)** with iKernel and GPU host availability), automatic hourly update banner for
-  runtime, kernel, and app releases from `akshaynexus/OneiOS`, the unified setup checklist (**Get the runtime**,
+  runtime, kernel, and app releases from `tsryzenstech/OneiOS`, the unified setup checklist (**Get the runtime**,
   **Make iOS image**, **Update the kernel**), primary **Switch** (or **Back to One UI**) button, and overflow actions.
 - **Hardware options** appears as **Jailbreak and hardware options** for iOS on iKernel. The staged runtime's
   catalog determines which controls appear for S Pen, motion, haptics, Wi-Fi, video encoding, and tap to wake.
@@ -596,7 +616,7 @@ reuses OneOS's One UI layouts and components:
   deduplicated cards with live status badges (**Fixed**, **Being worked on** / **Maintainer replied**, **Open**,
   **Closed**), comment counts, dates, and latest-comment previews. Tapping any card opens
   `OneiosIssueDetailActivity` to read the full summary and up to the latest 30 GitHub comments (with a highlighted
-  `Maintainer` badge for `akshaynexus`, selectable text, clickable links, and a link to GitHub for earlier comments).
+  `Maintainer` badge for the repository owner, selectable text, clickable links, and a link to GitHub for earlier comments).
   Sending a report (`OneiosReporting`) shows a 3-step visual progress dialog with live horizontal progress bar and
   byte/percentage counter during redacted log ZIP upload, attaches sanitized `xnuhost.conf` settings for bugs, and
   links straight into `OneiosIssueDetailActivity` after submission. On automatic/unlisted profiles (and blocked
@@ -606,7 +626,7 @@ reuses OneOS's One UI layouts and components:
   RAM, Vulkan version/level, ABI, touch, backlight, Wi-Fi — never serials, IMEIs, paths, URLs, or long numeric IDs)
   to tracker reports, crash reports, automatic failure reports, and manual GitHub issue previews without cluttering
   listed devices such as Galaxy S24 Ultra. All GitHub lookups remain unauthenticated public
-  GETs to `https://api.github.com/repos/akshaynexus/OneiOS/...` capped at 512 KiB.
+  GETs to `https://api.github.com/repos/tsryzenstech/OneiOS/...` capped at 512 KiB.
   Guided **Reports and issue progress** (`OneiosReporting`) collects a redacted ZIP via `oneios-tool serve log-bundle`
   (`OneiosLogsJob.collectRedactedBundle`) and submits reports (with or without logs) to `POST /api/reports` on
   `BuildConfig.ONEIOS_TRACKER_URL` (default `https://hackios.appaiproxy.com`) when a `report:write` key is provided

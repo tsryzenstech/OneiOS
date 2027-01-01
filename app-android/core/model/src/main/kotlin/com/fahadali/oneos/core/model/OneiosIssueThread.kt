@@ -12,8 +12,14 @@ import java.util.Locale
  * - Cap string lengths, label counts, and comment counts to keep UI memory bounded.
  */
 object OneiosIssueThread {
-    const val REPO_OWNER = "akshaynexus"
-    const val REPO = "akshaynexus/OneiOS"
+    const val REPO_OWNER = OneiosReleases.OWNER
+    const val REPO = OneiosReleases.REPO
+
+    /**
+     * Whether [REPO] takes GitHub issues. This fork has them off, so a report is only copied: it must not open a
+     * new issue at the upstream project, which did not build this app.
+     */
+    const val ISSUES_ENABLED = false
     const val ISSUE_BASE_URL = "https://github.com/$REPO/issues"
     const val API_BASE_URL = "https://api.github.com/repos/$REPO"
     const val MAX_COMMENTS_PAGE = 30
@@ -180,6 +186,9 @@ object OneiosIssueThread {
 
     fun issueUrl(number: Int): String = "$ISSUE_BASE_URL/$number"
 
+    /** A known limitation the upstream project tracks (the GPU support list): a page to read. */
+    fun upstreamIssueUrl(number: Int): String = "https://github.com/${OneiosReleases.UPSTREAM}/issues/$number"
+
     fun commentsPage(commentCount: Int, perPage: Int = MAX_COMMENTS_PAGE): Int {
         val pageSize = perPage.coerceIn(1, 100)
         val count = commentCount.coerceIn(0, MAX_COMMENT_COUNT)
@@ -198,7 +207,7 @@ object OneiosIssueThread {
     }
 
     /**
-     * Parses a GitHub REST issue response (`GET /repos/akshaynexus/OneiOS/issues/{number}`).
+     * Parses a GitHub REST issue response (`GET /repos/[REPO]/issues/{number}`).
      * Never echoes response text in failure messages.
      */
     fun parseIssue(json: String, expectedNumber: Int? = null): Result<IssueSummary> {
@@ -250,7 +259,7 @@ object OneiosIssueThread {
     }
 
     /**
-     * Parses a GitHub REST issue comments array (`GET /repos/akshaynexus/OneiOS/issues/{number}/comments`).
+     * Parses a GitHub REST issue comments array (`GET /repos/[REPO]/issues/{number}/comments`).
      * Never echoes response text in failure messages.
      */
     fun parseComments(
@@ -404,7 +413,7 @@ object OneiosIssueThread {
         return OneiosTrackerReport.clip(trimmed, maxLen - 1).trimEnd() + "…"
     }
 
-    /** Single-line preview of a comment (`"akshaynexus: Fixed on main..."`). */
+    /** Single-line preview of a comment (`"maintainer: Fixed on main..."`). */
     fun commentPreview(comment: IssueComment, maxLen: Int = MAX_EXCERPT_LEN): String {
         val snippet = WHITESPACE.replace(comment.body, " ").trim()
         val combined = if (snippet.isEmpty()) comment.author else "${comment.author}: $snippet"

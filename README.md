@@ -1,8 +1,9 @@
 # OneiOS for Android
 
-This is the `oneios` branch of the OneOS fork. Get the **OneiOS APK** and matching runtime
-from [OneiOS releases](https://github.com/akshaynexus/OneiOS/releases/latest).
-Return to One UI before updating. Android installs `com.akshaynexus.oneios` alongside OneOS.
+This is the `oneos-app` branch of [tsryzenstech/OneiOS](https://github.com/tsryzenstech/OneiOS), based on the
+`oneios` branch of [akshaynexus/OneOS](https://github.com/akshaynexus/OneOS). Get the **OneiOS APK** and matching
+runtime from [this fork's releases](https://github.com/tsryzenstech/OneiOS/releases/latest).
+Return to One UI before updating. Android installs `com.tsryzenstech.oneios` alongside OneOS.
 Keep OneOS installed for the [first-run import](docs/ios-migration.md).
 
 The launcher starts with iOS and, on supported devices, macOS. To use the Android ROM

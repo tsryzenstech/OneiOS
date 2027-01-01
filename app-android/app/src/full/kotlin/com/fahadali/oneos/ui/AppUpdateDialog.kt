@@ -31,7 +31,7 @@ import com.fahadali.oneos.session.AppUpdater
 import com.fahadali.oneos.session.UpdateCheck
 
 /**
- * In-app App Updater + Changelog viewer dialogs backed by `akshaynexus/OneiOS` GitHub Releases:
+ * In-app App Updater + Changelog viewer dialogs backed by `OneiosReleases.REPO` GitHub Releases:
  * - [showUpdate]: Update Available + formatted Changelog sheet with live Download & Install progress, Later (snooze),
  *   and View on GitHub.
  * - [showWhatsNew]: Formatted What's New / Changelog viewer for the installed build or latest release.
@@ -229,7 +229,7 @@ internal object AppUpdateDialog {
     }
 
     /**
-     * Shows the formatted What's New / Changelog viewer for the installed version or latest `akshaynexus/OneiOS`
+     * Shows the formatted What's New / Changelog viewer for the installed version or latest `OneiosReleases.REPO`
      * release. If no notes are cached yet, kicks off a background release fetch and updates the dialog live.
      */
     fun showWhatsNew(

@@ -67,7 +67,7 @@ object UpdateCheck {
 
     fun lastCheckedAt(ctx: Context): Long = prefs(ctx).getLong(KEY_CHECKED, 0L)
 
-    /** Cached release notes for the newest `akshaynexus/OneiOS` release seen; null before any check succeeds. */
+    /** Cached release notes for the newest OneiOS release seen; null before any check succeeds. */
     fun latestReleaseNotes(ctx: Context): OneiosAppReleases.ReleaseNotes? = readNotes(
         prefs(ctx), KEY_NOTES_TAG, KEY_NOTES_TITLE, KEY_NOTES_BODY, KEY_NOTES_DATE, KEY_NOTES_URL, KEY_NOTES_APP_VER, KEY_NOTES_APP_CODE,
     )

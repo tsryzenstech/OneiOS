@@ -30,10 +30,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * Dedicated One UI **Issue and comments** thread screen:
  * - Shows a clear summary card (status badge, labels, filed/updated dates, linked Report #N and log
  *   bundle status, selectable description with clickable web links).
- * - Fetches up to the latest 30 comments from `GET /repos/akshaynexus/OneiOS/issues/$n/comments?per_page=30&page=$lastPage`
+ * - Fetches up to the latest 30 comments from `GET /repos/REPO/issues/$n/comments?per_page=30&page=$lastPage`
  *   (displaying a clear note + Open on GitHub action if there are >30 comments).
  * - Renders each comment in its own clean card row with author, highlighted **Maintainer** badge for
- *   `akshaynexus`, timestamp, and selectable body with clickable links.
+ *   the repository owner, timestamp, and selectable body with clickable links.
  */
 class OneiosIssueDetailActivity : EdgeToEdgeActivity() {
     private lateinit var toolbar: ToolbarLayout

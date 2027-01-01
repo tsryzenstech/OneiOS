@@ -36,8 +36,8 @@ class OneiosIssueThreadTest {
         assertEquals(4, open.commentCount)
         assertEquals(listOf("bug", "in-progress"), open.labels)
         assertEquals("Line one\n\nParagraph two", open.bodyExcerpt)
-        // Never trust remote html_url; always pin to akshaynexus/OneiOS.
-        assertEquals("https://github.com/akshaynexus/OneiOS/issues/423", open.htmlUrl)
+        // Never trust remote html_url; always pin to tsryzenstech/OneiOS.
+        assertEquals("https://github.com/tsryzenstech/OneiOS/issues/423", open.htmlUrl)
 
         val fixedJson = """
             {"number":180,"title":"Audio pop","state":"closed","state_reason":"completed","created_at":"2026-12-10T01:00:00Z","updated_at":"2026-12-12T02:00:00Z","comments":2,"labels":[],"body":""}
@@ -89,7 +89,7 @@ class OneiosIssueThreadTest {
               }
             ]
         """.trimIndent()
-        val comments = OneiosIssueThread.parseComments(commentsJson).getOrThrow()
+        val comments = OneiosIssueThread.parseComments(commentsJson, repoOwner = "akshaynexus").getOrThrow()
         assertEquals(2, comments.size)
         assertFalse(comments[0].isMaintainer)
         assertEquals("tester42", comments[0].author)
@@ -124,7 +124,7 @@ class OneiosIssueThreadTest {
             reportId = 33,
             reportUrl = "https://hackios.appaiproxy.com/reports/33",
             issueNumber = 423,
-            issueUrl = "https://github.com/akshaynexus/OneiOS/issues/423",
+            issueUrl = "https://github.com/tsryzenstech/OneiOS/issues/423",
             issueState = "open",
             hasBundle = true,
             brokenExcerpt = "Touch freezes",

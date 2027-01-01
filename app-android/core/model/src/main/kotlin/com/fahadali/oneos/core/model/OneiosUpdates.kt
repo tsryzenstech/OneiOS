@@ -43,7 +43,7 @@ object OneiosAppReleases {
     private val CODE = Regex("""versionCode\s*[:=]?\s*(?:\*\*|`)?([0-9]{1,9})(?:\*\*|`)?""", RegexOption.IGNORE_CASE)
     private val SEMVER = Regex("^v?([0-9]+(?:\\.[0-9]+)*)(?:-([0-9A-Za-z.-]+))?(?:\\+.*)?$")
 
-    /** Metadata and changelog text of one published `akshaynexus/OneiOS` release (app or runtime). */
+    /** Metadata and changelog text of one published OneiOS release (app or runtime). */
     data class ReleaseNotes(
         val tag: String,
         val title: String,
@@ -168,7 +168,7 @@ object OneiosAppReleases {
         recentFromMaps(stable)
     }
 
-    /** Fallback parser for `https://api.github.com/repos/akshaynexus/OneiOS/releases/latest` (single JSON object). */
+    /** Fallback parser for `OneiosReleases.LATEST_API` (single JSON object). */
     fun latestFallback(text: String): Result<Recent> = runCatching {
         val root = JsonRead.parse(text) as? Map<*, *> ?: error("the latest release answer is not a JSON object")
         val stable = if (root["draft"] != true && root["prerelease"] != true) listOf(root) else emptyList()
