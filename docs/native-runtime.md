@@ -784,7 +784,10 @@ for the root or one of its parents.
   its log pipe for `gpu-host: listening on @oneios-ikernel-gpu` and checks the child is still running before spawning
   `ikernel`. An early exit, broken pipe, or 15-second deadline fails setup and runs session cleanup. Each
   child gets `PR_SET_PDEATHSIG(SIGKILL)` and a dedicated log reader thread (`childlog.rs`) that forwards output to
-  `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops).
+  `xnuhost.log` and connects host links on demand as `ikernel` announces them (no retry timer loops). A line of a
+  child longer than the log's 1023 bytes goes on in lines that start with `gpu-host+:` or `ikernel+:` (16 KiB at most),
+  so the GPU host's `degradation counts` of a minute arrive with their last names, the `rt-pipeline` counters of
+  pipelines made and their time.
 - During memory stalls, the Android GPU host can reclaim unused bionic pages even when shader compilation
   has finished. See [GPU host reclaim and import ownership](booter.md) for the thresholds.
   On 2026-12-15, [#314](https://github.com/akshaynexus/OneiOS/issues/314),
