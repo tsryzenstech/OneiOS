@@ -209,40 +209,34 @@ static void checkVolumeABI(void)
     assert(!volumeCenterMethod(wrong) && volumeCenterMethod(slider));
 }
 
-@interface SceneCorners : IslandObject @end
-@implementation SceneCorners
-- (CGFloat)topLeft { return 0; }
-- (CGFloat)bottomLeft { return 0; }
-- (CGFloat)bottomRight { return 0; }
-- (CGFloat)topRight { return 0; }
-- (id)initWithTopLeft:(CGFloat)a bottomLeft:(CGFloat)b bottomRight:(CGFloat)c topRight:(CGFloat)d
-{
-    (void)a; (void)b; (void)c; (void)d;
-    return self;
-}
+typedef struct UIRectCornerRadii { double topLeft, bottomLeft, bottomRight, topRight; } UIRectCornerRadii;
+@interface CornerOwner : IslandObject @end
+@implementation CornerOwner
+- (UIRectCornerRadii)displayCornerRadii { return (UIRectCornerRadii){62, 62, 62, 62}; }
+- (UIRectCornerRadii)cornerRadiiForIndex:(NSUInteger)index { (void)index; return [self displayCornerRadii]; }
+- (id)sbh_initWithCornerMetrics:(UIRectCornerRadii)metrics { (void)metrics; return self; }
+- (void)_updateCornerRadiiIfNecessaryWithTopRadius:(CGFloat)top useDeviceCorners:(BOOL)device { (void)top; (void)device; }
 @end
-@interface SceneHandle : IslandObject @end
-@implementation SceneHandle
-- (id)_sceneCornerRadiusConfigurationForLayoutWindowScene:(id)scene displayIdentity:(id)identity
-                                                isPrimary:(BOOL)primary splitPIPContext:(id)context
-{
-    (void)scene; (void)identity; (void)primary;
-    return context;
-}
-@end
-@interface WrongHandle : SceneHandle @end
-@implementation WrongHandle @end
+@interface WrongCornerOwner : CornerOwner @end
+@implementation WrongCornerOwner @end
 
-static void checkSceneCornersABI(void)
+/* The corner hooks pass four doubles in registers. Anything but the types read in 24C69 must leave the method alone. */
+static void checkCornerABI(void)
 {
-    Class handle = objc_getClass("SceneHandle"), wrong = objc_getClass("WrongHandle");
-    Class corners = objc_getClass("SceneCorners");
-    Method method = sceneCornersMethod(handle, corners);
-    assert(method && sceneCornersMethod(wrong, corners));
-    assert(!sceneCornersMethod(handle, Nil) && !sceneCornersMethod(Nil, corners));
-    assert(!sceneCornersMethod(handle, handle) && !sceneCornersMethod(corners, corners));
-    assert(class_addMethod(wrong, method_getName(method), method_getImplementation(method), "@@:@@@@"));
-    assert(!sceneCornersMethod(wrong, corners) && sceneCornersMethod(handle, corners));
+    static const char *const radii[] = {ISLAND_CORNER_RADII}, *const index[] = {@encode(NSUInteger)};
+    static const char *const keyboard[] = {@encode(CGFloat), @encode(BOOL)};
+    static const char keyboardName[] = "_updateCornerRadiiIfNecessaryWithTopRadius:useDeviceCorners:";
+    Class owner = objc_getClass("CornerOwner"), wrong = objc_getClass("WrongCornerOwner");
+    assert(exactMethod(owner, "displayCornerRadii", ISLAND_CORNER_RADII, NULL, 0));
+    assert(exactMethod(owner, "sbh_initWithCornerMetrics:", @encode(id), radii, 1));
+    assert(exactMethod(owner, keyboardName, @encode(void), keyboard, 2));
+    assert(!exactMethod(owner, "displayCornerRadii", @encode(CGFloat), NULL, 0));
+    assert(!exactMethod(owner, "displayCornerRadius", @encode(CGFloat), NULL, 0));
+    assert(!exactMethod(Nil, "displayCornerRadii", ISLAND_CORNER_RADII, NULL, 0));
+    Method card = exactMethod(wrong, "cornerRadiiForIndex:", ISLAND_CORNER_RADII, index, 1);
+    assert(card && class_addMethod(wrong, method_getName(card), method_getImplementation(card), "d@:Q"));
+    assert(!exactMethod(wrong, "cornerRadiiForIndex:", ISLAND_CORNER_RADII, index, 1));
+    assert(exactMethod(owner, "cornerRadiiForIndex:", ISLAND_CORNER_RADII, index, 1));
 }
 
 static void checkEarlyLookups(void)
@@ -250,7 +244,7 @@ static void checkEarlyLookups(void)
     Class list = objc_getClass("IconList"), view = objc_getClass("UIView");
     assert(islandInherits(list, view) && islandInherits(view, view));
     assert(!islandInherits(view, list) && !islandInherits(Nil, view) && !islandInherits(list, Nil));
-    Method radius = screenCornerRadiusMethod();
+    Method radius = exactMethod(objc_getClass("UIScreen"), "_displayCornerRadius", @encode(CGFloat), NULL, 0);
     assert(radius && method_getImplementation(radius));
     assert(screenInitializations == 0 && listInitializations == 0);
     // The fixture notices a message: this is what the constructor did with UIScreen.class.
@@ -330,7 +324,7 @@ int main(void)
     checkEarlyLookups();
     checkGridABI();
     checkVolumeABI();
-    checkSceneCornersABI();
+    checkCornerABI();
     // Boot 39 created both windows about 2.7 s before the hook was installed.
     // No future viewWillLayoutSubviews or setFrame: is part of this fixture.
     SBSystemApertureViewController *owner = [SBSystemApertureViewController new];

@@ -1114,18 +1114,17 @@ in the MobileGestalt cache marker (`mobilegestalt-baseband-identity`), so a chan
   AuthKit, AppleAccount, AppleMediaServices and MobileActivation have no reference to them either. CoreCDP (iCloud
   Keychain recovery) does, so a trusted-device entry there can carry the new name [I]. sapd's NAC identity has its own
   `product_name` and does not read the registry.
-- **Corners** come from two places (24C69, by disassembly). `-[UIScreen _displayCornerRadius]` is MobileGestalt's
-  `DisplayCornerRadius`, read once per process. `UIKBBackdropView` rounds the keyboard's bottom corners with its window's
-  `_containerConcentricRadiusForCorner:`. A window's nearest source for that is its `UIWindowScene`, whose radii are the
-  scene settings' `cornerRadiusConfiguration`. SpringBoard fills those from `SBHDisplayCornerMetricsForScreenType`, a table
-  by screen type (62 here) that does not look at the registry. The keyboard's own scene copies its app's [I]. The
-  registry value alone would therefore leave the keyboard round [I], so on an S24 Ultra the
-  [Ultra helper](../userland/ultra-island/README.md#app-scene-corners) makes SpringBoard send the registry's radius.
+- **Corners** (24C69, by disassembly). The registry's value is MobileGestalt's `DeviceCornerRadius`. It reaches only the few
+  callers of `SBFEffectiveDisplayCornerRadius` (the Dynamic Island's edge distances, the round-corner check). Everything
+  else gets 62 from SpringBoardHome's table by screen type (`SBHDisplayCornerMetricsForScreenType`): the device context
+  that `-[UIScreen _displayCornerRadius]` prefers to MobileGestalt in SpringBoard and every app, the scene settings of each
+  app and of the keyboard, the app switcher and the cover sheet. On an S24 Ultra the
+  [Ultra helper](../userland/ultra-island/README.md#screen-corners) lowers that table to the registry's radius, keeps moving
+  cards round, and makes the docked keyboard a rectangle inside its own process, InputUI.
   One UI's overlay for e3q (`framework-res__e3qxxx__auto_generated_rro_product.apk`) gives the S24 Ultra
   `rounded_corner_radius_top` and `_bottom` 2 dp. The value is 2 and never 0: `SBGridLayoutSwitcherModifier`,
   `SBMixedGridSwitcherModifier` and `SBDeckSwitcherModifier` compare it with 0 and then use a home-button phone's card
-  corners. The app switcher's own table (`SBHDisplayCornerMetricsForScreenType`) goes by the screen type and keeps the
-  iPhone's rounding [I]. The Lock Screen's cover sheet follows the new radius while it slides.
+  corners.
 
 Host-tested only. Not booted with either value.
 

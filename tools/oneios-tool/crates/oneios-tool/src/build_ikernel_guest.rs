@@ -3948,10 +3948,13 @@ pub(crate) fn plan_units(
                     sources: vec![
                         require_file(&dir.join("ultra_island_geometry.c"))?,
                         require_file(&dir.join("UltraIslandTweak.m"))?,
+                        require_file(&dir.join("ScreenCorners.m"))?,
                     ],
                     extra_inputs: vec![
                         require_file(&dir.join("ultra_island_geometry.h"))?,
                         require_file(&dir.join("ultra_island_targets.h"))?,
+                        require_file(&dir.join("ScreenCorners.h"))?,
+                        require_file(&dir.join("island_methods.h"))?,
                     ],
                     entitlements: None,
                     plist_copy: None,
@@ -3974,6 +3977,9 @@ pub(crate) fn plan_units(
                         "UIKit",
                         "-framework",
                         "CoreGraphics",
+                        // SpringBoardHome's, found at load in what the program has. InputUI has none of them.
+                        "-Wl,-U,_SBHDisplayCornerRadiusForScreenType,-U,_SBHDisplayCornerMetricsForScreenType",
+                        "-Wl,-U,_SBHScreenTypeForCurrentDevice",
                     ]
                     .into_iter()
                     .map(str::to_owned)
@@ -5531,6 +5537,7 @@ int main(void) {
             ("userland/OneiOSApp/LinuxUIKit/OneiOSImport.h", ""),
             ("userland/ultra-island/ultra_island_geometry.c", ""),
             ("userland/ultra-island/UltraIslandTweak.m", ""),
+            ("userland/ultra-island/ScreenCorners.m", ""),
             ("userland/vpn-auth/OneiOSVPNAuth.m", ""),
             ("userland/boot-guard/oneios_boot_guard.c", ""),
             ("userland/ikernel-passcode/passcode.m", ""),
@@ -5541,6 +5548,8 @@ int main(void) {
             ("userland/headset/headset_logic.c", ""),
             ("userland/ultra-island/ultra_island_geometry.h", ""),
             ("userland/ultra-island/ultra_island_targets.h", ""),
+            ("userland/ultra-island/ScreenCorners.h", ""),
+            ("userland/ultra-island/island_methods.h", ""),
             ("userland/camera-zoom/CameraZoom.m", ""),
             ("userland/camera-zoom/camera_zoom_mapping.c", ""),
             ("userland/camera-zoom/camera_zoom_mapping.h", ""),
@@ -5803,12 +5812,14 @@ dispatch_data_t data = dispatch_data_create(bytes, size, NULL, DISPATCH_DATA_DES
         assert_eq!(island.expected_arch, "arm64e");
         assert_eq!(island.sign_id, "org.oneios.UltraIsland");
         assert_eq!(island.dest_rel, Path::new("guest/usr/local/lib/liboneios-ultra-island.dylib"));
-        assert_eq!(island.sources.len(), 2);
+        assert_eq!(island.sources.len(), 3);
         assert_eq!(
             island.extra_inputs,
             [
                 dir.join("userland/ultra-island/ultra_island_geometry.h"),
                 dir.join("userland/ultra-island/ultra_island_targets.h"),
+                dir.join("userland/ultra-island/ScreenCorners.h"),
+                dir.join("userland/ultra-island/island_methods.h"),
             ]
         );
 

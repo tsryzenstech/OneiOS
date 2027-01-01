@@ -112,6 +112,30 @@ static void test_scene_corners(void)
     same(ultra_scene_corner(62, NAN), 62);
 }
 
+static void test_square_panel(void)
+{
+    assert(ultra_square_panel(2) && ultra_square_panel(1));
+    /* No answer, a home button phone's 0, and ikernel-corner-radius=iphone. */
+    assert(!ultra_square_panel(0) && !ultra_square_panel(NAN) && !ultra_square_panel(62));
+    same(ultra_card_corner(1, 62), 0);
+    same(ultra_card_corner(1.02, 62), 0);
+    same(ultra_card_corner(0.96, 62), 31);
+    same(ultra_card_corner(0.92, 62), 62);
+    same(ultra_card_corner(0.3, 62), 62);
+    same(ultra_card_corner(NAN, 62), 0);
+    same(ultra_card_corner(0.5, 0), 0);
+    /* No step anywhere between the full screen and the card. */
+    for (double scale = 1, before = 0; scale > 0.5; scale -= 0.001) {
+        double radius = ultra_card_corner(scale, 62);
+        assert(radius >= before && radius - before < 1);
+        before = radius;
+    }
+    same(ultra_add_widget_corner(62, 44), 22);
+    same(ultra_add_widget_corner(62, 100), 38);
+    same(ultra_add_widget_corner(0, 44), 22);
+    same(ultra_add_widget_corner(62, 0), 0);
+}
+
 static void test_default_layout(void)
 {
     ultra_island_rect stock = {180, 12, 120, 36};
@@ -205,11 +229,12 @@ int main(void)
     test_home_grid();
     test_volume_slider();
     test_scene_corners();
+    test_square_panel();
     test_default_layout();
     test_tiers_and_clamps();
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 9 tests passed");
+    puts("ultra-island geometry: 10 tests passed");
     return 0;
 }
