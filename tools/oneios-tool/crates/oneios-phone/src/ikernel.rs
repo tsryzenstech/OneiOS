@@ -30,6 +30,7 @@
 //!   each session takes them from.
 //! - `update --face-model`: copy the faceprint network's CPU weights from this Mac into the stopped guest.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
+//! - `power [-- COMMAND]`: the battery's drain; charging is touched only with `--suspend-charging`.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
 //! - `log`: the boot's (or a run's, or the root preparation's) log, through `phone log`'s reader.
@@ -58,6 +59,7 @@ mod compat;
 mod home;
 mod mercury_cache;
 mod netbench;
+mod power;
 mod prepare_macos;
 mod prepare_v54;
 mod setup_seed;
@@ -516,6 +518,9 @@ pub enum Command {
         #[arg(long, default_value = "out/ikernel")]
         from: PathBuf,
     },
+    /// The battery's drain in mW at rest, or while a command runs. Charging is not touched unless --suspend-charging
+    /// is given; the phone then puts it back by itself, also when this computer or adb goes away
+    Power(power::Options),
     /// Rapid launch and Home gestures or Control Center open and close swipes.
     Transitions(transitions::Options),
     /// Check actual app and Control Center visibility in a pulled guest log (offline).
@@ -3215,6 +3220,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
             update_staged(&adb, &update_items, &originals).map(|_| 0)
         }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
+        Command::Power(opts) => power::run(&adb, &opts),
         Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
         Command::TransitionEvidence { .. } => unreachable!(),
         Command::Bench { seconds, hz, step, save, unlock, .. } => {

@@ -7,7 +7,8 @@
 # run before a root exists; run (the program and its arguments as ikernel's, fwprep registry and data first, the
 # guest files copied into the root, the log kept, the exit status passed on); a word with shell characters refused
 # before anything reaches the phone; boot (detached, in the cgroup, boot.log) and run refused while it runs; stop;
-# status; log --file; diff (same after the addresses are masked; differ with --raw).
+# status; log --file; diff (same after the addresses are masked; differ with --raw). power (a stand-in battery: charging
+# suspended, sampled and back, by hand too).
 ikernel_checks() {
   local P=$W/ikphone O=$W/ikout before=${FAKE_PHONE:-} out st
   local I=$P/data/local/tmp/oneios/ikernel cache=$P/data/local/tmp/oneios/data/.cache
@@ -123,5 +124,25 @@ SH
   check "ikernel prepare-root: the root is there" 1 "the root is made already" ik prepare-root
   check "ikernel prepare-root: too little free space" 1 "/data has 50000000 KB free, less than 999999 GB" ik prepare-root --force --min-free-gb 999999
   check "ikernel prepare-root: --ipsw on this computer" 1 "an https URL or the absolute path" ik prepare-root --ipsw x.ipsw
+
+  # ---- power: a stand-in battery (real time: about 25 s), charging suspended and back
+  local B=$P/sys/class/power_supply/battery D=$P/data/local/tmp/oneios-power f
+  mkdir -p "$B"
+  battery() { echo 0 > "$B/batt_slate_mode"; echo 80 > "$B/capacity"; echo 310 > "$B/temp"; echo -500 > "$B/current_now"; echo 4000000 > "$B/voltage_now"; echo Charging > "$B/status"; }
+  battery; echo 24 > "$B/capacity"
+  check "ikernel power: a low battery is refused" 1 "the battery is at 24%, below 25%" ik power --suspend-charging --seconds 5
+  battery
+  check "ikernel power: charging left alone" 0 "charging left as it was" ik power --seconds 5
+  battery
+  check "ikernel power: samples, charging back" 0 "drain: mean 2000 mW, median 2000 mW, p95 2000 mW" ik power --suspend-charging --seconds 5 --save "$W/ikpower.csv"
+  [ "$(cat "$B/batt_slate_mode")" = 0 ] && [ "$(wc -l < "$W/ikpower.csv")" -gt 10 ] && grep -q "restored=ok value=0 why=the measurement is complete" "$D/outcome" \
+    && ok "ikernel power: batt_slate_mode 0 again, the samples saved" || bad "ikernel power" "$(cat "$B/batt_slate_mode" "$D/outcome" | tr '\n' '|')"
+  check "ikernel power -- COMMAND: its status, charging suspended meanwhile" 5 "charging: batt_slate_mode reads 0" \
+    ik power --suspend-charging --seconds 60 -- sh -c "[ \"\$(cat '$B/batt_slate_mode')\" = 1 ] && sleep 1 && exit 5"
+  check "ikernel power --last" 0 "ended by: the measurement is complete" ik power --last
+  echo 1 > "$B/batt_slate_mode"
+  check "ikernel power: charging suspended already is refused" 1 "Run phone ikernel power --restore first" ik power
+  check "ikernel power --restore" 0 "batt_slate_mode is 0 again, read back" ik power --restore
+  [ "$(cat "$B/batt_slate_mode")" = 0 ] && ok "ikernel power --restore: 0 in the node" || bad "ikernel power --restore"
   export FAKE_PHONE=$before
 }
