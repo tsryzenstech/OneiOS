@@ -12213,7 +12213,11 @@ mod tests {
             g_nodes().iter().filter(|n| n.planes & 2 != 0 && n.name == name && registry_present(n)).count()
         };
         let listed = |names: &[&[u8]]| {
-            g_nodes().iter().flat_map(|n| &n.children).filter(|&&c| names.contains(&&g_nodes()[c as usize].name[..])).count()
+            g_nodes()
+                .iter()
+                .flat_map(|n| &n.children)
+                .filter(|&&c| names.contains(&&g_nodes()[c as usize].name[..]))
+                .count()
         };
         let count = g_nodes().len();
         let product = from_path(b"IODeviceTree:/product") as usize;
