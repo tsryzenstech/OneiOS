@@ -5,7 +5,7 @@
 use crate::msg::{self, Kind, Msg};
 use crate::pod::Pod;
 use crate::proto::{OcCamera, OcFrame, OC_MAX_CAMERAS};
-use crate::ring::{ReadError, RingReader, CAM_RING_VERSION};
+use crate::ring::{Place, ReadError, RingReader, CAM_RING_VERSION};
 use crate::spawn::{reap_graceful, spawn_with_fd3};
 use crate::util::strerror;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -482,6 +482,26 @@ impl Camera {
             Some(ring) => ring.read_for_role(&mut state.last, Some(role), frame, dst),
             None => Err(ReadError::Again),
         }
+    }
+
+    /// The newest unread preview of `role`, left in the ring ([`RingReader::newest_in_place`]).
+    pub fn frame_in_place(
+        &self,
+        role: u32,
+        frame: &mut OcFrame,
+        fits: impl Fn(&OcFrame) -> bool,
+    ) -> Result<Option<Place>, ReadError> {
+        let mut state = self.shared.lock();
+        let state = &mut *state;
+        match &state.ring {
+            Some(ring) => ring.newest_in_place(&mut state.last, role, frame, fits),
+            None => Err(ReadError::Again),
+        }
+    }
+
+    /// The ring for another process to map ([`RingReader::share`]).
+    pub fn share_ring(&self) -> Option<(OwnedFd, u64)> {
+        self.shared.lock().ring.as_ref()?.share().ok()
     }
 
     /// Copies the newest unread still frame from the ring's still lane whose role matches `role`.

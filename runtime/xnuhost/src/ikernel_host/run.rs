@@ -883,6 +883,7 @@ pub fn main(config: &Config) -> i32 {
         mic_headroom_db,
         camera_socket: if is_macos { String::new() } else { s.camera_socket() },
         camera_fused_zoom: s.camera_fused_zoom_on(&model),
+        camera_ring: s.camera_ring,
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),
         gnss_socket: if is_macos { String::new() } else { s.gnss_socket() },

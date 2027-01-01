@@ -666,6 +666,18 @@ pub const SWITCHES: &[Switch] = &[
         part: "ikernel",
         line: false,
         ..text(
+            conf("ikernel-camera-ring", BOOL, "1", None),
+            "iKernel",
+            "Camera previews in shared memory",
+            "1: iOS reads the viewfinder's and the recorder's pictures straight out of the camera helper's memory. 0: \
+             every picture is copied through the camera socket, as before.",
+        )
+    },
+    Switch {
+        phone: Phone::NotBooted,
+        part: "ikernel",
+        line: false,
+        ..text(
             conf("ikernel-camera-zoom", Kind::Choice(&["auto", "lens", "fused"]), "auto", None),
             "iKernel",
             "Rear camera zoom",

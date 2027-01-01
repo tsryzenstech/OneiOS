@@ -7413,6 +7413,19 @@ now runs on a pool that stays (`cam-copy`), and turns the front camera's preview
 how the sensor is mounted (`preview_mount()`), which metering goes by. Stills are turned as before. Proof on the
 phone: `streaming ... (sensor 270°, rotate 0° ...)` for the front camera.
 
+**No copy between the helper's ring and iOS's picture.** A preview was copied out of the ring into xnuhost, into the
+socket and out of it before the provider wrote it into its IOSurface. The provider now maps the ring and writes the
+IOSurface from there (`ikernel-camera-ring`, [wire](booter.md#native-camera-stream-changes)). Three copies less: an
+estimate of 1 to 4 ms per frame at 1920x1080 and 9 to 12 ms at 3840x2160, where they moved about 1.1 GB/s at 30 fps. Two
+copies are left, HAL buffer to ring and ring to IOSurface, both on several threads. Proof on the phone: `ikernel:
+camera: previews stay in the ring`.
+
+**The delay, measured.** Every 10 s of streaming, and at its end, `xnuhost.log` has one line: `ikernel: camera: delay
+WxH: F fps, sensor -> host A ms (worst B), -> graph C ms (worst D); N skipped, P of Q in the ring`. A is the age of a
+frame, by the sensor's own clock, when xnuhost takes it from the ring. C is its age when the provider has handed it
+to iOS's capture graph and xnuhost hears of it, sampled every thirtieth frame. `FigCaptureFrameRateMonitor` in iOS's log goes on from there. The `streaming` line
+says how long the camera took from the open to the first frame.
+
 ### Virtual camera video modes, Weather XR10, and AAudio mic reuse (#483, #484, #495; host-tested only, not phone-booted)
 
 - **Virtual multi-camera Video mode presets (`tools/oneios-tool/crates/oneios-fwprep/src/camera.rs`):**

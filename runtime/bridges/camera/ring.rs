@@ -56,6 +56,14 @@ impl ReadError {
     }
 }
 
+/// Where a whole preview picture lies in the ring, for a reader that maps the ring itself. The picture is whole as
+/// long as the lock, one page before it, still has this value after the reader is done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    pub offset: u64,
+    pub lock: u32,
+}
+
 fn slot_span(slot_bytes: u32) -> usize {
     CAM_RING_PAGE + (slot_bytes as usize).div_ceil(CAM_RING_PAGE) * CAM_RING_PAGE
 }
@@ -427,6 +435,57 @@ impl RingReader {
         self.has_new_lane_for_role(self.map.still_latest(), self.map.slots, self.map.places(), last, expected_role)
     }
 
+    /// The newest preview frame after `*last` of `role`, left where it is. `None`, and `*last` as it was, when `fits`
+    /// turns the frame down: it can still be read as a copy.
+    pub fn newest_in_place(
+        &self,
+        last: &mut u64,
+        role: u32,
+        frame: &mut OcFrame,
+        fits: impl Fn(&OcFrame) -> bool,
+    ) -> Result<Option<Place>, ReadError> {
+        if !self.has_new_for_role(last, role) {
+            return Err(ReadError::Again);
+        }
+        for _ in 0..4 {
+            let latest = self.map.latest().load(Ordering::SeqCst);
+            let slot = (latest & 0xff) as u32;
+            if slot >= self.map.slots {
+                return Err(ReadError::Corrupt);
+            }
+            let lock = self.map.lock(slot);
+            let before = lock.load(Ordering::Acquire);
+            // SAFETY: the place's header inside the mapping; a racing write is caught by the lock check after.
+            let header = unsafe { std::ptr::read_volatile(self.map.frame_ptr(slot)) };
+            fence(Ordering::Acquire);
+            if before & 1 != 0 || lock.load(Ordering::Relaxed) != before {
+                continue; // the writer came round to it: take the next newest
+            }
+            if header.magic != OC_FRAME_MAGIC || header.bytes > self.map.slot_bytes {
+                return Err(ReadError::Corrupt);
+            }
+            if header.role != role || !fits(&header) {
+                return Ok(None);
+            }
+            *frame = header;
+            *last = header.sequence;
+            let offset = (self.map.slot_offset(slot) + CAM_RING_PAGE) as u64;
+            return Ok(Some(Place { offset, lock: before }));
+        }
+        Err(ReadError::Again)
+    }
+
+    /// The ring for another process to map read-only, and the length of its preview part. The descriptor itself is
+    /// read-only where /proc allows opening it again.
+    pub fn share(&self) -> io::Result<(OwnedFd, u64)> {
+        let path = format!("/proc/self/fd/{}", self.map.fd.as_raw_fd());
+        let fd = match std::fs::File::open(path) {
+            Ok(file) => OwnedFd::from(file),
+            Err(_) => self.map.fd.try_clone()?,
+        };
+        Ok((fd, self.map.slot_offset(self.map.slots) as u64))
+    }
+
     /// Copies the newest frame after `*last` (then updated) into `dst`, its header into `frame` (`cam_ring_read`).
     pub fn read(&self, last: &mut u64, frame: &mut OcFrame, dst: &mut [u8]) -> Result<(), ReadError> {
         self.read_for_role(last, None, frame, dst)
@@ -578,6 +637,42 @@ mod tests {
 
     fn reader_of(w: &RingWriter) -> RingReader {
         RingReader::attach(w.fd().try_clone_to_owned().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_picture_is_read_in_place_until_its_slot_is_written_again() {
+        let mut w = RingWriter::create_with_still(2, 1, 9000).unwrap();
+        let r = reader_of(&w);
+        let (mut last, mut f) = (0, OcFrame::default());
+        assert_eq!(r.newest_in_place(&mut last, 0, &mut f, |_| true), Err(ReadError::Again));
+        put_frame(&mut w, 1, 3000);
+        // Turned down: the copy is still there to take.
+        assert_eq!(r.newest_in_place(&mut last, 0, &mut f, |_| false), Ok(None));
+        assert_eq!(last, 0);
+        let place = r.newest_in_place(&mut last, 0, &mut f, |h| h.bytes == 3000).unwrap().unwrap();
+        assert_eq!((last, f.sequence, place.offset), (1, 1, 2 * CAM_RING_PAGE as u64));
+
+        let (fd, size) = r.share().unwrap();
+        assert_eq!(size as usize, CAM_RING_PAGE + 2 * slot_span(9000));
+        // SAFETY: F_GETFL of our own descriptor.
+        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE, libc::O_RDONLY);
+        let at = Mapping::map(fd.as_fd(), size as usize, false).unwrap();
+        // SAFETY: both offsets lie in the live mapping of `size` bytes, and the lock is 4-aligned.
+        let (byte, lock) = unsafe {
+            (
+                at.as_ptr().add(place.offset as usize + 2999),
+                &*at.as_ptr().add(place.offset as usize - CAM_RING_PAGE).cast::<AtomicU32>(),
+            )
+        };
+        // SAFETY: as above.
+        assert_eq!(unsafe { byte.read_volatile() }, 1);
+        assert_eq!(lock.load(Ordering::Acquire), place.lock);
+        put_frame(&mut w, 2, 3000);
+        assert_eq!(lock.load(Ordering::Acquire), place.lock); // the other slot
+        put_frame(&mut w, 3, 3000);
+        assert_ne!(lock.load(Ordering::Acquire), place.lock);
+        // SAFETY: our own mapping, unmapped once.
+        unsafe { libc::munmap(at.as_ptr().cast(), size as usize) };
     }
 
     fn header(sequence: u64, bytes: u32) -> OcFrame {
