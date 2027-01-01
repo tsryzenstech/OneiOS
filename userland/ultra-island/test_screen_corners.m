@@ -93,6 +93,16 @@ CARD_CLASS(_SBFullScreenAppFloorSwitcherModifier)
 - (CGRect)bounds { return CGRectMake(0, 0, 60, 44); }
 - (double)_buttonCornerRadius { return displayRadius - 24; }
 @end
+/* 24C69: the largest corner is the screen's radius less a margin of 14. */
+@interface SBUISystemApertureLayoutMetrics : NSObject @end
+@implementation SBUISystemApertureLayoutMetrics
+- (double)displayCornerRadiusIgnoringZoom { return displayRadius; }
+- (double)maximumContinuousCornerRadius { return displayRadius - 14; }
+@end
+@interface SBSAPlatformMetricsContextMutator : NSObject { @public double radius; } @end
+@implementation SBSAPlatformMetricsContextMutator
+- (void)setDisplayCornerRadius:(double)value { radius = value; }
+@end
 @interface UIKBBackdropView : NSObject { @public double top; BOOL device; } @end
 @implementation UIKBBackdropView
 - (void)_updateCornerRadiiIfNecessaryWithTopRadius:(double)radius useDeviceCorners:(BOOL)corners
@@ -167,6 +177,11 @@ int main(int argc, char **argv)
             all(card(name, 1), 62);
         }
         assert([[SBDeckSwitcherModifier new] _unscaledCardCornerRadius] == 62);
+        SBUISystemApertureLayoutMetrics *island = [SBUISystemApertureLayoutMetrics new];
+        SBSAPlatformMetricsContextMutator *aperture = [SBSAPlatformMetricsContextMutator new];
+        [aperture setDisplayCornerRadius:displayRadius];
+        assert([island maximumContinuousCornerRadius] == 48 && [island displayCornerRadiusIgnoringZoom] == 62);
+        assert(aperture->radius == 62);
         assert([[SBHAddWidgetButton new] _buttonCornerRadius] == (stock ? 38 : 22));
 #endif
         keyboard(!stock);

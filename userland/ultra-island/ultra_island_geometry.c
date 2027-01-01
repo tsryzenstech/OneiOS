@@ -65,6 +65,11 @@ double ultra_add_widget_corner(double stock, double height)
     return stock - 24 > 0 && stock - 24 < capsule ? stock - 24 : capsule;
 }
 
+double ultra_island_display_corner(double display, double stock)
+{
+    return stock > 0 && display < stock ? stock : display;
+}
+
 double ultra_home_grid_expansion(double width, double height, unsigned long columns,
     unsigned long rows, double icon_width, double spacing, double left, double right)
 {

@@ -52,6 +52,8 @@ double ultra_card_corner(double scale, double card);
 /* The Home Screen editor's add button. SpringBoard's own formula is the smaller of half the height and the display's
  * radius less 24. With a square panel that is negative. */
 double ultra_add_widget_corner(double stock, double height);
+/* The display radius the Dynamic Island computes its shape and margins from: the iPhone's, whatever the panel has. */
+double ultra_island_display_corner(double display, double stock);
 ultra_island_rect ultra_island_cutout(double width, double height);
 ultra_island_layout ultra_island_compute(double width, double height, ultra_island_rect stock,
     double alpha, bool active, ultra_island_preferences preferences);

@@ -134,6 +134,10 @@ static void test_square_panel(void)
     same(ultra_add_widget_corner(62, 100), 38);
     same(ultra_add_widget_corner(0, 44), 22);
     same(ultra_add_widget_corner(62, 0), 0);
+    /* The Dynamic Island: round on a square panel, untouched with the iPhone's radius or without a table. */
+    same(ultra_island_display_corner(2, 62), 62);
+    same(ultra_island_display_corner(62, 62), 62);
+    same(ultra_island_display_corner(2, 0), 2);
 }
 
 static void test_default_layout(void)

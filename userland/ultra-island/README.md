@@ -123,6 +123,13 @@ gets 0 at all four corners. The floating and the minimized keyboard pass `NO` fo
 background of a lone shortcut bar. An app that draws the keyboard in its own process does not have the library: its bottom corners
 get 2 from the scene, its top corners stay at 27.
 
+**The Dynamic Island** stays round. Its largest corner is the display's radius less its distance from the screen's edge
+(`-[SBUISystemApertureLayoutMetrics maximumContinuousCornerRadius]`, 62 - 14 on an iPhone). With the panel's 2 that is -12, and
+both the covers over the camera and the expanded island came out as rectangles. Its edge margin is the difference of the same two radii, so the
+library gives the island alone the iPhone's 62 for all of them: that method, `displayCornerRadiusIgnoringZoom` beside it, and
+the radius in the layout context (`-[SBSAPlatformMetricsContextMutator setDisplayCornerRadius:]`). The screen, apps and
+keyboard keep the panel's.
+
 **Side effects of a small radius** (the callers that do arithmetic with it in SpringBoard, UIKit and 37 other UI frameworks). Spotlight's field keeps its lower limit of 8 points. The
 wallpaper gallery's cards get the display's 2 points and so look square.
 
@@ -130,10 +137,11 @@ wallpaper gallery's cards get the display's 2 points and so look square.
 gives it the stock shape when that is negative.
 
 Every method is checked for class, selector and all types first. A mismatch logs `oneios-corners: stock -[...] retained` and
-changes nothing. SpringBoard logs `oneios-corners: SpringBoard corner adapter installed (table=1 sources=5/5 cards=9/9)`, then
+changes nothing. SpringBoard logs `oneios-corners: SpringBoard corner adapter installed (table=1 sources=5/5 cards=9/9 island=3/3)`, then
 `oneios-corners: display corners 62.0 -> 2.0 (table)`. Another word in the parentheses (`device context`, `switcher`, `scene`,
 `cover sheet`, `app view`) means that dyld did not interpose and the method did it. InputUI logs `oneios-corners: keyboard adapter
 installed in InputUI` and, at the first keyboard, `oneios-corners: docked keyboard square (top 27.0 -> 0)`.
+The island's first layout logs `oneios-corners: Dynamic Island round (largest corner -12.0 -> 48.0)`.
 
 `oneios-tool phone conf set ikernel-corner-radius=iphone` turns all of it off from the next switch: with 62 in the registry
 there is nothing to lower. With both `ikernel-home-grid=0` and `ikernel-volume-right=0` SpringBoard does not get the library

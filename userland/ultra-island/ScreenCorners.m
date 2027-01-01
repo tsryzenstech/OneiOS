@@ -180,6 +180,34 @@ static double addWidgetCorner(id button, SEL selector)
     return radius < 0 ? ultra_add_widget_corner(stockRadius(), ((UIView *)button).bounds.size.height) : radius;
 }
 
+/* The Dynamic Island. Its largest corner is the display's radius less the distance to the screen's edge, 62 - 14, and its
+ * margins are differences of the same radii. With the panel's 2 that corner is negative, so the island is a rectangle, at
+ * rest and expanded. It hangs free of the screen's edges: give the island alone the iPhone's radius back. */
+static double (*originalIslandDisplay)(id, SEL);
+static double (*originalIslandLargest)(id, SEL);
+static void (*originalIslandContext)(id, SEL, double);
+
+static double islandDisplay(id metrics, SEL selector)
+{
+    return ultra_island_display_corner(originalIslandDisplay(metrics, selector), stockRadius());
+}
+
+static double islandLargest(id metrics, SEL selector)
+{
+    double radius = originalIslandLargest(metrics, selector);
+    double display = originalIslandDisplay(metrics, sel_registerName("displayCornerRadiusIgnoringZoom"));
+    double round = radius + ultra_island_display_corner(display, stockRadius()) - display;
+    static atomic_bool logged;
+    if (round != radius && !atomic_exchange(&logged, true))
+        NSLog(@"oneios-corners: Dynamic Island round (largest corner %.1f -> %.1f)", radius, round);
+    return round;
+}
+
+static void islandContext(id context, SEL selector, double radius)
+{
+    originalIslandContext(context, selector, ultra_island_display_corner(radius, stockRadius()));
+}
+
 static void (*originalKeyboardCorners)(id, SEL, double, BOOL);
 
 /* Every shape of the keyboard (letters, emoji, dictation, a third-party one) lies on one UIKBBackdropView in InputUI. UIKit
@@ -216,7 +244,8 @@ void oneios_install_screen_corners(void)
 {
     static const char *const info[] = {@encode(id), @encode(id)}, *const radii[] = {ISLAND_CORNER_RADII};
     static const char *const index[] = {@encode(NSUInteger)};
-    unsigned sources = 0, moving = 0;
+    static const char *const number[] = {@encode(CGFloat)};
+    unsigned sources = 0, moving = 0, island = 0;
     sources += hook("UISMutableDeviceContext", "setDeviceInfoValue:forKey:", @encode(void), info, 2,
         (IMP)setDeviceInfo, &originalDeviceInfo);
     sources += hook("SBFluidSwitcherViewController", "displayCornerRadii", ISLAND_CORNER_RADII, NULL, 0,
@@ -238,8 +267,17 @@ void oneios_install_screen_corners(void)
         &originalDeckCorner);
     hook("SBHAddWidgetButton", "_buttonCornerRadius", @encode(CGFloat), NULL, 0, (IMP)addWidgetCorner,
         &originalAddWidgetCorner);
-    NSLog(@"oneios-corners: SpringBoard corner adapter installed (table=%d sources=%u/5 cards=%u/9)",
-        SBHDisplayCornerRadiusForScreenType && SBHDisplayCornerMetricsForScreenType, sources, moving);
+    /* The margins are differences of these, so the largest corner changes only together with the display's. */
+    island += hook("SBUISystemApertureLayoutMetrics", "displayCornerRadiusIgnoringZoom", @encode(CGFloat), NULL, 0,
+        (IMP)islandDisplay, &originalIslandDisplay);
+    if (island)
+        island += hook("SBUISystemApertureLayoutMetrics", "maximumContinuousCornerRadius", @encode(CGFloat), NULL, 0,
+            (IMP)islandLargest, &originalIslandLargest);
+    island += hook("SBSAPlatformMetricsContextMutator", "setDisplayCornerRadius:", @encode(void), number, 1,
+        (IMP)islandContext, &originalIslandContext);
+    NSLog(@"oneios-corners: SpringBoard corner adapter installed (table=%d sources=%u/5 cards=%u/9 island=%u/3)",
+        SBHDisplayCornerRadiusForScreenType && SBHDisplayCornerMetricsForScreenType, sources, moving,
+        island);
 }
 
 void oneios_install_keyboard_corners(void)
