@@ -3183,7 +3183,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 21] = [
+    const LOOSE: [&str; 22] = [
         "host-device",
         "panel-fallback",
         "ikernel-panel",
@@ -3202,8 +3202,9 @@ fn the_catalog() {
         "identity-model",
         "identity-ecid",
         "identity-udid-version",
-        // ikernel_host/options.rs enforces leading '/', non-empty, or [A-Za-z0-9,] beyond Text max_len
+        // ikernel_host/options.rs enforces leading '/', non-empty, X,Y,RADIUS or [A-Za-z0-9,] beyond Text max_len
         "ikernel-program",
+        "ikernel-fingerprint-place",
         "ikernel-gpu-driver",
         "ikernel-log",
         "ikernel-log-only",

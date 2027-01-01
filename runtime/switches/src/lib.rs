@@ -1231,6 +1231,8 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-jailbreak"),
     flag("ikernel-tweaks"),
     key("ikernel-hotspot", Kind::Choice(&["auto", "0", "1"])),
+    key("ikernel-fingerprint", Kind::Choice(&["auto", "0", "1"])),
+    key("ikernel-fingerprint-place", Kind::Text { max_len: 32 }),
     flag("ikernel-carplay"),
     key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
     key("ikernel-log", Kind::Text { max_len: 129 }),

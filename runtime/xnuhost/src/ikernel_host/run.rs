@@ -879,6 +879,15 @@ pub fn main(config: &Config) -> i32 {
         ),
         haptics: config.haptics,
         haptic_socket: if is_macos { String::new() } else { s.haptic_socket() },
+        finger_socket: if s.fingerprint.unwrap_or(model.starts_with("SM-S928"))
+            && !is_macos
+            && config.session_mode == SessionMode::Takeover
+        {
+            s.finger_socket()
+        } else {
+            String::new()
+        },
+        finger_place: s.fingerprint_place,
         mic_dir,
         mic_headroom_db,
         camera_socket: if is_macos { String::new() } else { s.camera_socket() },

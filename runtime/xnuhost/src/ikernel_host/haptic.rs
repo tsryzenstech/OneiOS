@@ -304,7 +304,7 @@ fn bind_seqpacket(path: &str) -> io::Result<OwnedFd> {
     }
 }
 
-fn same_uid(fd: RawFd) -> bool {
+pub(super) fn same_uid(fd: RawFd) -> bool {
     // SAFETY: getsockopt(SO_PEERCRED) fills ucred.
     unsafe {
         let mut cred: libc::ucred = std::mem::zeroed();

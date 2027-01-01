@@ -331,6 +331,11 @@ pub struct Settings {
     /// ikernel-hotspot=auto|0|1 (auto: on for the S24 Ultra): iOS's Personal Hotspot on the phone's own Wi-Fi
     /// (hotspot.rs)
     pub hotspot: Option<bool>,
+    /// ikernel-fingerprint=auto|0|1 (auto: on for the S24 Ultra): the phone's fingerprint sensor for iOS's lock screen,
+    /// in Android takeover (finger_link.rs)
+    pub fingerprint: Option<bool>,
+    /// ikernel-fingerprint-place=auto|X,Y,RADIUS (auto: the HAL's): where the sensor is, in the panel's pixels
+    pub fingerprint_place: Option<(i32, i32, i32)>,
     /// ikernel-carplay=0|1 (0): experimental wireless CarPlay bridge (default OFF)
     pub carplay: bool,
     /// ikernel-carplay-display-uuid=UUID: 36-byte display UUID for external-touchscreen HID matching
@@ -377,6 +382,8 @@ const KEYS: &[&str] = &[
     "ikernel-jailbreak",
     "ikernel-tweaks",
     "ikernel-hotspot",
+    "ikernel-fingerprint",
+    "ikernel-fingerprint-place",
     "ikernel-carplay",
     "ikernel-carplay-display-uuid",
     "ikernel-os",
@@ -421,6 +428,8 @@ impl Default for Settings {
             jailbreak: false,
             tweaks: false,
             hotspot: None,
+            fingerprint: None,
+            fingerprint_place: None,
             carplay: false,
             carplay_display_uuid: String::new(),
             os: GuestOsSetting::Auto,
@@ -440,6 +449,17 @@ fn parse_panel_size(value: &str) -> Result<Option<(u32, u32)>, KeyError> {
         Ok(Some((w, h)))
     } else {
         Err(KeyError::Bad)
+    }
+}
+
+fn parse_place(value: &str) -> Result<Option<(i32, i32, i32)>, KeyError> {
+    if value == "auto" {
+        return Ok(None);
+    }
+    let numbers: Result<Vec<i32>, _> = value.split(',').map(str::parse).collect();
+    match numbers.as_deref() {
+        Ok(&[x, y, radius]) if [x, y, radius].iter().all(|v| (1..=7680).contains(v)) => Ok(Some((x, y, radius))),
+        _ => Err(KeyError::Bad),
     }
 }
 
@@ -559,6 +579,8 @@ impl Settings {
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
             "ikernel-tweaks" => self.tweaks = parse_bool(value)?,
             "ikernel-hotspot" => self.hotspot = if value == "auto" { None } else { Some(parse_bool(value)?) },
+            "ikernel-fingerprint" => self.fingerprint = if value == "auto" { None } else { Some(parse_bool(value)?) },
+            "ikernel-fingerprint-place" => self.fingerprint_place = parse_place(value)?,
             "ikernel-carplay" => self.carplay = parse_bool(value)?,
             "ikernel-carplay-display-uuid" => {
                 if value.len() > 36 || value.contains('\n') {
@@ -634,6 +656,8 @@ impl Settings {
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
                 "ikernel-tweaks" => self.tweaks = lower.tweaks,
                 "ikernel-hotspot" => self.hotspot = lower.hotspot,
+                "ikernel-fingerprint" => self.fingerprint = lower.fingerprint,
+                "ikernel-fingerprint-place" => self.fingerprint_place = lower.fingerprint_place,
                 "ikernel-carplay" => self.carplay = lower.carplay,
                 "ikernel-carplay-display-uuid" => self.carplay_display_uuid.clone_from(&lower.carplay_display_uuid),
                 "ikernel-os" => self.os = lower.os,
@@ -819,6 +843,12 @@ impl Settings {
     pub fn haptic_socket(&self) -> String {
         let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
         format!("{parent}/haptic.sock")
+    }
+
+    /// Where xnuhost serves the fingerprint link (`/dev/oneios-finger`): `finger.sock` beside the root.
+    pub fn finger_socket(&self) -> String {
+        let parent = std::path::Path::new(&self.root).parent().map_or_else(|| ".".into(), |p| p.display().to_string());
+        format!("{parent}/finger.sock")
     }
 
     /// Where xnuhost serves the camera stream link (`/dev/idroid-camera*-stream`): `camera.sock` beside the root.
@@ -1091,6 +1121,23 @@ mod tests {
         assert_eq!(s, Settings::default(), "a refused value changes nothing");
         s.set("ikernel-panel-port", "28000").unwrap();
         s.set("ikernel-realtime", "0").unwrap();
+        assert_eq!(s.fingerprint, None, "auto: by model (run.rs)");
+        assert_eq!(s.set("ikernel-fingerprint", "maybe"), Err(KeyError::Bad));
+        for bad in ["1,2", "1,2,3,4", "0,5,5", "a,b,c", "", "720, 2500,130"] {
+            assert_eq!(s.set("ikernel-fingerprint-place", bad), Err(KeyError::Bad), "{bad}");
+        }
+        let mut above = Settings::default();
+        above.set("ikernel-fingerprint", "1").unwrap();
+        above.set("ikernel-fingerprint-place", "720,2500,130").unwrap();
+        let mut merged = Settings::default();
+        merged.merge_under(&above);
+        assert_eq!((merged.fingerprint, merged.fingerprint_place), (Some(true), Some((720, 2500, 130))));
+        above.set("ikernel-fingerprint-place", "auto").unwrap();
+        above.set("ikernel-fingerprint", "0").unwrap();
+        assert_eq!(above.fingerprint, Some(false));
+        above.set("ikernel-fingerprint", "auto").unwrap();
+        assert_eq!(above.fingerprint, None);
+        assert_eq!(above.fingerprint_place, None);
         assert_eq!(s.set("ikernel-hotspot", "maybe"), Err(KeyError::Bad));
         for (value, want) in [("1", Some(true)), ("0", Some(false)), ("auto", None)] {
             s.set("ikernel-hotspot", value).unwrap();

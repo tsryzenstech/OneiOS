@@ -34,6 +34,7 @@ use super::childlog::Event;
 use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
 use super::devices::{self, Battery, Volume};
+use super::finger_link::FingerServer;
 use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
@@ -84,6 +85,10 @@ pub struct Paths {
     pub haptics: Haptics,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
+    /// Host-served fingerprint socket (`<parent of ikernel-root>/finger.sock`, empty: off, `ikernel-fingerprint`)
+    pub finger_socket: String,
+    /// `ikernel-fingerprint-place`
+    pub finger_place: Option<(i32, i32, i32)>,
     /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
     pub mic_dir: String,
     /// The microphone link's headroom in dB (`ONEIOS_IKERNEL_MIC_HEADROOM_DB`, default iDroid's 18)
@@ -164,6 +169,8 @@ impl Default for Paths {
             touch_wake: WakePolicy::Disabled,
             haptics: Haptics::Auto,
             haptic_socket: String::new(),
+            finger_socket: String::new(),
+            finger_place: None,
             mic_dir: String::new(),
             mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
@@ -231,6 +238,7 @@ pub struct Bridge {
     audio: Arc<Mutex<Option<NativeSpeaker>>>,
     mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
+    finger: Mutex<Option<FingerServer>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
     torch: Arc<Mutex<Option<TorchHandle>>>,
@@ -349,6 +357,7 @@ impl Bridge {
             audio: Arc::new(Mutex::new(Some(speaker))),
             mic: Mutex::new(None),
             haptic: Mutex::new(None),
+            finger: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
             torch: Arc::new(Mutex::new(None)),
@@ -582,6 +591,13 @@ impl Bridge {
                 Haptics::Auto => HapticServer::start(self.paths.haptic_socket.clone()),
             };
         }
+        if !self.paths.finger_socket.is_empty() {
+            *self.finger.lock().unwrap_or_else(|e| e.into_inner()) = FingerServer::start(
+                self.paths.finger_socket.clone(),
+                (self.paths.panel_width, self.paths.panel_height),
+                self.paths.finger_place,
+            );
+        }
         if !self.paths.camera_socket.is_empty() {
             let helper = format!("{}/oneios-camera", self.paths.bin);
             *self.camera.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -740,6 +756,10 @@ impl Bridge {
         // replacement during return, and the current helper can restore the live index.
         if let Some(mut speaker) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
             speaker.stop();
+        }
+        // Early, so that One UI finds the sensor free.
+        if let Some(mut finger) = self.finger.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            finger.stop();
         }
         if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             mic.stop();
