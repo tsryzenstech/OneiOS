@@ -305,6 +305,13 @@ straight look, one for each of 16 directions and one more for each of 8 sides tu
   drawn) gave 0.3 to 0.78 against each other, and 0.83 at worst in any size or light tried, against the threshold of
   0.90. That is a small sample: no relatives, hardly an adult.
 
+**Scans in the dark and from further away** (2027-01-01; host-tested, not booted). One scan on the phone had a
+face in 1 of 28 frames and took 3855 ms; its log does not say why. On a Mac neither a turned
+phone nor a small face stops the detector, but darkness does: at a fiftieth of the light it found the face in 12 of 27
+pictures and matched none. Dark pictures are now brightened first (26 found, 24 matched). Faces down to 0.10 of
+the picture's width count (0.15 before), and the answer no longer waits for the camera to stop. The daemon's
+`scan:` line now tells the light, the faces that were too small and when the first face came.
+
 Without the experimental library, the native software guest has no device passcode facility. Its read-only
 AppleKeyStore device state and extended state now report the same configuration
 as its existing lock-state query. The structured queries previously returned

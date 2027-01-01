@@ -725,7 +725,74 @@ reply(int s, const char *fmt, ...)
 	return send(s, line, (size_t)n, 0) == n;
 }
 
-#define ENROLL_WIDTH    0.15    /* of the picture */
+/*
+ * A dark picture made readable before Vision looks at it: the brightest hundredth of it brought up to LIGHT_GOAL. Measured
+ * on a Mac with this detector and this faceprint (27 upright pictures, 480 x 640): at a fiftieth of the light the face was
+ * found in 12 pictures and matched itself in none; lifted it was found in 26 and matched in 24, and the nearest other
+ * person stayed at 0.78 (threshold 0.90). *top is the brightest hundredth, 0..255. The caller releases the answer: the
+ * picture itself, or a copy (the camera's own buffer is not ours to write to).
+ */
+#define LIGHT_GOAL      200
+#define LIGHT_MOST      32.0    /* times; above this there is only noise */
+
+static CVPixelBufferRef
+readable_picture(CVPixelBufferRef pb, int *top)
+{
+	*top = 255;
+	if (!pb || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA ||
+	    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return pb ? CVPixelBufferRetain(pb) : NULL;
+	}
+	size_t w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), stride = CVPixelBufferGetBytesPerRow(pb);
+	const uint8_t *from = CVPixelBufferGetBaseAddress(pb);
+	uint32_t count[256] = { 0 }, all = 0, over = 0;
+	for (size_t y = 4; from && y < h; y += 8) {
+		for (size_t x = 4; x < w; x += 8) {
+			count[from[y * stride + x * 4 + 1]]++;
+			all++;
+		}
+	}
+	int v = 255;
+	while (v > 0 && (over += count[v]) <= all / 100) {
+		v--;
+	}
+	*top = v;
+	double gain = v > 0 ? (double)LIGHT_GOAL / v : 1;
+	CVPixelBufferRef out = NULL;
+	if (gain > 1.5) {
+		NSDictionary *attrs = @{ (id)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+		CVPixelBufferCreate(NULL, w, h, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &out);
+	}
+	if (out && CVPixelBufferLockBaseAddress(out, 0) == kCVReturnSuccess) {
+		uint8_t table[256];
+		for (int i = 0; i < 256; i++) {
+			table[i] = (uint8_t)fmin(255, i * fmin(gain, LIGHT_MOST) + 0.5);
+		}
+		const uint8_t *lut = table;     /* (a block cannot capture an array) */
+		uint8_t *to = CVPixelBufferGetBaseAddress(out);
+		size_t to_stride = CVPixelBufferGetBytesPerRow(out);
+		dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t part) {
+			for (size_t y = h * part / 4; y < h * (part + 1) / 4; y++) {
+				const uint8_t *a = from + y * stride;
+				uint8_t *b = to + y * to_stride;
+				for (size_t x = 0; x < w; x++, a += 4, b += 4) {
+					b[0] = lut[a[0]];
+					b[1] = lut[a[1]];
+					b[2] = lut[a[2]];
+					b[3] = 255;
+				}
+			}
+		});
+		CVPixelBufferUnlockBaseAddress(out, 0);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	return out ?: CVPixelBufferRetain(pb);
+}
+
+/* The least width of a face, as a share of the picture, that a scan compares: 48 points of 480. Measured as above: a face
+ * of 0.10 still matches itself at 0.96 on average and nobody else above 0.78, as one of 0.40 does. */
+#define SCAN_WIDTH      0.10
+#define ENROLL_WIDTH    0.15
 
 static void
 do_scan(int s, int ms)
@@ -744,23 +811,40 @@ do_scan(int s, int ms)
 	}
 	ms = ms < 500 ? 500 : ms > 10000 ? 10000 : ms;
 	struct camera c;
+	uint64_t asked = mach_absolute_time();
 	if (!camera_open(&c)) {
 		reply(s, "ERROR camera");
 		return;
 	}
 	uint64_t t0 = mach_absolute_time();
-	double best = -1;
-	int faces = 0, prints_made = 0;
+	double best = -1, first_frame = -1, first_face = -1, widest = 0, looking = 0;
+	int faces = 0, small = 0, prints_made = 0, lifted = 0, darkest = 255, brightest = 0;
 	BOOL matched = NO;
 	while (ms_since(t0) < ms && !client_gone(s)) {
 		if (!camera_frame(&c)) {
 			break;
 		}
+		if (first_frame < 0) {
+			first_frame = ms_since(asked);
+		}
 		@autoreleasepool {
-			CVPixelBufferRef pb = CVPixelBufferRetain(visionFrame);
+			uint64_t begun = mach_absolute_time();
+			int top;
+			CVPixelBufferRef pb = readable_picture(visionFrame, &top);
+			lifted += pb != visionFrame;
+			darkest = top < darkest ? top : darkest;
+			brightest = top > brightest ? top : brightest;
 			VNFaceObservation *face = pb ? find_face(pb) : nil;
-			if (face && face.boundingBox.size.width >= 0.15) {
+			looking += ms_since(begun);
+			double width = face ? face.boundingBox.size.width : 0;
+			widest = width > widest ? width : widest;
+			if (face && width < SCAN_WIDTH) {
+				small++;
+			} else if (face) {
 				faces++;
+				if (first_face < 0) {
+					first_face = ms_since(asked);
+				}
 				NSError *e = nil;
 				NSData *fp = faceprint(pb, face, &e);
 				if (fp) {
@@ -783,9 +867,7 @@ do_scan(int s, int ms)
 			break;
 		}
 	}
-	camera_close(&c);
-	say("scan: %s, best %.3f (threshold %.2f), %d frames, %d faces, %d prints, %.0f ms", matched ? "MATCH" : faces ? "no match" :
-	    "no face", best, threshold, c.frames, faces, prints_made, ms_since(t0));
+	/* (the answer first: stopping the camera session takes its time, and the lock screen is waiting) */
 	if (matched) {
 		reply(s, "MATCH %.3f", best);
 	} else if (faces) {
@@ -793,6 +875,11 @@ do_scan(int s, int ms)
 	} else {
 		reply(s, "NOFACE");
 	}
+	say("scan: %s, best %.3f (threshold %.2f), %d frames, %d faces, %d prints, %.0f ms; first frame after %.0f ms, first face "
+	    "after %.0f ms; %d faces too small, widest %.2f; light %d..%d, %d frames lifted; %.0f ms a frame to look",
+	    matched ? "MATCH" : faces ? "no match" : "no face", best, threshold, c.frames, faces, prints_made, ms_since(asked),
+	    first_frame, first_face, small, widest, darkest, brightest, lifted, c.frames ? looking / c.frames : 0);
+	camera_close(&c);
 }
 
 /*
@@ -897,7 +984,8 @@ do_enroll(int s, BOOL faces, BOOL frames)
 		}
 		empty = 0;
 		@autoreleasepool {
-			CVPixelBufferRef pb = CVPixelBufferRetain(visionFrame);
+			int top;
+			CVPixelBufferRef pb = readable_picture(visionFrame, &top);
 			VNFaceObservation *face = pb ? find_face(pb) : nil;
 			double yaw = face.yaw ? face.yaw.doubleValue : 0, pitch = face.pitch ? face.pitch.doubleValue : 0;
 			double roll = face.roll ? face.roll.doubleValue : 0, width = face ? face.boundingBox.size.width : 0;
