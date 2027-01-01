@@ -39,7 +39,7 @@ fn verify_signers(certs: &str, expected: &str) -> Result<(), String> {
         let numbered =
             label.strip_prefix("Signer #").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
         let scheme = label.strip_prefix('V').and_then(|label| label.strip_suffix(" Signer:"));
-        if !numbered && !matches!(scheme, Some("1" | "2" | "3" | "3.1" | "4")) {
+        if !numbered && !matches!(scheme, Some("1" | "2" | "3" | "3.0" | "3.1" | "4")) {
             continue;
         }
         if normalize_digest(fingerprint).as_deref() != Some(expected) {
@@ -363,6 +363,7 @@ mod tests {
         let v2 = format!("V2 Signer: certificate SHA-256 digest: {expected}");
         assert!(verify_signers(&numbered, expected).is_ok());
         assert!(verify_signers(&v2, expected).is_ok());
+        assert!(verify_signers(&v2.replace("V2", "V3.0"), expected).is_ok());
         assert!(verify_signers(&format!("{numbered}\n{v2}"), expected).is_ok());
         for line in [
             format!("V2 Signer: certificate SHA-256 digest: {}", "00".repeat(32)),
